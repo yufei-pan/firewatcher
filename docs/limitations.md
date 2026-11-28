@@ -2,6 +2,19 @@
 
 Approved known limitations and deferrals. Reviewers: read this first, and don't raise these again.
 
+### With a config already there, `--install-service` puts its setting flags on the unit's `ExecStart`
+- Kind: deferred (1.74)
+- What the operator sees: `firewatcher --install-service --ntfy-url URL` (or any other setting flag) run where
+  `/etc/firewatcher/firewatcher.conf` already exists writes those flags onto the unit's `ExecStart`, which any local
+  user can read with `systemctl cat firewatcher`; the ntfy topic URL lets whoever has it read the pushes. The install
+  warns for `--ntfy-url` only. The README says to keep the URL in the config (mode 0600). 1.68 to 1.73 the same.
+- Why: with a config there, the unit keeps the config as the settings' source and adds the flags the command named,
+  so they still take effect.
+- Plan (1.74): with a config already there, the setting flags given to `--install-service` go into the config
+  (0600), in its own format, and `ExecStart` names only the config, as it does when the install writes a new config.
+- Revisit when: 1.74.
+- Noted: 2026-11-28, the cas-toolbox 2026.49.1 review before upload and its second opinions; a deferral, not asked.
+
 ### On systemd 229 and older, some mount paths are written wrong
 - Kind: known limitation
 - What the operator sees: on systemd 229 and older (CentOS/RHEL 7's 219, Ubuntu 16.04's 229), a

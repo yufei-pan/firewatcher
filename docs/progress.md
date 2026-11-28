@@ -8,10 +8,10 @@ Open work lives here and nowhere else (RULES, "Long work: the progress file"). E
 ## Open work
 
 ### Next version (1.74)
-- **Nothing queued.** 1.73 left no deferral; the next version starts from what an operator or a review finds. State: none open.
+- **With a config already there, `--install-service` puts its setting flags on the world-readable unit's `ExecStart`** (the ntfy URL among them; 1.68 to 1.73 the same). Plan: the flags go into the 0600 config, `ExecStart` names only the config (docs/limitations.md, deferred (1.74)). State: not started. From: the cas-toolbox 2026.49.1 review before upload (2026-11-28), a deferral, not asked.
 
 ### Standing rows
-- **Deferred work** is in `docs/limitations.md` (entries of kind "deferred"); each names when it is revisited. The file holds four known limitations and no deferral (1.73 settled the last one).
+- **Deferred work** is in `docs/limitations.md` (entries of kind "deferred"); each names when it is revisited. The file holds four known limitations and one deferral (1.74).
 
 ## Standing decisions
 The user's rulings on how the cas repos are worked, one line each; a line changes only on the user's word. The cas monorepo's CLAUDE.md holds the same list, with how to reach the test machines.
