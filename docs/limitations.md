@@ -62,8 +62,8 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - What the operator sees: `--install-service --always-notify '/a,b'` (or a pattern path with a comma, as a flag or a
   pattern argument) exits 2 with a message naming the key and saying to rename the file, and writes nothing. Over a config
   that already exists, 1.73 put such a path on the unit's `ExecStart`, where it worked, and where every local user could
-  read it and the settings beside it. For a new config 1.73 wrote the path split at its comma, so the service read another
-  path without a word; 1.74 refuses it there too.
+  read it and the settings beside it. For a new config 1.73 wrote the comma into the file, which the config's reader splits,
+  so the service read another path without a word; 1.74 refuses it there too.
 - Why: the config's list format splits on commas, so no config line can hold such a path; only a new list syntax would.
   Writing it to `ExecStart` again is the leak 1.74 removes.
 - Revisit when: an operator needs a pattern path with a comma.
@@ -77,7 +77,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   `set the settings in it by hand and install without them`. The config and the unit are as they were; the output
   folder and the example patterns may already be made. 1.73 put the settings on the unit's `ExecStart`, where they worked.
 - Why: putting settings back on the unit is the leak 1.74 removes, and another place for them (a drop-in beside the
-  unit) would be a second `0600` file for them, which this release does not build.
+  unit) would be a second `0600` file for them.
 - Revisit when: an operator installs onto a read-only config.
 - Approved: chief's decision C285, 2026-11-29: "(a) known limitation".
 

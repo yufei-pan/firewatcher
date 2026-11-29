@@ -1262,8 +1262,8 @@ def test_a_value_the_config_cannot_hold_is_refused_before_anything_is_written(tm
     if config_there:
         assert conf.read_text() == before
     assert key in err and 'Nothing was written' in err and 'private-topic' not in err and 'Traceback' not in err
-    # the message gives both causes, each with its own remedy: a value the format cannot hold is not set by hand (a hand-set
-    # line is read the same way), and only a layout in which a line takes in the next is
+    # the message gives both causes, each with its own remedy: a value the install cannot write is renamed or left off (a
+    # comma in a list path set by hand is split too), and only a layout in which a line takes in the next is set by hand
     held, layout = err.split('; or ')
     assert 'newline' in held and 'comma' in held and 'rename the file' in held and 'by hand' not in held
     assert 'indented' in layout and 'set them in it by hand' in layout and 'rename' not in layout

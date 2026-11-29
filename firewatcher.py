@@ -1521,10 +1521,11 @@ def _check_config(text, path, expected):
 	wrong = ['%s.%s' % (section, key) for section, key, attr, _kind in _CONFIG_KEYS
 			 if attr in expected and got.get(attr) != expected[attr]]
 	if wrong:
-		# two causes, and the message cannot tell which: a value the format cannot hold, which no hand-set line can either,
-		# or a layout in which a line written takes in the line after it, where a hand-set line is read as it is written
-		raise ConfigError('cannot write the settings into %s: it would read %s back otherwise. A value there cannot hold '
-						  'a newline and a path in a list cannot hold a comma (rename the file, or keep the value off the install); '
+		# two causes, and the message cannot tell which: a value the install cannot write (a newline, or a comma in a path in a
+		# list, which a hand-set list line splits too), or a layout in which a line written takes in the line after it, where a
+		# hand-set line is read as it is written
+		raise ConfigError('cannot write the settings into %s: it would read %s back otherwise. A newline, or a comma in a path '
+						  'in a list, cannot be written (rename the file, or keep the value off the install); '
 						  'or the way the lines around it are indented would take a line in (set them in it by hand). '
 						  'Nothing was written' % (path, ', '.join(wrong)))
 	return got
