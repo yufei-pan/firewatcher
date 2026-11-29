@@ -76,47 +76,13 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   an install given a setting that changes it exits 1 with `cannot write config ...` and the remedy it prints,
   `set the settings in it by hand and install without them`. The config and the unit are as they were; the output
   folder and the example patterns may already be made. 1.73 put the settings on the unit's `ExecStart`, where they worked.
+  Since 1.75 the unit is written the same way, so a unit file mounted on its own stops the install too: exit 1 with
+  `cannot write unit ...` (`Device or resource busy`), after the config is written, and the old unit as it was. 1.74 wrote
+  the unit in place there. Put the text `--print-unit` prints into it by hand, then `systemctl daemon-reload` and
+  `systemctl enable --now` the unit.
 - Why: putting settings back on the unit is the leak 1.74 removes, and another place for them (a drop-in beside the
-  unit) would be a second `0600` file for them.
-- Revisit when: an operator installs onto a read-only config.
-- Approved: chief's decision C285, 2026-11-29: "(a) known limitation".
-
-### After a failed `systemctl` step, `--install-service` puts the config back as it was
-- Kind: deferred (1.75)
-- What the operator sees: when `daemon-reload`, `enable --now` or the restart fails (a unit or a service it needs that
-  fails), the install undoes what it did: the unit and the config it changed go back to their old text (a config that
-  holds a secret goes back, or stays, with group and other access off), a config or unit it created is removed, and
-  a service the restart stopped is started again (if that start fails too, a line says the service is stopped and how to
-  start it). The settings the operator gave are
-  therefore not in the config afterwards; the same command, run again, writes them again. Where the put-back itself
-  fails (a full disk, a file that became immutable), a line says `cannot put back ...` and the config keeps the new
-  settings while the unit is the old one.
-- Why: 1.69 added the undo because a rerun read what a failed step had left (a config there made the rerun put the
-  flags on the unit's `ExecStart`). The undo carries state through the install's steps (what it created, whether the
-  config changed and from which mode, whether the unit was enabled and loaded, whether a restart stopped the
-  service), and that state is where the put-back has been fragile: the mode it writes, a put-back that rewrites the
-  same bytes, the undo of a restart. Since 1.74 writes the settings into the config and
-  its rewrite is idempotent, the put-back of the config is not needed for the reason it was added.
-- Plan (1.75): redesign the undo from the goal, not as another patch on these steps: leave the validated new config in
-  place after a failed `systemctl` step and say so (the same command again writes
-  nothing new); write the unit by rename, as the config is written; undo only by starting what a failed restart
-  stopped. That drops `changed_config`, the old and the put-back mode, the secret flag of the old text, the put-back's
-  rename and its failure line, and it reverses part of 1.69's undo and of its lessons entry. A test that makes
-  `os.fchown` fail (the replaced config keeps its owner; no test makes that call fail now).
-- Revisit when: 1.75 starts.
-
-### A relative `-o`, fallback, position or log-file path given to `--install-service` is read by the service from `/`
-- Kind: deferred (1.75)
-- What the operator sees: `--install-service -o captures` writes `output_folder = captures` into the config, and the
-  service, which systemd starts in `/`, writes under `/captures`; the install itself makes `captures` in the folder it
-  runs in. The same holds for `--fallback-folder`, `--position-file` and `--log-file`. 1.73 did the same; since 1.74 the
-  pattern and `--always-notify` paths given as flags are written absolute, and these four are not.
-- Why: the pattern paths were made absolute because the install now checks them before it restarts a running service;
-  nothing checks these four, and the same change for them touches the config text of every install that gives one.
-- Plan (1.75): write these four absolute from the install's folder too, as `--config`, `--requires-mounts-for` and the
-  pattern paths are, and make the output folder there.
-- Also deferred (1.75), another path case: a trailing `/` on a path that is a file (`--install-service sys.txt/`) ends in a
-  `FileExistsError` traceback before the config or unit is written (1.73 the same, after making the output folder). Today
-  `_looks_like_pattern_dir` takes `sys.txt/` for a folder to make, because `isfile` does not see a file under its slash; the
-  1.75 fix tests the path without the slash.
-- Revisit when: 1.75 starts.
+  unit) would be a second `0600` file for them. A unit written in place is left cut short by a full disk or a crash, and
+  systemd then loads what is there; renamed into place, the old unit stays whole until the new one is complete.
+- Revisit when: an operator installs onto a read-only config, or into a unit file mounted on its own.
+- Approved: chief's decision C285, 2026-11-29: "(a) known limitation"; the unit file mounted on its own was added to this
+  entry under the same decision ("1.75's unit file mounted on its own widens the same entry under C285").
