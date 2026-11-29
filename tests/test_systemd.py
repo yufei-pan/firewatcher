@@ -1316,14 +1316,13 @@ def test_a_non_ascii_path_and_note_are_written_as_utf8(tmp_path):
                               systemctl=ok_systemctl, executable='/bin/fw') == 0
     again = fw.resolve_settings(parse_cli(['--config', fw.DEFAULT_CONFIG_PATH]), environ={})
     assert again.output_folder == folder and again.llm_notes == 'café build box'
-    # with the config there, they are its values already: the file is left as it is
-    with open(fw.DEFAULT_CONFIG_PATH, 'rb') as config:
-        before = config.read()
+    # with the config there, they are its values already: the file is not written
+    stamp = os.stat(fw.DEFAULT_CONFIG_PATH)
     args = parse_cli(['--install-service', '--no-enable', '-o', folder, '--llm-notes', 'café build box'])
     assert fw.install_service(args, systemd_available=True, unit_dir=str(tmp_path / 'units'),
                               systemctl=ok_systemctl, executable='/bin/fw') == 0
-    with open(fw.DEFAULT_CONFIG_PATH, 'rb') as config:
-        assert config.read() == before
+    again = os.stat(fw.DEFAULT_CONFIG_PATH)
+    assert (again.st_ino, again.st_mtime_ns) == (stamp.st_ino, stamp.st_mtime_ns)
 
 
 def test_a_secret_that_is_not_written_is_no_reason_to_refuse(tmp_path, monkeypatch):
