@@ -79,7 +79,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   stopped. That drops `changed_config`, the old and the put-back mode, the secret flag of the old text, the put-back's
   rename and its failure line, and it reverses part of 1.69's undo and of its lessons entry. A test that makes
   `os.fchown` fail (the replaced config keeps its owner; no test makes that call fail now).
-- Revisit when: 1.75, started right after 1.74 is released.
+- Revisit when: 1.75 is planned.
 
 ### A relative `-o`, fallback, position or log-file path given to `--install-service` is read by the service from `/`
 - Kind: deferred (1.75)
@@ -92,6 +92,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Plan (1.75): write these four absolute from the install's folder too, as `--config`, `--requires-mounts-for` and the
   pattern paths are, and make the output folder there.
 - Also deferred (1.75), another path case: a trailing `/` on a path that is a file (`--install-service sys.txt/`) ends in a
-  `FileExistsError` traceback, with nothing written; 1.73 the same. A path that exists and is not a folder is never a folder
-  to make (`_looks_like_pattern_dir`).
-- Revisit when: 1.75, started right after 1.74 is released.
+  `FileExistsError` traceback before the config or unit is written (1.73 the same, after making the output folder). Today
+  `_looks_like_pattern_dir` takes `sys.txt/` for a folder to make, because `isfile` does not see a file under its slash; the
+  1.75 fix tests the path without the slash.
+- Revisit when: 1.75 is planned.
