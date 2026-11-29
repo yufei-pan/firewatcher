@@ -2997,15 +2997,27 @@ def install_service(args, systemd_available=None, unit_dir=None, systemctl=None,
 	if unit_dir is None:
 		unit_dir = SYSTEMD_UNIT_DIR
 	# Everything is checked and rendered before anything is written, so a refused install leaves nothing behind.
+	executable = executable or resolve_executable()
 	try:
 		resolved, raw, unit_name, unit_text, config_text, old_config, has_secret, had_secret = _render_install(
 			args, raw=raw, executable=executable)
 	except (ConfigError, ValueError) as exc:
 		print(str(exc), file=sys.stderr)
 		return 2
+	if not os.access(executable, os.X_OK):
+		# the restart at the end would stop a running service for one that cannot start (systemd: 203/EXEC)
+		print(f"cannot install: the unit would run {executable}, which is not an executable file (chmod +x {shlex.quote(executable)})",
+			  file=sys.stderr)
+		return 2
 	config_path = resolved.config_path
 	os.makedirs(resolved.output_folder, exist_ok=True)
 	_seed_example_patterns(resolved.pattern_file)
+	try:
+		_startup_pattern_sets(resolved)
+	except ValueError as exc:
+		# the service would exit at start and, with Restart=always, loop; the restart below would do that to a running one
+		print(f"{exc} in {resolved.pattern_file}: the service would exit at start, so it is not installed", file=sys.stderr)
+		return 2
 	# The config and unit this run creates, removed again if a later step fails, and the config it changes, put back.
 	# The output folder and the example patterns stay: they hold nothing that changes what the next install does.
 	created = []
@@ -3034,8 +3046,6 @@ def install_service(args, systemd_available=None, unit_dir=None, systemctl=None,
 					print(f"cannot take group and other access off {config_path}: {exc.strerror or exc}; "
 						  f"chmod go-rwx {shlex.quote(config_path)}", file=sys.stderr)
 					new_mode = None
-				else:
-					changed_config = True
 			if new_mode is not None:
 				print(f"Took group and other access off {config_path} (mode {old_mode:04o}, now {new_mode:04o}): it holds a secret")
 	except OSError as exc:
@@ -3781,6 +3791,20 @@ def _load_pattern_sets(pattern_sources, always_notify_sources):
 	return patterns, always_notify_patterns
 
 
+def _startup_pattern_sets(resolved):
+	"""What the service loads when it starts, (watch patterns, always_notify patterns or None), by the rules of the
+	service itself; ValueError('No pattern files found' or 'No usable patterns') when it would exit instead. _watch
+	and the install both call it, so the install refuses what the service would stop on."""
+	pattern_files = expand_pattern_sources(resolved.pattern_file)
+	if not pattern_files:
+		raise ValueError('No pattern files found')
+	try:
+		return _load_pattern_sets(pattern_files, resolved.always_notify)
+	except ValueError:
+		pass
+	raise ValueError('No usable patterns')
+
+
 # The read end of the pipe that Python writes each handled signal's number to (signal.set_wakeup_fd), from whichever
 # thread the kernel hands the signal to; None outside _stops_wake_reads(). Every wait of the main thread for a process's
 # output selects on it too (_WaitingPipe), so a stop ends the wait at once.
@@ -3898,14 +3922,10 @@ def _watch(resolved):
 	if not command_to_run:
 		print("No log file specified and no journalctl / syslog / messages found. Use --log-file. Exiting.")
 		return 1
-	pattern_files = expand_pattern_sources(resolved.pattern_file)
-	if not pattern_files:
-		print(f"No pattern files found in {resolved.pattern_file}. Exiting.", file=sys.stderr)
-		return 1
 	try:
-		patterns, always_notify_patterns = _load_pattern_sets(pattern_files, resolved.always_notify)
-	except ValueError:
-		print(f"No usable patterns in {resolved.pattern_file}. Exiting.", file=sys.stderr)
+		patterns, always_notify_patterns = _startup_pattern_sets(resolved)
+	except ValueError as exc:
+		print(f"{exc} in {resolved.pattern_file}. Exiting.", file=sys.stderr)
 		return 1
 	journal_position = None
 	position_lock = None

@@ -203,12 +203,12 @@ def test_install_writes_the_flags_into_the_existing_config_and_keeps_its_other_l
     rc, text = install_over(conf, ['-t', '15', str(patterns)], unit_dir)
     assert rc == 0
     assert conf.read_text() == '[watch]\n# mine\ncapture_time = 15\noutput_folder = %s\npatterns = %s\n' % (old_out, patterns)
-    assert exec_start_words(text) == ['/bin/fw', '--config', str(conf)]
+    assert exec_start_words(text) == ['/bin/sh', '--config', str(conf)]
 
 
 def test_install_rejects_enabled_llm_without_model(tmp_path):
     parsed = parse_cli(['--install-service', '--llm', str(tmp_path / 'p.d')])
-    rc = fw.install_service(parsed, systemd_available=True, unit_dir=str(tmp_path / 'system'), systemctl=ok_systemctl, executable='/bin/fw')
+    rc = fw.install_service(parsed, systemd_available=True, unit_dir=str(tmp_path / 'system'), systemctl=ok_systemctl, executable='/bin/sh')
     assert rc == 2
     assert not (tmp_path / 'system' / 'firewatcher.service').exists()
 
@@ -243,7 +243,7 @@ def test_explicit_feature_flags_resolve_and_go_into_an_existing_config_as_false(
                     '[notify]\nenabled = true\nntfy_url = https://ntfy.example/t\n')
     rc, unit = install_over(conf, ['--no-llm', '--no-notify', 'p.txt'], tmp_path / 'units')
     assert rc == 0 and '--no-' not in unit and 'ntfy.example' not in unit
-    assert exec_start_words(unit) == ['/bin/fw', '--config', str(conf)]
+    assert exec_start_words(unit) == ['/bin/sh', '--config', str(conf)]
     assert '[llm]\nenabled = false\n' in conf.read_text() and '[notify]\nenabled = false\n' in conf.read_text()
     resolved = service_settings(unit)
     assert (resolved.llm_enabled, resolved.notify_enabled) == (False, False)
@@ -251,8 +251,8 @@ def test_explicit_feature_flags_resolve_and_go_into_an_existing_config_as_false(
 
 def test_print_unit_without_patterns_names_only_the_config():
     # the default pattern folder is written into a config that names none (test_systemd.py), never onto the unit
-    unit = fw.render_unit_file(parse_cli(['--print-unit']), executable='/bin/fw')
-    assert exec_start_words(unit) == ['/bin/fw', '--config', fw.DEFAULT_CONFIG_PATH]
+    unit = fw.render_unit_file(parse_cli(['--print-unit']), executable='/bin/sh')
+    assert exec_start_words(unit) == ['/bin/sh', '--config', fw.DEFAULT_CONFIG_PATH]
 
 
 def test_unreadable_and_duplicate_config(tmp_path):
@@ -289,7 +289,7 @@ def test_install_fills_empty_patterns_and_reports_config_write_errors(tmp_path, 
         systemd_available=True,
         unit_dir=str(unit_dir),
         systemctl=ok_systemctl,
-        executable='/bin/fw',
+        executable='/bin/sh',
     )
     assert rc == 0
     assert fw.DEFAULT_PATTERNS_DIR in open(fw.DEFAULT_CONFIG_PATH, encoding='utf-8').read()
@@ -302,7 +302,7 @@ def test_install_fills_empty_patterns_and_reports_config_write_errors(tmp_path, 
         systemd_available=True,
         unit_dir=str(tmp_path / 'units2'),
         systemctl=ok_systemctl,
-        executable='/bin/fw',
+        executable='/bin/sh',
     )
     assert rc == 1
     assert 'cannot write config' in capsys.readouterr().err
@@ -448,7 +448,7 @@ def test_disk_and_memory_limits_load_and_validate(tmp_path):
     again = fw.resolve_settings(parse_cli(['--config', str(generated)]), environ={})
     assert (again.min_free_percent, again.buffer_max_mb) == (2, 8)
     rc, unit = install_over(conf, ['--min-free-percent', '0.25', '--buffer-max-mb', '8', 'p.txt'], tmp_path / 'units')
-    assert rc == 0 and exec_start_words(unit) == ['/bin/fw', '--config', str(conf)]
+    assert rc == 0 and exec_start_words(unit) == ['/bin/sh', '--config', str(conf)]
     assert 'min_free_percent = 0.25\nbuffer_max_mb = 8\n' in conf.read_text()
 
 
@@ -496,7 +496,7 @@ def test_purge_interval_loads_validates_and_round_trips(tmp_path, monkeypatch):
     fw.write_config_file(str(generated), fw.render_config_text(cli))
     assert fw.resolve_settings(parse_cli(['--config', str(generated)]), environ={}).purge_interval == 0
     rc, unit = install_over(conf, ['--purge-interval', '60', 'p.txt'], tmp_path / 'units')
-    assert rc == 0 and exec_start_words(unit) == ['/bin/fw', '--config', str(conf)]
+    assert rc == 0 and exec_start_words(unit) == ['/bin/sh', '--config', str(conf)]
     assert 'purge_interval = 60\n' in conf.read_text()
     conf.write_text('[watch]\npurge_interval = -1\n')
     with pytest.raises(fw.ConfigError, match='watch.purge_interval'):
@@ -530,7 +530,7 @@ def test_position_file_and_resume_max_load_validate_and_round_trip(tmp_path):
     assert (again.position_file, again.resume_max) == ('/x/pos', 0)
     conf.write_text('[watch]\nposition_file = /srv/fw/position\n')
     rc, unit = install_over(conf, ['--position-file', '', '--resume-max', '60', 'p.txt'], tmp_path / 'units')
-    assert rc == 0 and exec_start_words(unit) == ['/bin/fw', '--config', str(conf)]
+    assert rc == 0 and exec_start_words(unit) == ['/bin/sh', '--config', str(conf)]
     assert conf.read_text() == '[watch]\nposition_file = \npatterns = p.txt\nresume_max = 60\n'
     for bad in ('-1', str(30 * 86400 + 1)):
         conf.write_text('[watch]\nresume_max = %s\n' % bad)

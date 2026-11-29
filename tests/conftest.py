@@ -43,6 +43,16 @@ def isolated_firewatcher_config(tmp_path, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def pattern_files_in_the_working_folder(tmp_path_factory, monkeypatch):
+    """p.txt and q.txt, the pattern files many tests name by their bare names, are in the working directory, a folder of
+    its own beside the test's tmp_path: an install refuses a pattern source the service could not load."""
+    folder = tmp_path_factory.mktemp('cwd')
+    for name in ('p.txt', 'q.txt'):
+        (folder / name).write_text('HIT\n')
+    monkeypatch.chdir(folder)
+
+
+@pytest.fixture(autouse=True)
 def the_real_systemctl_is_never_run(monkeypatch):
     """A test that installs without a systemctl of its own, and has not replaced subprocess.run either, fails instead of
     running the host's systemctl."""
@@ -124,7 +134,7 @@ def install_over(conf, argv, unit_dir, systemctl=None):
     None when there is no unit file). A test of a refused or failed install compares it with the text before the call."""
     args = parse_cli(['--install-service', '--no-enable', '--config', str(conf)] + list(argv))
     rc = fw.install_service(args, systemd_available=True, unit_dir=str(unit_dir), systemctl=systemctl or ok_systemctl,
-                            executable='/bin/fw')
+                            executable='/bin/sh')
     unit = os.path.join(str(unit_dir), 'firewatcher.service')
     return rc, (open(unit, encoding='utf-8').read() if os.path.exists(unit) else None)
 

@@ -144,7 +144,7 @@ def test_parser_accepts_the_hidden_workers_flag():
 def test_main_install_defaults_pattern_dir(tmp_path, monkeypatch):
     monkeypatch.setattr(fw, 'systemd_is_available', lambda: True)
     monkeypatch.setattr(fw, 'SYSTEMD_UNIT_DIR', str(tmp_path / 'units'))
-    monkeypatch.setattr(fw, 'resolve_executable', lambda: '/bin/fw')
+    monkeypatch.setattr(fw, 'resolve_executable', lambda: '/bin/sh')
     calls = []
     monkeypatch.setattr(fw, '_run_systemctl', lambda systemctl, *cmd: calls.append(cmd) or ok_systemctl())
     assert fw.main(['--install-service', '--no-enable', '-o', str(tmp_path / 'out')]) == 0

@@ -93,5 +93,5 @@ def test_an_empty_tail_lines_flag_is_not_passed_as_in_the_config(tmp_path, monke
     assert settings.tail_lines == '7'
     # nor does an install with it write it into the config
     rc, unit = install_over(conf, ['--tail-lines', '', 'p.txt'], tmp_path / 'units')
-    assert rc == 0 and exec_start_words(unit) == ['/bin/fw', '--config', str(conf)]
+    assert rc == 0 and exec_start_words(unit) == ['/bin/sh', '--config', str(conf)]
     assert conf.read_text() == '[watch]\ntail_lines = 7\npatterns = p.txt\n'
