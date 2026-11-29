@@ -921,10 +921,132 @@ def test_the_new_text_is_on_disk_before_it_replaces_the_config(tmp_path, monkeyp
     conf.write_text('[watch]\npatterns = p.txt\n')
     events = []
     real_fsync, real_replace = fw._fsync_fd, os.replace
-    monkeypatch.setattr(fw, '_fsync_fd', lambda fd: events.append('fsync') or real_fsync(fd))
-    monkeypatch.setattr(fw.os, 'replace', lambda a, b: events.append('replace') or real_replace(a, b))
+    # synced with every byte in the file: a sync before the write would leave the data to the next flush
+    monkeypatch.setattr(fw, '_fsync_fd', lambda fd: events.append(('fsync', os.fstat(fd).st_size)) or real_fsync(fd))
+    monkeypatch.setattr(fw.os, 'replace', lambda a, b: events.append(('replace', os.stat(a).st_size)) or real_replace(a, b))
     assert install_over(conf, ['-t', '5'], tmp_path / 'units')[0] == 0
-    assert events == ['fsync', 'replace']
+    size = len('[watch]\npatterns = p.txt\ncapture_time = 5\n')
+    assert events == [('fsync', size), ('replace', size)]
+
+
+def test_a_new_config_is_synced_with_its_text_in_it(tmp_path, monkeypatch):
+    # else a crash right after leaves an empty config, which the next install takes for the operator's own
+    seen = []
+    real_fsync = fw._fsync_fd
+    monkeypatch.setattr(fw, '_fsync_fd', lambda fd: seen.append(os.fstat(fd).st_size) or real_fsync(fd))
+    text = '[watch]\npatterns = p.txt\n'
+    fw.write_config_file(str(tmp_path / 'new.conf'), text)
+    assert seen == [len(text)]
+
+
+def test_the_file_beside_the_config_has_one_name_and_a_leftover_of_it_is_removed_first(tmp_path):
+    # a kill between the write and the rename leaves the new settings, the topic among them, in it
+    conf = tmp_path / 'fw.conf'
+    conf.write_text('[watch]\npatterns = p.txt\n')
+    leftover = tmp_path / 'fw.conf.install.tmp'
+    leftover.write_text('[notify]\nntfy_url = https://ntfy.example/stale-topic\n')
+    os.chmod(str(leftover), 0o666)
+    assert install_over(conf, ['-t', '5'], tmp_path / 'units')[0] == 0
+    assert not leftover.exists() and [name for name in os.listdir(str(tmp_path)) if 'tmp' in name] == []
+    # a link planted at that name is replaced, not written through
+    elsewhere = tmp_path / 'elsewhere'
+    elsewhere.write_text('keep\n')
+    leftover.symlink_to(elsewhere)
+    assert install_over(conf, ['-t', '6'], tmp_path / 'units')[0] == 0
+    assert elsewhere.read_text() == 'keep\n' and not os.path.lexists(str(leftover))
+    assert conf.read_text() == '[watch]\npatterns = p.txt\ncapture_time = 6\n'
+
+
+def test_a_config_that_cannot_be_renamed_over_is_written_in_place(tmp_path, capsys, monkeypatch):
+    # a file bind-mounted alone into a container: rename(2) gives EBUSY
+    conf = tmp_path / 'fw.conf'
+    conf.write_text('[watch]\npatterns = p.txt\n')
+    os.chmod(str(conf), 0o640)
+    stamp = os.stat(str(conf))
+    real_replace = os.replace
+
+    def replace(src, dst):
+        if dst == str(conf):
+            raise OSError(errno.EBUSY, 'Device or resource busy', dst)
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(fw.os, 'replace', replace)
+    rc, unit = install_over(conf, ['-t', '5', '--ntfy-url', 'https://ntfy.example/secret-topic'], tmp_path / 'units')
+    assert rc == 0 and unit is not None
+    after = os.stat(str(conf))
+    assert after.st_ino == stamp.st_ino and after.st_mode & 0o7777 == 0o600
+    assert conf.read_text() == ('[watch]\npatterns = p.txt\ncapture_time = 5\n\n'
+                                '[notify]\nntfy_url = https://ntfy.example/secret-topic\n')
+    assert [name for name in os.listdir(str(tmp_path)) if name.startswith('fw.conf')] == ['fw.conf']
+    assert service_settings(unit).capture_time == 5
+
+
+def test_an_in_place_write_that_fails_puts_the_old_bytes_back_and_says_what_to_do(tmp_path, capsys, monkeypatch):
+    conf = tmp_path / 'fw.conf'
+    before = '[watch]\npatterns = p.txt\n'
+    conf.write_text(before)
+    real_replace, real_fsync = os.replace, fw._fsync_fd
+    syncs = []
+
+    def replace(src, dst):
+        if dst == str(conf):
+            raise OSError(errno.EBUSY, 'Device or resource busy', dst)
+        return real_replace(src, dst)
+
+    def fsync(fd):
+        syncs.append(fd)
+        if len(syncs) > 1:  # the file beside the config went through; the one in place does not
+            raise OSError(errno.EIO, 'Input/output error')
+        return real_fsync(fd)
+
+    monkeypatch.setattr(fw.os, 'replace', replace)
+    monkeypatch.setattr(fw, '_fsync_fd', fsync)
+    rc, unit = install_over(conf, ['-t', '5'], tmp_path / 'units')
+    assert rc == 1 and unit is None and conf.read_text() == before
+    assert [name for name in os.listdir(str(tmp_path)) if name.startswith('fw.conf')] == ['fw.conf']
+    err = capsys.readouterr().err
+    assert 'cannot write config %s' % conf in err and 'set the settings in it by hand and install without them' in err
+
+
+def test_a_config_that_cannot_be_written_says_what_to_do_but_a_new_one_has_no_such_remedy(tmp_path, capsys):
+    conf = tmp_path / 'fw.conf'
+    conf.write_text('[watch]\npatterns = p.txt\n')
+    with file_size_limit(10):
+        rc, _unit = install_over(conf, ['-t', '5'], tmp_path / 'units')
+    assert rc == 1
+    err = capsys.readouterr().err
+    assert err.count('cannot write config %s' % conf) == 1
+    assert 'set the settings in it by hand and install without them' in err
+    with file_size_limit(10):
+        rc = fw.install_service(parse_cli(['--install-service', '--no-enable', str(tmp_path / 'p.txt')]),
+                                systemd_available=True, unit_dir=str(tmp_path / 'units'), systemctl=ok_systemctl,
+                                executable='/bin/fw')
+    assert rc == 1
+    err = capsys.readouterr().err
+    assert 'cannot write config %s' % fw.DEFAULT_CONFIG_PATH in err and 'by hand' not in err
+
+
+def test_a_config_path_that_is_a_dangling_link_is_not_written_through(tmp_path, capsys):
+    # the exclusive create refuses a link, as it refuses any name that is taken: nothing appears at the link's target
+    target = tmp_path / 'gone.conf'
+    link = tmp_path / 'firewatcher.conf'  # the default config path conftest points into tmp_path
+    assert fw.DEFAULT_CONFIG_PATH == str(link)
+    link.symlink_to(target)
+    args = parse_cli(['--install-service', str(tmp_path / 'p.txt')])
+    rc = fw.install_service(args, systemd_available=True, unit_dir=str(tmp_path / 'units'), systemctl=ok_systemctl,
+                            executable='/bin/fw')
+    assert rc == 1 and not target.exists() and os.path.islink(str(link))
+    assert not (tmp_path / 'units').exists() and 'cannot write config %s' % link in capsys.readouterr().err
+
+
+@pytest.mark.skipif(not hasattr(os, 'geteuid') or os.geteuid() != 0, reason='giving a file to another user takes root')
+def test_the_replaced_config_keeps_its_owner(tmp_path):
+    conf = tmp_path / 'fw.conf'
+    conf.write_text('[watch]\npatterns = p.txt\n')
+    os.chown(str(conf), 4321, 8765)
+    assert install_over(conf, ['-t', '5'], tmp_path / 'units')[0] == 0
+    after = os.stat(str(conf))
+    assert (after.st_uid, after.st_gid) == (4321, 8765) and conf.read_text().endswith('capture_time = 5\n')
 
 
 def test_a_config_that_cannot_be_written_is_left_whole_and_nothing_else_is_written(tmp_path, capsys):
@@ -961,11 +1083,11 @@ def test_a_config_that_cannot_be_put_back_is_said(tmp_path, capsys, monkeypatch)
     real_replace = fw.replace_config_file
     calls = []
 
-    def replace(path, data):
+    def replace(path, data, mode=None):
         calls.append(path)
         if len(calls) > 1:
             raise PermissionError(errno.EACCES, 'Permission denied', path)
-        return real_replace(path, data)
+        return real_replace(path, data, mode)
 
     monkeypatch.setattr(fw, 'replace_config_file', replace)
     systemctl = Systemctl(str(tmp_path / 'units' / 'firewatcher.service'), lambda cmd: 3 if 'daemon-reload' in cmd else 0)
@@ -1041,19 +1163,108 @@ def test_a_new_config_with_an_empty_ntfy_url_still_gets_a_topic_of_its_own(tmp_p
         assert '\nntfy_url = https://ntfy.sh/firewatcher-' in config.read()
 
 
-@pytest.mark.parametrize('mode, warned', [(0o600, False), (0o640, True), (0o644, True)])
-def test_install_warns_when_other_users_can_read_the_config_that_holds_the_topic(tmp_path, capsys, mode, warned):
+@pytest.mark.parametrize('before, after', [(0o640, 0o600), (0o644, 0o600), (0o604, 0o600), (0o755, 0o700), (0o664, 0o600)])
+def test_a_topic_written_into_a_config_others_can_read_takes_group_and_other_access_off_it(tmp_path, capsys, before, after):
     conf = tmp_path / 'fw.conf'
     conf.write_text('[watch]\npatterns = %s\n' % (tmp_path / 'patterns.d'))
-    os.chmod(str(conf), mode)
+    os.chmod(str(conf), before)
     rc, unit = install_over(conf, ['--ntfy-url', 'https://ntfy.example/secret-topic'], tmp_path / 'units')
     assert rc == 0 and 'secret-topic' not in unit and 'secret-topic' in conf.read_text()
+    assert os.stat(str(conf)).st_mode & 0o7777 == after
+    captured = capsys.readouterr()
+    assert 'Took group and other access off %s (mode %04o, now %04o)' % (conf, before, after) in captured.out
+    assert 'secret-topic' not in captured.out + captured.err
+    # one line, once: the same install again finds nothing to change
+    install_over(conf, ['--ntfy-url', 'https://ntfy.example/secret-topic'], tmp_path / 'units')
+    assert 'Took group' not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize('secret', ['[notify]\nntfy_url = https://ntfy.example/secret-topic\n', '[notify]\ntoken = tk_abc\n',
+                                    '[llm]\napi_key = sk-abc\n', '[notify]\nevents_token = ev-abc\n'])
+def test_a_secret_a_config_holds_already_takes_group_and_other_access_off_it_without_a_rewrite(tmp_path, capsys, secret):
+    conf = tmp_path / 'fw.conf'
+    conf.write_text('[watch]\npatterns = p.txt\n' + secret)
+    os.chmod(str(conf), 0o644)
+    stamp = os.stat(str(conf))
+    rc, unit = install_over(conf, [], tmp_path / 'units')
+    assert rc == 0
+    after = os.stat(str(conf))
+    assert after.st_mode & 0o7777 == 0o600
+    assert (after.st_ino, after.st_mtime_ns) == (stamp.st_ino, stamp.st_mtime_ns)
+    out = capsys.readouterr().out
+    assert 'Took group and other access off %s (mode 0644, now 0600)' % conf in out and 'Wrote the settings' not in out
+
+
+def test_a_config_with_no_secret_keeps_its_mode(tmp_path, capsys):
+    conf = tmp_path / 'fw.conf'
+    conf.write_text('[watch]\npatterns = p.txt\n[notify]\nntfy_url =\ntoken =\n')
+    os.chmod(str(conf), 0o644)
+    for flags in ([], ['-t', '9'], ['--ntfy-url', '']):
+        assert install_over(conf, flags, tmp_path / 'units')[0] == 0
+        assert os.stat(str(conf)).st_mode & 0o7777 == 0o644
+    assert 'Took group' not in capsys.readouterr().out
+    # a config made private by hand is left as it is, and says nothing
+    conf.write_text('[notify]\ntoken = tk_abc\n')
+    os.chmod(str(conf), 0o600)
+    assert install_over(conf, ['-t', '9'], tmp_path / 'units')[0] == 0
+    assert 'Took group' not in capsys.readouterr().out
+
+
+def test_the_new_file_is_private_until_the_settings_are_in_it(tmp_path, monkeypatch):
+    # the settings given can be the topic: the file beside the config is 0600 from its creation until it holds them
+    # all, and only then takes the mode the config is to have
+    conf = tmp_path / 'fw.conf'
+    conf.write_text('[watch]\npatterns = p.txt\n')
+    os.chmod(str(conf), 0o644)
+    seen = []
+    real_fchmod = os.fchmod
+    monkeypatch.setattr(fw.os, 'fchmod', lambda fd, mode: seen.append((os.fstat(fd).st_mode & 0o7777, os.fstat(fd).st_size, mode))
+                        or real_fchmod(fd, mode))
+    rc, _unit = install_over(conf, ['--ntfy-url', 'https://ntfy.example/secret-topic'], tmp_path / 'units')
+    assert rc == 0 and len(seen) == 1
+    assert seen[0] == (0o600, conf.stat().st_size, 0o600)
+    # a config that is not private to begin with and holds no secret gets its settings in a 0600 file too
+    conf.write_text('[watch]\npatterns = p.txt\n')
+    os.chmod(str(conf), 0o644)
+    del seen[:]
+    assert install_over(conf, ['-t', '9'], tmp_path / 'units')[0] == 0
+    assert seen == [(0o600, conf.stat().st_size, 0o644)] and conf.stat().st_mode & 0o7777 == 0o644
+
+
+@pytest.mark.parametrize('text_changes', [True, False])
+@pytest.mark.parametrize('failing', ['daemon-reload', 'enable'])
+def test_a_failed_step_puts_back_the_mode_the_config_had(tmp_path, capsys, failing, text_changes):
+    conf = tmp_path / 'fw.conf'
+    before = b'[watch]\npatterns = p.txt\n[notify]\nntfy_url = https://ntfy.example/old-topic\n'
+    conf.write_bytes(before)
+    os.chmod(str(conf), 0o644)
+    argv = ['--install-service', '--config', str(conf)] + (['-t', '9'] if text_changes else [])
+    systemctl = Systemctl(str(tmp_path / 'units' / 'firewatcher.service'), lambda cmd: 4 if failing in cmd else 0)
+    assert fw.install_service(parse_cli(argv), systemd_available=True, unit_dir=str(tmp_path / 'units'),
+                              systemctl=systemctl, executable='/bin/fw') == 4
+    assert conf.read_bytes() == before and os.stat(str(conf)).st_mode & 0o7777 == 0o644
     err = capsys.readouterr().err
-    assert ('other users can read %s (mode %04o)' % (conf, mode) in err) == warned
-    assert 'secret-topic' not in err
-    # no flag naming the topic, no warning
-    install_over(conf, ['-t', '9'], tmp_path / 'units')
-    assert 'other users can read' not in capsys.readouterr().err
+    assert 'Put back %s as it was' % conf in err
+    assert [name for name in os.listdir(str(tmp_path)) if name.startswith('fw.conf')] == ['fw.conf']
+    # the same command, run again, starts where this one did
+    assert fw.install_service(parse_cli(argv), systemd_available=True, unit_dir=str(tmp_path / 'units'),
+                              systemctl=ok_systemctl, executable='/bin/fw') == 0
+    assert os.stat(str(conf)).st_mode & 0o7777 == 0o600
+
+
+def test_a_config_whose_mode_cannot_be_changed_stops_the_install_with_what_to_do(tmp_path, capsys, monkeypatch):
+    conf = tmp_path / 'fw.conf'
+    conf.write_text('[watch]\npatterns = p.txt\n[notify]\nntfy_url = https://ntfy.example/old-topic\n')
+    os.chmod(str(conf), 0o644)
+
+    def refused(path, mode):
+        raise PermissionError(errno.EPERM, 'Operation not permitted', str(path))
+
+    monkeypatch.setattr(fw.os, 'chmod', refused)
+    rc, unit = install_over(conf, [], tmp_path / 'units')
+    assert rc == 1 and unit is None
+    err = capsys.readouterr().err
+    assert 'cannot write config %s' % conf in err and 'old-topic' not in err and 'Traceback' not in err
 
 
 def test_a_reinstall_over_a_unit_with_the_flags_on_execstart_moves_them_into_the_config(tmp_path):

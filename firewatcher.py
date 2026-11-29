@@ -1328,6 +1328,9 @@ def write_config_file(path, text):
 	try:
 		with os.fdopen(fd, 'wb') as fh:
 			fh.write(payload)
+			fh.flush()
+			# else a crash right after leaves an empty config that the next install takes for the operator's own
+			_fsync_fd(fh.fileno())
 	except BaseException:
 		# A partial config would be taken for the operator's own by the next install.
 		try:
@@ -1337,28 +1340,67 @@ def write_config_file(path, text):
 		raise
 
 
-def replace_config_file(path, data):
-	"""Write data over the config file at path (through a symlink, over its target), keeping the file's mode and owner:
-	into a new file beside it, synced, then renamed over it, so a failure or a crash leaves the old text whole."""
-	import tempfile
+def _remove_if_there(path):
+	try:
+		os.remove(path)
+	except FileNotFoundError:
+		pass
+
+
+def replace_config_file(path, data, mode=None):
+	"""Write data over the config file at path (through a symlink, over its target), keeping the file's owner and, unless
+	mode is given, its mode: into a new file beside it, 0600 until the data is in it, synced, then renamed over it, so a
+	failure or a crash leaves the old text whole. The new file has one name, which a crash may leave behind: it is
+	removed first, so no copy of the settings stays. A file that cannot be renamed over because it is mounted on its own
+	(a bind mount of one file) is written in place."""
 	target = os.path.realpath(path)
 	old = os.stat(target)
-	fd, temp = tempfile.mkstemp(prefix=os.path.basename(target) + '.', suffix='.tmp', dir=os.path.dirname(target))
+	mode = stat.S_IMODE(old.st_mode) if mode is None else mode
+	temp = target + '.install.tmp'
+	_remove_if_there(temp)
+	fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
 	try:
 		with os.fdopen(fd, 'wb') as fh:
 			# chown first: it can clear the mode's set-id bits
 			os.fchown(fh.fileno(), old.st_uid, old.st_gid)
-			os.fchmod(fh.fileno(), stat.S_IMODE(old.st_mode))
 			fh.write(data)
 			fh.flush()
+			os.fchmod(fh.fileno(), mode)
 			_fsync_fd(fh.fileno())
-		os.replace(temp, target)
+		try:
+			os.replace(temp, target)
+		except OSError as exc:
+			if exc.errno != errno.EBUSY:
+				raise
+			_write_in_place(target, data, stat.S_IMODE(old.st_mode), mode)
+			os.remove(temp)
 	except BaseException:
 		try:
 			os.remove(temp)
 		except OSError:
 			pass
 		raise
+
+
+def _write_in_place(target, data, old_mode, mode):
+	"""data over the file at target, which keeps its inode, owner and links; mode is never wider than before while the
+	bytes go in. A write that fails puts the old bytes back as far as it can."""
+	with open(target, 'rb') as fh:
+		before = fh.read()
+	os.chmod(target, old_mode & mode)
+	try:
+		with open(target, 'wb') as fh:
+			fh.write(data)
+			fh.flush()
+			_fsync_fd(fh.fileno())
+	except BaseException:
+		try:
+			with open(target, 'wb') as fh:
+				fh.write(before)
+		except OSError:
+			pass
+		raise
+	os.chmod(target, mode)
 
 
 _KIND = dict((attr, kind) for _section, _key, attr, kind in _CONFIG_KEYS)
@@ -1468,8 +1510,8 @@ def _set_in_config(text, changes):
 
 
 def _check_config(text, path, expected):
-	"""ConfigError unless the config's reader reads each setting in expected ({Settings attribute: value}) back from
-	text as it is there. The message names keys, never values, which can be secrets."""
+	"""The settings the config's reader reads from text, or ConfigError unless it reads each one in expected ({Settings
+	attribute: value}) back as it is there. The message names keys, never values, which can be secrets."""
 	try:
 		got = _config_values(text, path)
 	except ConfigError:
@@ -1482,6 +1524,16 @@ def _check_config(text, path, expected):
 		raise ConfigError('cannot write the settings into %s: it would read %s back otherwise (a value there cannot '
 						  'hold a newline or start or end with a space, nor a path in a list hold a comma or start with '
 						  '# or ;). Nothing was written' % (path, ', '.join(wrong)))
+	return got
+
+
+# The settings that are secrets: the ntfy URL is one on a public ntfy server, where whoever has the topic reads every push.
+_SECRET_ATTRS = ('ntfy_url', 'ntfy_token', 'llm_api_key', 'events_token')
+
+
+def _holds_secret(values):
+	"""Whether a config's settings ({Settings attribute: value}, as _config_values reads them) include a secret."""
+	return any(values.get(attr) for attr in _SECRET_ATTRS)
 
 
 def _prepare_unit_settings(args, raw=None):
@@ -2903,9 +2955,10 @@ def _seed_example_patterns(pattern_paths):
 
 
 def _render_install(args, raw=None, executable=None):
-	"""(settings, parsed command line, unit file name, unit text, config text, the config's bytes before), after every
-	check the install runs; ConfigError or ValueError when one refuses. The config text is what the install writes to
-	the config, None when it leaves the file as it is; the bytes before are None when there is no config yet.
+	"""(settings, parsed command line, unit file name, unit text, config text, the config's bytes before, whether the
+	config holds a secret), after every check the install runs; ConfigError or ValueError when one refuses. The config
+	text is what the install writes to the config, None when it leaves the file as it is; the bytes before are None when
+	there is no config yet.
 	--print-unit and --install-service both call it, so a print shows what the install would write, or its refusal."""
 	resolved, raw = _prepare_unit_settings(args, raw=raw)
 	unit_name = unit_filename(resolved.unit_name)
@@ -2920,7 +2973,7 @@ def _render_install(args, raw=None, executable=None):
 		old = _config_values(text, path)
 		changes = dict((attr, value) for attr, value in given.items() if old.get(attr) != _as_read(_KIND[attr], value))
 		if not changes:
-			return resolved, raw, unit_name, unit_text, None, old_config
+			return resolved, raw, unit_name, unit_text, None, old_config, _holds_secret(old)
 		config_text = _set_in_config(text, changes)
 		expected = dict(old)
 	else:
@@ -2930,8 +2983,8 @@ def _render_install(args, raw=None, executable=None):
 			changes.pop('ntfy_url', None)  # a new config gets a topic of its own for an empty one
 		expected = {}
 	expected.update((attr, _as_read(_KIND[attr], value)) for attr, value in changes.items())
-	_check_config(config_text, path, expected)
-	return resolved, raw, unit_name, unit_text, config_text, old_config
+	read = _check_config(config_text, path, expected)
+	return resolved, raw, unit_name, unit_text, config_text, old_config, _holds_secret(read)
 
 
 def install_service(args, systemd_available=None, unit_dir=None, systemctl=None, executable=None, raw=None):
@@ -2944,7 +2997,8 @@ def install_service(args, systemd_available=None, unit_dir=None, systemctl=None,
 		unit_dir = SYSTEMD_UNIT_DIR
 	# Everything is checked and rendered before anything is written, so a refused install leaves nothing behind.
 	try:
-		resolved, raw, unit_name, unit_text, config_text, old_config = _render_install(args, raw=raw, executable=executable)
+		resolved, raw, unit_name, unit_text, config_text, old_config, has_secret = _render_install(
+			args, raw=raw, executable=executable)
 	except (ConfigError, ValueError) as exc:
 		print(str(exc), file=sys.stderr)
 		return 2
@@ -2955,28 +3009,28 @@ def install_service(args, systemd_available=None, unit_dir=None, systemctl=None,
 	# The output folder and the example patterns stay: they hold nothing that changes what the next install does.
 	created = []
 	changed_config = False
-	if config_text is not None:
-		try:
-			if old_config is None:
-				write_config_file(config_path, config_text)
-			else:
-				replace_config_file(config_path, config_text.encode('utf-8'))
-		except OSError as exc:
-			print('cannot write config %s: %s' % (config_path, exc), file=sys.stderr)
-			return 1
+	old_mode = new_mode = None
+	try:
 		if old_config is None:
+			write_config_file(config_path, config_text)
 			created.append(config_path)
 		else:
-			changed_config = True
-			print(f"Wrote the settings given into {config_path}")
-	if old_config is not None and getattr(raw, 'ntfy_url', None):
-		try:
-			mode = stat.S_IMODE(os.stat(config_path).st_mode)
-		except OSError:
-			mode = 0
-		if mode & 0o077:
-			print(f"Warning: other users can read {config_path} (mode {mode:04o}), which holds the ntfy URL; "
-				  f"chmod 600 {config_path} to keep the topic private.", file=sys.stderr)
+			old_mode = stat.S_IMODE(os.stat(config_path).st_mode)
+			if has_secret and old_mode & 0o077:
+				# a secret is not left where group or other can read it: the new file is made so, not changed after
+				new_mode = old_mode & ~0o077
+			if config_text is not None:
+				replace_config_file(config_path, config_text.encode('utf-8'), mode=new_mode)
+				print(f"Wrote the settings given into {config_path}")
+			elif new_mode is not None:
+				os.chmod(config_path, new_mode)
+			changed_config = config_text is not None or new_mode is not None
+			if new_mode is not None:
+				print(f"Took group and other access off {config_path} (mode {old_mode:04o}, now {new_mode:04o}): it holds a secret")
+	except OSError as exc:
+		print(f'cannot write config {config_path}: {exc}'
+			  + ('' if old_config is None else '; set the settings in it by hand and install without them'), file=sys.stderr)
+		return 1
 
 	unit_path = os.path.join(unit_dir, unit_name)
 	# What a failed step puts back or takes away: the unit this run replaced (its text), whether that unit was enabled
@@ -3004,7 +3058,7 @@ def install_service(args, systemd_available=None, unit_dir=None, systemctl=None,
 				print(f"Removed {path}, which this install created", file=sys.stderr)
 		if changed_config:
 			try:
-				replace_config_file(config_path, old_config)
+				replace_config_file(config_path, old_config, mode=old_mode)
 			except OSError as exc:
 				print(f"cannot put back {config_path}: {exc}", file=sys.stderr)
 			else:
