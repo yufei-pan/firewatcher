@@ -1894,11 +1894,15 @@ def test_a_pattern_path_given_as_a_flag_that_the_installers_folder_lacks_refuses
 def test_a_pattern_path_in_the_config_is_checked_as_the_service_reads_it_from_the_root(tmp_path, capsys, monkeypatch):
     # the config's path is read by the service as it stands, from /: a path that exists from there is no reason to refuse
     # (the installer's folder, which lacks it, is no part of it), and one that exists only in the installer's folder is
+    monkeypatch.setattr(fw.syslog, 'syslog', lambda *args: None)
     relative = os.path.relpath(P, '/')
     assert not os.path.isabs(relative) and not os.path.exists(relative)
-    rc, systemctl, conf, unit_dir = over_a_running_unit(tmp_path, [], '[watch]\npatterns = %s\n' % relative)
+    text = '[watch]\npatterns = %s\n[notify]\nalways_notify = %s\n' % (relative, relative)
+    rc, systemctl, conf, unit_dir = over_a_running_unit(tmp_path, [], text)
     assert rc == 0 and 'restart' in systemctl.verbs()
-    assert conf.read_text() == '[watch]\npatterns = %s\n' % relative
+    assert conf.read_text() == text
+    # the always_notify path is found from / too: the install-time load of it did not say a file was missing
+    assert 'not found' not in capsys.readouterr().out
     folder = tmp_path / 'folder'
     folder.mkdir()
     (folder / 'only-here.txt').write_text('HIT\n')
@@ -1909,6 +1913,18 @@ def test_a_pattern_path_in_the_config_is_checked_as_the_service_reads_it_from_th
     rc, systemctl, conf, unit_dir = over_a_running_unit(other, [], '[watch]\npatterns = only-here.txt\n')
     assert rc == 2 and systemctl.calls == []
     assert capsys.readouterr().err == "No usable patterns in ['/only-here.txt']: the service would exit at start, so it is not installed\n"
+
+
+def test_an_empty_pattern_path_is_not_the_working_folder(tmp_path, capsys, monkeypatch):
+    # "$PATTERNS" with PATTERNS unset: joined to the folder it would be that folder, and every file in it a pattern source
+    folder = tmp_path / 'folder'
+    folder.mkdir()
+    (folder / 'p.txt').write_text('HIT\n')
+    monkeypatch.chdir(folder)
+    rc = fw.install_service(parse_cli(['--install-service', '']), systemd_available=True, unit_dir=str(tmp_path / 'units'),
+                            systemctl=ok_systemctl, executable='/bin/sh')
+    assert rc == 2 and not os.path.exists(fw.DEFAULT_CONFIG_PATH) and not (tmp_path / 'units').exists()
+    assert capsys.readouterr().err.count('\n') == 1
 
 
 def test_a_relative_path_that_starts_with_a_comment_character_is_written_absolute_and_read_back(tmp_path, monkeypatch):
