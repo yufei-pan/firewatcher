@@ -2965,7 +2965,7 @@ def _run_systemctl(systemctl, *cmd):
 
 def _looks_like_pattern_dir(path):
 	# without its trailing slash: isfile does not see a file under one, and the folder made there would fail
-	if os.path.isfile(path.rstrip(os.sep) or path):
+	if os.path.isfile(path.rstrip(os.sep)):
 		return False
 	if os.path.isdir(path):
 		return True
