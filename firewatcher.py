@@ -24,13 +24,14 @@ import unicodedata
 import configparser
 import queue
 import signal
+import shlex
 import socket
 import stat
 import syslog
 import threading
 import zlib
 
-version = '1.73'
+version = '1.74'
 __version__ = version
 
 DEFAULT_OUTPUT_FOLDER = '/var/log/captured_messages/'
@@ -659,6 +660,8 @@ def load_patterns(pattern_files):
 	"""Load patterns from a file and compile them if regex is used."""
 	rtn_patterns = {}
 	for pattern_file in expand_pattern_sources(pattern_files):
+		if not pattern_file:  # an empty name is no file: the config's reader drops one, so it is not a missing file to report
+			continue
 		if not os.path.exists(pattern_file):
 			print(f"Pattern file not found: {pattern_file}")
 			continue
@@ -821,31 +824,101 @@ def _coerce_bool(value, key):
 		return True
 	if text in ('0', 'false', 'no', 'off'):
 		return False
-	raise ConfigError('invalid boolean for %s: %s' % (key, value if text else 'empty'))
+	# the message names the key, never the value: a mistyped key can hold a secret, such as the ntfy URL
+	raise ConfigError('invalid boolean for %s: %s' % (key, 'not true or false' if text else 'empty'))
 
 
 def _coerce_float(value, key):
 	try:
 		return float(str(value).strip().rstrip('%'))
 	except (TypeError, ValueError):
-		raise ConfigError('invalid number for %s: %s' % (key, value))
+		pass  # raised below, outside the handler: the ValueError's text holds the value, which can be a secret
+	raise ConfigError('invalid number for %s' % key)
 
 
 def _coerce_int(value, key):
 	try:
 		return int(str(value).strip())
 	except (TypeError, ValueError):
-		raise ConfigError('invalid integer for %s: %s' % (key, value))
+		pass  # raised below, outside the handler: the ValueError's text holds the value, which can be a secret
+	raise ConfigError('invalid integer for %s' % key)
+
+
+# Every setting the config file holds, as (section, key, Settings attribute, kind), in the order a new config lists
+# them. The reader takes each by its kind, and an install writes the settings it is given by the same table. [llm] note
+# is also read for notes (see _config_values).
+_CONFIG_KEYS = (
+	('watch', 'patterns', 'pattern_file', 'patterns'),
+	('watch', 'log_file', 'log_file', 'path'),
+	('watch', 'capture_time', 'capture_time', 'int'),
+	('watch', 'capture_time_max', 'capture_time_max', 'int'),
+	('watch', 'output_folder', 'output_folder', 'path'),
+	('watch', 'fallback_folder', 'fallback_folder', 'path'),
+	('watch', 'tail_lines', 'tail_lines', 'str'),
+	('watch', 'filter_only', 'filter_only', 'bool'),
+	('watch', 'compress_after_months', 'compress_after_months', 'int'),
+	('watch', 'delete_after_months', 'delete_after_months', 'int'),
+	('watch', 'capture_line_count_max', 'capture_line_count_max', 'int'),
+	('watch', 'buffer_max_mb', 'buffer_max_mb', 'int'),
+	('watch', 'min_free_percent', 'min_free_percent', 'float'),
+	('watch', 'purge_interval', 'purge_interval', 'int'),
+	('watch', 'position_file', 'position_file', 'path'),
+	('watch', 'resume_max', 'resume_max', 'int'),
+	('llm', 'enabled', 'llm_enabled', 'bool'),
+	('llm', 'base_url', 'llm_base_url', 'str'),
+	('llm', 'model', 'llm_model', 'str'),
+	('llm', 'api_key', 'llm_api_key', 'str'),
+	('llm', 'timeout', 'llm_timeout', 'int'),
+	('llm', 'max_bytes', 'llm_max_bytes', 'int'),
+	('llm', 'notes', 'llm_notes', 'str'),
+	('notify', 'enabled', 'notify_enabled', 'bool'),
+	('notify', 'ntfy_url', 'ntfy_url', 'str'),
+	('notify', 'token', 'ntfy_token', 'str'),
+	('notify', 'priority', 'ntfy_priority', 'int'),
+	('notify', 'timeout', 'ntfy_timeout', 'int'),
+	('notify', 'events_url', 'events_url', 'str'),
+	('notify', 'events_token', 'events_token', 'str'),
+	('notify', 'always_notify', 'always_notify', 'patterns'),
+)
+
+
+class _ConfigParser(configparser.ConfigParser):
+	"""ConfigParser with one rule for a section header on every Python: the first [...] on the line, whatever follows it,
+	as Python 3.6 to 3.9 read it. 3.10 and later take everything up to the last ] on the line, so `[notify] # see
+	[docs]` is the section notify on the one and `notify] # see [docs` on the other: an install on one Python then
+	writes a file that another Python's service reads differently, or refuses for a second [notify]."""
+	SECTCRE = re.compile(r'\[(?P<header>[^]]+)\]')
+
+
+def _read_config(path):
+	"""(bytes, text) of the config file at path: the text as UTF-8, its line ends read as a text-mode open reads them."""
+	try:
+		with open(path, 'rb') as fh:
+			data = fh.read()
+	except OSError as exc:
+		raise ConfigError('cannot read config %s: %s' % (path, exc.strerror or exc))
+	try:
+		text = data.decode('utf-8')
+	except UnicodeError:
+		raise ConfigError('cannot read config %s: it is not UTF-8' % path)
+	return data, text.replace('\r\n', '\n').replace('\r', '\n')
 
 
 def _read_config_file(path):
-	parser = configparser.ConfigParser(interpolation=None)
+	return _config_values(_read_config(path)[1], path)
+
+
+def _config_values(text, path):
+	"""{Settings attribute: value} for each setting a config file's text sets, by ConfigParser's rules."""
+	parser = _ConfigParser(interpolation=None)
+	broken = None
 	try:
-		loaded = parser.read(path, encoding='utf-8')
+		parser.read_string(text, source=path)
 	except configparser.Error as exc:
-		raise ConfigError('cannot read config %s: %s' % (path, _config_error_summary(exc)))
-	if not loaded:
-		raise ConfigError('cannot read config %s' % path)
+		broken = _config_error_summary(exc)
+	if broken is not None:
+		# raised outside the handler, so the error that quotes the offending line is not chained to ours
+		raise ConfigError('cannot read config %s: %s' % (path, broken))
 	values = {}
 
 	def take(section, key, dest, kind):
@@ -866,40 +939,11 @@ def _read_config_file(path):
 		else:
 			values[dest] = str(raw).strip()
 
-	take('watch', 'patterns', 'pattern_file', 'patterns')
-	take('watch', 'log_file', 'log_file', 'path')
-	take('watch', 'capture_time', 'capture_time', 'int')
-	take('watch', 'capture_time_max', 'capture_time_max', 'int')
-	take('watch', 'output_folder', 'output_folder', 'path')
-	take('watch', 'fallback_folder', 'fallback_folder', 'path')
-	take('watch', 'tail_lines', 'tail_lines', 'str')
-	take('watch', 'filter_only', 'filter_only', 'bool')
-	take('watch', 'compress_after_months', 'compress_after_months', 'int')
-	take('watch', 'delete_after_months', 'delete_after_months', 'int')
-	take('watch', 'capture_line_count_max', 'capture_line_count_max', 'int')
-	take('watch', 'buffer_max_mb', 'buffer_max_mb', 'int')
-	take('watch', 'min_free_percent', 'min_free_percent', 'float')
-	take('watch', 'purge_interval', 'purge_interval', 'int')
-	take('watch', 'position_file', 'position_file', 'path')
-	take('watch', 'resume_max', 'resume_max', 'int')
-	take('llm', 'enabled', 'llm_enabled', 'bool')
-	take('llm', 'base_url', 'llm_base_url', 'str')
-	take('llm', 'model', 'llm_model', 'str')
-	take('llm', 'api_key', 'llm_api_key', 'str')
-	take('llm', 'timeout', 'llm_timeout', 'int')
-	take('llm', 'max_bytes', 'llm_max_bytes', 'int')
-	take('llm', 'notes', 'llm_notes', 'str')
+	for section, key, dest, kind in _CONFIG_KEYS:
+		take(section, key, dest, kind)
 	# Every generated config has an empty `notes =`, which must not hide `note =`.
 	if not values.get('llm_notes'):
 		take('llm', 'note', 'llm_notes', 'str')
-	take('notify', 'enabled', 'notify_enabled', 'bool')
-	take('notify', 'ntfy_url', 'ntfy_url', 'str')
-	take('notify', 'token', 'ntfy_token', 'str')
-	take('notify', 'priority', 'ntfy_priority', 'int')
-	take('notify', 'timeout', 'ntfy_timeout', 'int')
-	take('notify', 'events_url', 'events_url', 'str')
-	take('notify', 'events_token', 'events_token', 'str')
-	take('notify', 'always_notify', 'always_notify', 'patterns')
 	return values
 
 
@@ -912,9 +956,8 @@ def _config_error_summary(exc):
 	return str(exc)
 
 
-# The flags that set a setting, as (argparse dest, flag), in the order a unit's ExecStart repeats them. A boolean
-# False is --no-<flag>. An empty --log-file, -o or --tail-lines is not passed, as an empty value in the config is not
-# set; any other empty value, such as --llm-notes '', overrides the config.
+# The flags that set a setting, as (argparse dest, flag). An empty --log-file, -o or --tail-lines is not given, as an
+# empty value in the config is not set; any other empty value, such as --llm-notes '', overrides the config.
 _SETTING_FLAGS = (
 	('log_file', '--log-file'), ('capture_time', '-t'), ('capture_time_max', '--capture-time-max'),
 	('output_folder', '-o'), ('fallback_folder', '--fallback-folder'), ('tail_lines', '--tail_lines'),
@@ -934,6 +977,10 @@ def _setting_flags(args):
 	"""(Settings attribute, flag, value) for each setting flag in args that was passed."""
 	for dest, flag in _SETTING_FLAGS:
 		value = getattr(args, dest, None)
+		if isinstance(value, str):
+			# a stray space at either end is not part of a path or text: the config's reader strips it, so an install
+			# writes it so, and the URLs are stripped below
+			value = value.strip()
 		if value is not None and (value != '' or dest not in _EMPTY_MEANS_DEFAULT):
 			yield {'llm': 'llm_enabled', 'notify': 'notify_enabled'}.get(dest, dest), flag, value
 
@@ -948,7 +995,10 @@ def resolve_settings(args, environ=None):
 	else:
 		config_path = DEFAULT_CONFIG_PATH
 		required = False
-	config_path = os.path.abspath(config_path)
+	try:
+		config_path = os.path.abspath(config_path)
+	except OSError as exc:  # a relative path, and the current directory is gone
+		raise ConfigError('--config cannot make %r absolute: %s' % (config_path, exc))
 	existed = os.path.isfile(config_path)
 	if not existed:
 		if required:
@@ -966,12 +1016,12 @@ def resolve_settings(args, environ=None):
 		if value or key not in _EMPTY_MEANS_DEFAULT:
 			setattr(settings, key, value)
 	if getattr(args, 'pattern_file', None):
-		settings.pattern_file = list(args.pattern_file)
+		settings.pattern_file = [path.strip() for path in args.pattern_file]
 	for attr, _flag, value in _setting_flags(args):
 		setattr(settings, attr, value)
 	if getattr(args, 'always_notify', None) is not None:
 		# --always-notify '' clears a list set in the config.
-		settings.always_notify = [path for path in args.always_notify if path]
+		settings.always_notify = [path for path in (path.strip() for path in args.always_notify) if path]
 	if LLM_API_KEY_ENV in environ:
 		settings.llm_api_key = environ[LLM_API_KEY_ENV]
 	if NTFY_TOKEN_ENV in environ:
@@ -991,7 +1041,8 @@ def resolve_settings(args, environ=None):
 
 
 def _mount_paths(paths):
-	"""The --requires-mounts-for paths for the unit, with empty ones dropped.
+	"""The --requires-mounts-for paths for the unit, each with a space at either end stripped (as every other path is) and
+	empty ones dropped.
 
 	systemd ignores a relative or unnormalized path in RequiresMountsFor= with a warning, so each path is
 	made absolute and normalized as text ('.', '..', '//' and a trailing '/'). The file system is not
@@ -1002,6 +1053,7 @@ def _mount_paths(paths):
 	before anything is installed."""
 	result = []
 	for path in paths or []:
+		path = path.strip()
 		if not path:
 			continue
 		try:
@@ -1149,7 +1201,7 @@ def userinfo_warnings(settings):
 
 
 def _ini_patterns(paths):
-	paths = list(paths or [])
+	paths = [_ini_text(path) for path in paths or []]
 	if not paths:
 		return ''
 	first = paths[0]
@@ -1303,6 +1355,9 @@ def write_config_file(path, text):
 	try:
 		with os.fdopen(fd, 'wb') as fh:
 			fh.write(payload)
+			fh.flush()
+			# else a crash right after leaves an empty config that the next install takes for the operator's own
+			_fsync_fd(fh.fileno())
 	except BaseException:
 		# A partial config would be taken for the operator's own by the next install.
 		try:
@@ -1312,32 +1367,211 @@ def write_config_file(path, text):
 		raise
 
 
-def _explicit_cli_args(raw):
-	"""Flags the operator actually passed. Omitted flags are not overrides."""
-	parts = []
-	for attr, flag, value in _setting_flags(raw):
-		if isinstance(value, bool):
-			parts.append(flag if value else '--no-' + flag[2:])
-		elif attr == 'llm_notes':
-			# One word, so a note starting with '-' is not read as an option.
-			parts.append(flag + '=' + _note_text(value))
+def _remove_if_there(path):
+	try:
+		os.remove(path)
+	except FileNotFoundError:
+		pass
+
+
+def replace_config_file(path, data, mode=None):
+	"""Write data over the config file at path (through a symlink, over its target), keeping the file's owner and, unless
+	mode is given, its mode: into a new file beside it, 0600 until the data is in it, synced, then renamed over it, so a
+	failure or a crash leaves the old text whole. The new file has one name, which a crash may leave behind: it is
+	removed first, so no copy of the settings stays. A file that cannot be renamed over because it is mounted on its own
+	(a bind mount of one file: EBUSY) is not written: the error goes to the caller, who says so."""
+	target = os.path.realpath(path)
+	old = os.stat(target)
+	mode = stat.S_IMODE(old.st_mode) if mode is None else mode
+	temp = target + '.install.tmp'
+	_remove_if_there(temp)
+	fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+	try:
+		with os.fdopen(fd, 'wb') as fh:
+			# chown first: it can clear the mode's set-id bits
+			os.fchown(fh.fileno(), old.st_uid, old.st_gid)
+			fh.write(data)
+			fh.flush()
+			os.fchmod(fh.fileno(), mode)
+			_fsync_fd(fh.fileno())
+		os.replace(temp, target)
+	except BaseException:
+		try:
+			os.remove(temp)
+		except OSError:
+			pass
+		raise
+
+
+_KIND = dict((attr, kind) for _section, _key, attr, kind in _CONFIG_KEYS)
+
+
+def _settings_given(resolved, raw):
+	"""{Settings attribute: value} for each setting an install's command line gives, as resolved: the setting flags,
+	--always-notify and the pattern arguments, and the default pattern folder when neither those nor the config name
+	one."""
+	given = dict((attr, getattr(resolved, attr)) for attr, _flag, _value in _setting_flags(raw))
+	if getattr(raw, 'always_notify', None) is not None:
+		given['always_notify'] = resolved.always_notify
+	if getattr(raw, 'pattern_file', None) or not resolved.config_has_patterns:
+		given['pattern_file'] = resolved.pattern_file
+	return given
+
+
+def _config_value_text(kind, value):
+	"""value written as a new config writes a setting of that kind."""
+	if kind == 'patterns':
+		return _ini_patterns(value)
+	if kind == 'bool':
+		return 'true' if value else 'false'
+	if kind == 'int':
+		return '%d' % value
+	if kind == 'float':
+		return '%g' % value
+	return _ini_text(value)
+
+
+def _as_read(kind, value):
+	"""value as the config's reader gives it back from what _config_value_text writes, where the file can hold it: a
+	text as the UTF-8 text of its bytes (a path then as _fs_path makes it), a number of another kind as '%g' keeps it."""
+	if kind == 'patterns':
+		return [_fs_path(_strict_utf8(path)) for path in value if path]
+	if kind == 'path':
+		return _fs_path(_strict_utf8(value))
+	if kind == 'str':
+		return _strict_utf8(value)
+	if kind == 'float':
+		return float('%g' % value)
+	return value
+
+
+def _set_in_config(text, changes):
+	"""A config file's text with each setting in changes ({Settings attribute: value}) written in the config's format.
+	Its lines are read by the reader's own patterns and indent rule (_ConfigParser): the
+	line that sets the key in its section ([llm] notes and note both) becomes the new line, at its indent, and its
+	continuation lines go; a key its section lacks goes after the section's last line, at the indent in effect there; a
+	section the file lacks goes at its end. Every other line, comments and blank lines included, stays as it is."""
+	parser = _ConfigParser
+	lines = text.split('\n')
+	if lines[-1] == '':
+		lines.pop()
+	where = {}  # (section, key) -> the indexes of the key's line and of its continuation lines
+	last = {}  # section -> (index of its last line, the indent of its last header or key line)
+	section = key = None
+	level = 0
+	for index, line in enumerate(lines):
+		clean = line.strip()
+		if not clean or clean.startswith(('#', ';')):
+			continue
+		indent = parser.NONSPACECRE.search(line).start()
+		if key is not None and indent > level:
+			where[(section, key)].append(index)
+			last[section] = (index, last[section][1])
+			continue
+		level = indent
+		header = parser.SECTCRE.match(clean)
+		if header:
+			section, key = header.group('header'), None
 		else:
-			parts.extend([flag, '%g' % value if isinstance(value, float) else str(value)])
-	for path in getattr(raw, 'always_notify', None) or []:
-		parts.extend(['--always-notify', path])
-	if getattr(raw, 'pattern_file', None):
-		parts.extend(list(raw.pattern_file))
-	return parts
+			# the reader read this text before, so every other line sets a key
+			key = parser.OPTCRE.match(clean).group('option').rstrip().lower()
+			where[(section, key)] = [index]
+		last[section] = (index, line[:indent])
+	replaced, added, appended = {}, {}, []
+	for section, key, attr, kind in _CONFIG_KEYS:
+		if attr not in changes:
+			continue
+		value = _strict_utf8(_config_value_text(kind, changes[attr]))
+		found = [(name, where[(section, name)]) for name in ((key, 'note') if attr == 'llm_notes' else (key,))
+				 if (section, name) in where]
+		for name, indexes in found:
+			line = lines[indexes[0]]
+			prefix = line[:parser.NONSPACECRE.search(line).start()]
+			replaced[indexes[0]] = prefix + name + ' = ' + value.replace('\n', '\n' + prefix)
+			for index in indexes[1:]:
+				replaced[index] = None
+		if found:
+			continue
+		if section in last:
+			index, prefix = last[section]
+			added.setdefault(index, []).append(prefix + key + ' = ' + value.replace('\n', '\n' + prefix))
+		else:
+			if '[%s]' % section not in appended:
+				appended.extend(['', '[%s]' % section])
+			appended.append(key + ' = ' + value)
+	out = []
+	for index, line in enumerate(lines):
+		line = replaced.get(index, line)
+		if line is not None:
+			out.append(line)
+		out.extend(added.get(index, ()))
+	out.extend(appended[1:] if appended and not out else appended)
+	return '\n'.join(out) + '\n'
+
+
+def _check_config(text, path, expected):
+	"""The settings the config's reader reads from text, or ConfigError unless it reads each one in expected ({Settings
+	attribute: value}) back as it is there. The message names keys, never values, which can be secrets."""
+	try:
+		got = _config_values(text, path)
+	except ConfigError:
+		# a line written into a file whose next line is indented deeper takes that line in as part of its value
+		raise ConfigError('cannot write the settings into %s: the way its lines are indented, they would not read back; '
+						  'set them in it by hand. Nothing was written' % path)
+	wrong = ['%s.%s' % (section, key) for section, key, attr, _kind in _CONFIG_KEYS
+			 if attr in expected and got.get(attr) != expected[attr]]
+	if wrong:
+		# two causes, and the message cannot tell which: a value the install cannot write (a newline, or a comma in a path in a
+		# list, which a hand-set list line splits too), or a layout in which a line written takes in the line after it, where a
+		# hand-set line is read as it is written
+		raise ConfigError('cannot write the settings into %s: it would read %s back otherwise. A newline, or a comma in a path '
+						  'in a list, cannot be written (rename the file, or keep the value off the install); '
+						  'or the way the lines around it are indented would take a line in (set them in it by hand). '
+						  'Nothing was written' % (path, ', '.join(wrong)))
+	return got
+
+
+# The settings that are secrets: the ntfy URL is one on a public ntfy server, where whoever has the topic reads every push.
+_SECRET_ATTRS = ('ntfy_url', 'ntfy_token', 'llm_api_key', 'events_token')
+
+
+def _holds_secret(values):
+	"""Whether a config's settings ({Settings attribute: value}, as _config_values reads them) include a secret."""
+	return any(values.get(attr) for attr in _SECRET_ATTRS)
+
+
+def _service_path(path, flagged):
+	"""path as the service reads it: an absolute path as it is, a relative one under / (systemd starts the service there)
+	when the config holds it, under the folder the install runs in when flagged (a flag); normalized as text (as
+	--config's is), a trailing separator kept because it marks a folder to make. The working folder is looked up only for
+	a relative flagged path; one that is gone is a ConfigError, as for --requires-mounts-for."""
+	if not path or os.path.isabs(path):
+		return path
+	try:
+		base = os.getcwd() if flagged else '/'
+	except OSError as exc:  # the working folder is gone
+		raise ConfigError('cannot make the path %r absolute: the folder the install runs in is gone (%s)'
+						  % (path, exc.strerror or exc))
+	full = os.path.normpath(os.path.join(base, path))
+	return full + os.sep if path.endswith(os.sep) and not full.endswith(os.sep) else full
 
 
 def _prepare_unit_settings(args, raw=None):
-	"""(settings, parsed command line) for a unit, which watches DEFAULT_PATTERNS_DIR when no pattern is given."""
+	"""(settings, parsed command line) for a unit, which watches DEFAULT_PATTERNS_DIR when no pattern is given.
+
+	The pattern and --always-notify paths are made as the service reads them: systemd starts it in /, so one the config
+	holds is read under /, and one given as a flag is made absolute from the working directory, as --config and
+	--requires-mounts-for are, so the config an install writes names the file the install looked at."""
 	if getattr(args, '_resolved', False):
 		resolved, raw = args, args.raw if raw is None else raw
 	else:
 		resolved, raw = resolve_settings(args), args
 	if not resolved.pattern_file:
 		resolved.pattern_file = [DEFAULT_PATTERNS_DIR]
+	flagged = bool(getattr(raw, 'pattern_file', None))
+	resolved.pattern_file = [_service_path(path, flagged) for path in resolved.pattern_file]
+	flagged = getattr(raw, 'always_notify', None) is not None
+	resolved.always_notify = [_service_path(path, flagged) for path in resolved.always_notify]
 	return resolved, raw
 
 
@@ -2655,17 +2889,12 @@ def _quote_unit_path(path):
 	return path
 
 
-def render_unit_file(args, executable=None, config_exists=None, raw=None):
-	"""Render a systemd unit. Does not require systemd to be present."""
-	resolved, raw = _prepare_unit_settings(args, raw=raw)
-	if config_exists is None:
-		config_exists = os.path.isfile(resolved.config_path)
+def render_unit_file(args, executable=None):
+	"""Render a systemd unit. Does not require systemd to be present. Its ExecStart names only the config file, which
+	holds every setting (any local user can read a unit, and the config is 0600)."""
+	resolved, _raw = _prepare_unit_settings(args)
 	executable = executable or resolve_executable()
 	parts = ['--config', resolved.config_path]
-	if config_exists:
-		parts.extend(_explicit_cli_args(raw))
-		if not resolved.config_has_patterns and not getattr(raw, 'pattern_file', None):
-			parts.extend(resolved.pattern_file)
 	exec_start = ' '.join([_quote_unit_arg(executable, program=True)] + [_quote_unit_arg(p) for p in parts])
 	after = ['network-online.target']
 	if not resolved.log_file:
@@ -2754,16 +2983,40 @@ def _seed_example_patterns(pattern_paths):
 
 
 def _render_install(args, raw=None, executable=None):
-	"""(settings, parsed command line, unit file name, unit text, config text or None when the config exists), after
-	every check the install runs; ConfigError or ValueError when one refuses. --print-unit and --install-service both
-	call it, so a print shows what the install would write, or its refusal."""
+	"""(settings, parsed command line, unit file name, unit text, config text, the config's bytes before, whether the
+	config holds a secret after the install, whether it did before), after every check the install runs; ConfigError or
+	ValueError when one refuses. The config text is what the install writes to the config, None when it leaves the file
+	as it is; the bytes before are None when there is no config yet.
+	--print-unit and --install-service both call it, so a print shows what the install would write, or its refusal on the
+	config's rules; the pattern and executable checks are the install's own, and a print runs neither."""
 	resolved, raw = _prepare_unit_settings(args, raw=raw)
 	unit_name = unit_filename(resolved.unit_name)
 	_check_new_unit_name(unit_name)
-	config_existed = os.path.isfile(resolved.config_path)
-	unit_text = _strict_utf8(render_unit_file(resolved, executable=executable, config_exists=config_existed, raw=raw))
-	config_text = None if config_existed else _strict_utf8(render_config_text(resolved))
-	return resolved, raw, unit_name, unit_text, config_text
+	unit_text = _strict_utf8(render_unit_file(resolved, executable=executable))
+	path = resolved.config_path
+	given = _settings_given(resolved, raw)
+	if os.path.isfile(path):
+		# The settings given go into the config, as a new config holds them, not on the unit's ExecStart, which any
+		# user can read: each one whose value is not the config's already. The command line is the latest word.
+		old_config, text = _read_config(path)
+		old = _config_values(text, path)
+		changes = dict((attr, value) for attr, value in given.items() if old.get(attr) != _as_read(_KIND[attr], value))
+		if not changes:
+			return resolved, raw, unit_name, unit_text, None, old_config, _holds_secret(old), _holds_secret(old)
+		config_text = _set_in_config(text, changes)
+		expected = dict(old)
+	else:
+		old, old_config, changes = {}, None, given
+		config_text = _strict_utf8(render_config_text(resolved))
+		if not resolved.ntfy_url:
+			changes.pop('ntfy_url', None)  # a new config gets a topic of its own for an empty one
+		expected = {}
+	expected.update((attr, _as_read(_KIND[attr], value)) for attr, value in changes.items())
+	read = _check_config(config_text, path, expected)
+	if old_config and old_config.count(b'\r\n') == old_config.count(b'\n') > 0:
+		# every line of the file ends with CRLF, so the lines written do too (the reader takes both)
+		config_text = config_text.replace('\n', '\r\n')
+	return resolved, raw, unit_name, unit_text, config_text, old_config, _holds_secret(read), _holds_secret(old)
 
 
 def install_service(args, systemd_available=None, unit_dir=None, systemctl=None, executable=None, raw=None):
@@ -2774,42 +3027,102 @@ def install_service(args, systemd_available=None, unit_dir=None, systemctl=None,
 		return 1
 	if unit_dir is None:
 		unit_dir = SYSTEMD_UNIT_DIR
-	# Everything is checked and rendered before anything is written, so a refused install leaves nothing behind
-	# (a left-over config would make the next install render a different unit).
+	# Everything is checked and rendered before anything is written, so a refused install leaves nothing behind. The one
+	# thing made first is the example patterns of an empty pattern folder, which the pattern check reads: they always
+	# load, so a refusal does not follow them.
+	executable = executable or resolve_executable()
 	try:
-		resolved, raw, unit_name, unit_text, config_text = _render_install(args, raw=raw, executable=executable)
+		resolved, raw, unit_name, unit_text, config_text, old_config, has_secret, had_secret = _render_install(
+			args, raw=raw, executable=executable)
 	except (ConfigError, ValueError) as exc:
 		print(str(exc), file=sys.stderr)
 		return 2
-	config_existed = config_text is None
-	os.makedirs(resolved.output_folder, exist_ok=True)
-	_seed_example_patterns(resolved.pattern_file)
-	# The config and unit this run creates, removed again if a later step fails. The output folder and the example
-	# patterns stay: they hold nothing that changes what the next install does.
-	created = []
-	if config_text is not None:
-		try:
-			write_config_file(resolved.config_path, config_text)
-		except OSError as exc:
-			print('cannot write config %s: %s' % (resolved.config_path, exc), file=sys.stderr)
-			return 1
-		created.append(resolved.config_path)
-	if config_existed and getattr(raw, 'ntfy_url', None):
-		print(f"Warning: with an existing config, --ntfy-url goes on the unit's ExecStart, where any user can read it "
-			  f"(systemctl cat, ps). Set notify.ntfy_url in {resolved.config_path} instead.", file=sys.stderr)
 
+	def stops(refusal, warning):
+		"""Say why the service would not start: the refusal, and True. Under --no-enable, which starts nothing, the warning
+		instead, and False: the unit is written for a service that is started once what it needs is there."""
+		print(warning if resolved.no_enable else refusal, file=sys.stderr)
+		return not resolved.no_enable
+
+	if not os.access(executable, os.X_OK):
+		# the restart at the end would stop a running service for one that cannot start (systemd: 203/EXEC)
+		problem = f"the unit would run {executable}, which is not an executable file"
+		if os.path.exists(executable):
+			problem += f" (chmod +x {shlex.quote(executable)})"
+		if stops('cannot install: ' + problem, 'Warning: ' + problem + ': the service cannot start until it can be run'):
+			return 2
+	config_path = resolved.config_path
 	unit_path = os.path.join(unit_dir, unit_name)
+	unit_target = os.path.realpath(unit_path)
+	masked = unit_target == os.devnull
+	if masked or (os.path.exists(unit_target) and not os.path.isfile(unit_target)):
+		# The unit is written in place, so what is there takes the text, and a failed step then removes it as a file this run
+		# made: /dev/null itself for a masked unit (systemctl mask links the unit to it, and a masked unit cannot be enabled).
+		# A masked unit is refused whether or not /dev/null is there: where an earlier version removed it, the write would
+		# make a regular file at /dev/null. Any other link that leads nowhere is not this: it is written through.
+		if masked:
+			problem = f"masked (a link to {os.devnull}): systemctl unmask -- {shlex.quote(unit_name)}"
+			if not os.path.exists(os.devnull):
+				problem += f" ({os.devnull} is missing here; a reboot makes it again)"
+		else:
+			problem = f"not a file ({unit_target})"
+		print(f"cannot install: {unit_path} is {problem}", file=sys.stderr)
+		return 2
+	_seed_example_patterns(resolved.pattern_file)
+	try:
+		_startup_pattern_sets(resolved)
+	except ValueError as exc:
+		# the service would exit at start and, with Restart=always, loop; the restart below would do that to a running one
+		problem = f"{exc} in {resolved.pattern_file}: the service would exit at start"
+		if stops(problem + ', so it is not installed', 'Warning: ' + problem + ' until the files are there'):
+			return 2
+	os.makedirs(resolved.output_folder, exist_ok=True)
+	# The config and unit this run creates, removed again if a later step fails, and the config it changes, put back.
+	# The output folder and the example patterns stay: they hold nothing that changes what the next install does.
+	created = []
+	changed_config = False
+	old_mode = back_mode = new_mode = None
+	try:
+		if old_config is None:
+			write_config_file(config_path, config_text)
+			created.append(config_path)
+		else:
+			old_mode = stat.S_IMODE(os.stat(config_path).st_mode)
+			# a put-back never makes a secret readable again, so a config that held one goes back as private as it is now
+			back_mode = old_mode & ~0o077 if had_secret else old_mode
+			if has_secret and old_mode & 0o077:
+				# a secret is not left where group or other can read it: the new file is made so, not changed after
+				new_mode = old_mode & ~0o077
+			if config_text is not None:
+				replace_config_file(config_path, config_text.encode('utf-8'), mode=new_mode)
+				changed_config = True
+				print(f"Wrote the settings given into {config_path}")
+			elif new_mode is not None:
+				try:
+					os.chmod(config_path, new_mode)
+				except OSError as exc:
+					# no settings are waiting to be written, and the install is no worse than 1.73 for it: go on
+					print(f"cannot take group and other access off {config_path}: {exc.strerror or exc}; "
+						  f"chmod go-rwx {shlex.quote(config_path)}", file=sys.stderr)
+					new_mode = None
+			if new_mode is not None:
+				print(f"Took group and other access off {config_path} (mode {old_mode:04o}, now {new_mode:04o}): it holds a secret")
+	except OSError as exc:
+		print(f'cannot write config {config_path}: {exc}'
+			  + ('' if old_config is None else '; set the settings in it by hand and install without them'), file=sys.stderr)
+		return 1
+
 	# What a failed step puts back or takes away: the unit this run replaced (its text), whether that unit was enabled
 	# before this run enabled it, and whether systemd has loaded the new text.
 	old_unit = None
 	was_enabled = False
 	loaded = False
 
-	def failed(message, returncode, enabled=False):
+	def failed(message, returncode, enabled=False, stopped=False):
+		"""stopped: the unit was running and the restart that failed stopped it."""
 		print(message, file=sys.stderr)
-		# So the same command, run again, installs from scratch: a config left here would make it put the
-		# command-line flags, the ntfy URL among them, on the unit's ExecStart, which any user can read. What was
-		# there before this run stays as it was.
+		# What this run did is undone, so the same command, run again, starts where this one did: what it created is
+		# removed, and the config and unit it changed are put back. What was there before this run stays as it was.
 		if enabled and not was_enabled:
 			# enable --now can fail at the start after it enabled the unit. Before the files go: systemd 219 refuses
 			# to disable a unit whose file is gone.
@@ -2823,6 +3136,14 @@ def install_service(args, systemd_available=None, unit_dir=None, systemctl=None,
 				print(f"cannot remove {path}: {exc}", file=sys.stderr)
 			else:
 				print(f"Removed {path}, which this install created", file=sys.stderr)
+		if changed_config:
+			try:
+				replace_config_file(config_path, old_config, mode=back_mode)
+			except OSError as exc:
+				print(f"cannot put back {config_path}: {exc}", file=sys.stderr)
+			else:
+				print(f"Put back {config_path} as it was" + ('' if back_mode == old_mode else
+					  ", with group and other access off: it holds a secret"), file=sys.stderr)
 		if old_unit is not None:
 			try:
 				with open(unit_path, 'wb') as fh:
@@ -2834,6 +3155,15 @@ def install_service(args, systemd_available=None, unit_dir=None, systemctl=None,
 		if loaded:
 			# else a restart would start the new text systemd loaded, which names a config that is gone
 			_run_systemctl(systemctl, 'daemon-reload')
+		if stopped:
+			# a restart is a stop and a start: the service this run found running is stopped now, as the old files are back
+			start = _run_systemctl(systemctl, 'start', '--', unit_name)
+			if getattr(start, 'returncode', 0):
+				# reset-failed first: systemd refuses a start for a few seconds after too many (its start limit)
+				print(f"{unit_name} is stopped (systemctl start exited {start.returncode}): start it with: "
+					  f"systemctl reset-failed -- {unit_name}, then systemctl start -- {unit_name}", file=sys.stderr)
+			else:
+				print(f"Started {unit_name} again, with the files that were there", file=sys.stderr)
 		return returncode
 
 	try:
@@ -2855,13 +3185,25 @@ def install_service(args, systemd_available=None, unit_dir=None, systemctl=None,
 		return failed(f"systemctl daemon-reload failed (exit {reload.returncode})", reload.returncode)
 	loaded = True
 	if resolved.no_enable:
+		if existed:
+			print(f"A running {unit_name} keeps its old settings until it restarts: systemctl restart -- {unit_name}")
 		return 0
+	was_active = False
 	if existed:
 		was_enabled = getattr(_run_systemctl(systemctl, 'is-enabled', '--quiet', '--', unit_name), 'returncode', 0) == 0
+		was_active = getattr(_run_systemctl(systemctl, 'is-active', '--quiet', '--', unit_name), 'returncode', 0) == 0
 	# '--': a name starting with '-' is a name, not an option.
 	enable = _run_systemctl(systemctl, 'enable', '--now', '--', unit_name)
 	if getattr(enable, 'returncode', 0):
 		return failed(f"systemctl enable --now failed (exit {enable.returncode})", enable.returncode, enabled=True)
+	if was_active:
+		# enable --now starts a unit that is stopped and leaves a running one alone, with the command line and settings
+		# it started with: the topic of a 1.73 unit stays in its process list until it restarts
+		restart = _run_systemctl(systemctl, 'restart', '--', unit_name)
+		if getattr(restart, 'returncode', 0):
+			return failed(f"systemctl restart failed (exit {restart.returncode})", restart.returncode, enabled=True, stopped=True)
+		print(f"Enabled and restarted {unit_name}, which was running")
+		return 0
 	print(f"Enabled and started {unit_name}")
 	return 0
 
@@ -2906,7 +3248,7 @@ def build_parser():
 	parser.add_argument('pattern_file', type=str, nargs='*', help='Pattern files or directories. Files ending with .regex load regex patterns. '
 					 'Other files load fnmatch (bash like) patterns with * wildcards added at both ends. '
 					 'A directory (such as /etc/firewatcher/patterns.d) loads every non-hidden pattern file inside it. '
-					 'Optional for --install-service / --print-unit (defaults to /etc/firewatcher/patterns.d) and --uninstall-service.')
+					 'Optional for --install-service / --print-unit (defaults to /etc/firewatcher/patterns.d) and --uninstall-service. --install-service writes a relative path absolute, from the folder it runs in.')
 	parser.add_argument('--log-file', type=str, help='Path to the log file to monitor. Default: the journal (journalctl) when journald runs, else /var/log/syslog, else /var/log/messages.')
 	# Never implemented; still accepted so existing units that pass it keep starting.
 	parser.add_argument('--workers', type=int, default=1, help=argparse.SUPPRESS)
@@ -2929,12 +3271,12 @@ def build_parser():
 	parser.add_argument('--resume-max', type=int, default=None, metavar='SEC', help='At start, the most seconds of journal read back from the saved position: lines logged while firewatcher was stopped, and --capture-time of context before them. 0: none. Default: %d.' % DEFAULT_RESUME_MAX)
 	parser.add_argument('--delete-after-months', type=int, default=None, help='Delete logs after this many months. (will only delete files in YYYY-MM format) Default: 0 (never by age; the free-space floor can still delete the oldest months).')
 	svc = parser.add_mutually_exclusive_group()
-	svc.add_argument('--install-service', action='store_true', help='Install and enable a systemd unit for this command line. Warns and exits if systemd is not available.')
-	svc.add_argument('--print-unit', action='store_true', help='Print the systemd unit that --install-service would write, then exit. Works without systemd.')
+	svc.add_argument('--install-service', action='store_true', help='Install and enable a systemd unit for this command line: the settings given go into the config file, which the unit names, and a unit that was running is restarted. Warns and exits if systemd is not available.')
+	svc.add_argument('--print-unit', action='store_true', help='Print the systemd unit that --install-service would write, then exit. Works without systemd. It runs the config checks, not the install\'s pattern and executable checks.')
 	svc.add_argument('--uninstall-service', action='store_true', help='Disable and remove the systemd unit. Warns and exits if systemd is not available.')
 	parser.add_argument('--unit-name', type=str, default=DEFAULT_UNIT_NAME, help='systemd unit name (default: firewatcher).')
-	parser.add_argument('--requires-mounts-for', action='append', default=[], metavar='PATH', help='Add RequiresMountsFor= to the unit (repeatable). Use when -o is on NFS or another remote filesystem. The path is made absolute and normalized (symlinks are not followed); one with a newline or not in UTF-8 is refused.')
-	parser.add_argument('--no-enable', action='store_true', help='With --install-service, write the unit and daemon-reload but do not enable or start it.')
+	parser.add_argument('--requires-mounts-for', action='append', default=[], metavar='PATH', help='Add RequiresMountsFor= to the unit (repeatable). Use when -o is on NFS or another remote filesystem. The path is made absolute and normalized (symlinks are not followed), with any whitespace at either end dropped; one with a newline inside it or not in UTF-8 is refused.')
+	parser.add_argument('--no-enable', action='store_true', help='With --install-service, write the settings into the config and the unit (which names only --config), and daemon-reload, but do not enable, start or restart it. A pattern file or executable the service needs that is not there yet is then a warning, not a refusal.')
 
 	parser.add_argument('--config', default=None, help='INI config file. Default: /etc/firewatcher/firewatcher.conf when that file exists. An explicit path must exist. CLI flags override the file.')
 	llm = parser.add_mutually_exclusive_group()
@@ -3508,6 +3850,20 @@ def _load_pattern_sets(pattern_sources, always_notify_sources):
 	return patterns, always_notify_patterns
 
 
+def _startup_pattern_sets(resolved):
+	"""What the service loads when it starts, (watch patterns, always_notify patterns or None), by the rules of the
+	service itself; ValueError('No pattern files found' or 'No usable patterns') when it would exit instead. _watch
+	and the install both call it, so the install refuses what the service would stop on."""
+	pattern_files = expand_pattern_sources(resolved.pattern_file)
+	if not pattern_files:
+		raise ValueError('No pattern files found')
+	try:
+		return _load_pattern_sets(pattern_files, resolved.always_notify)
+	except ValueError:
+		pass
+	raise ValueError('No usable patterns')
+
+
 # The read end of the pipe that Python writes each handled signal's number to (signal.set_wakeup_fd), from whichever
 # thread the kernel hands the signal to; None outside _stops_wake_reads(). Every wait of the main thread for a process's
 # output selects on it too (_WaitingPipe), so a stop ends the wait at once.
@@ -3587,10 +3943,13 @@ def main(argv=None):
 		# The text --install-service would write, as the UTF-8 bytes it would write whatever the locale: a unit piped
 		# into a file is read as UTF-8, and stdout may not be.
 		try:
-			unit = _render_install(resolved, raw=args)[3]
+			unit, config_text = _render_install(resolved, raw=args)[3:5]
 		except (ConfigError, ValueError) as exc:
 			print(str(exc), file=sys.stderr)
 			return 2
+		if config_text is not None:
+			print('Note: --install-service would also write the settings into %s, which the unit reads.'
+				  % resolved.config_path, file=sys.stderr)
 		stream = getattr(sys.stdout, 'buffer', None)
 		if stream is None:  # a stdout that takes text only, such as a StringIO
 			print(unit, end='')
@@ -3622,14 +3981,10 @@ def _watch(resolved):
 	if not command_to_run:
 		print("No log file specified and no journalctl / syslog / messages found. Use --log-file. Exiting.")
 		return 1
-	pattern_files = expand_pattern_sources(resolved.pattern_file)
-	if not pattern_files:
-		print(f"No pattern files found in {resolved.pattern_file}. Exiting.", file=sys.stderr)
-		return 1
 	try:
-		patterns, always_notify_patterns = _load_pattern_sets(pattern_files, resolved.always_notify)
-	except ValueError:
-		print(f"No usable patterns in {resolved.pattern_file}. Exiting.", file=sys.stderr)
+		patterns, always_notify_patterns = _startup_pattern_sets(resolved)
+	except ValueError as exc:
+		print(f"{exc} in {resolved.pattern_file}. Exiting.", file=sys.stderr)
 		return 1
 	journal_position = None
 	position_lock = None

@@ -1,7 +1,13 @@
+import atexit
 import contextlib
 import os
 import select
+import shlex
+import shutil
+import signal
+import subprocess
 import sys
+import tempfile
 import threading
 import types
 from pathlib import Path
@@ -17,6 +23,39 @@ import firewatcher as fw  # noqa: E402
 # the real default, before the fixture below points it into each test's directory
 REAL_OUTPUT_FOLDER = fw.DEFAULT_OUTPUT_FOLDER
 
+# P and Q: two pattern files, each with one line, in a folder of their own (made by pytest_configure, before the test files
+# are imported, and removed when the run ends; not in a test's tmp_path, which a test lists). Absolute paths, as the service
+# reads them.
+P = Q = None
+
+
+def pytest_configure(config):
+    """Make the folder of P and Q beside --basetemp when one is given, else in the temp folder: pytest empties basetemp
+    itself when it first uses it, so not inside it, and a run kept off the machine's temp folder keeps this out of it too."""
+    global P, Q
+    basetemp = getattr(config.option, 'basetemp', None)
+    if basetemp:
+        parent, leaf = os.path.split(os.path.abspath(str(basetemp)))
+        os.makedirs(parent, exist_ok=True)
+        folder = tempfile.mkdtemp(prefix=leaf + '-patterns-', dir=parent)
+    else:
+        folder = tempfile.mkdtemp(prefix='fw-test-patterns-')
+    atexit.register(shutil.rmtree, folder, True)
+    P, Q = (os.path.join(folder, name) for name in ('p.txt', 'q.txt'))
+    for path in (P, Q):
+        with open(path, 'w') as handle:
+            handle.write('HIT\n')
+    # Tests write a script (a stand-in journalctl, a child for a stop test) into their temp folder and run it. On a mount
+    # with noexec, which Docker's plain --tmpfs /tmp and hardened hosts have, those tests fail with errors that name no
+    # mount: refuse the run here, once, with what to set.
+    probe = os.path.join(folder, 'exec-check.sh')
+    with open(probe, 'w') as handle:
+        handle.write('#!/bin/sh\n')
+    os.chmod(probe, 0o755)
+    if not os.access(probe, os.X_OK):
+        raise pytest.UsageError('%s does not allow running a file (a noexec mount), and the tests run scripts they write '
+                                'there: set TMPDIR or --basetemp to a folder on a mount without noexec' % folder)
+
 
 @pytest.fixture(autouse=True)
 def isolated_firewatcher_config(tmp_path, monkeypatch):
@@ -29,12 +68,64 @@ def isolated_firewatcher_config(tmp_path, monkeypatch):
     # no journald unless a test says so, whatever runs on the machine running the tests
     monkeypatch.setattr(fw, 'JOURNALD_SOCKET', str(tmp_path / 'journald.socket'))
     monkeypatch.setattr(fw, 'JOURNAL_DIRS', (str(tmp_path / 'journal'),))
+    # an install that leaves its unit_dir out writes here, not into /etc/systemd/system
+    monkeypatch.setattr(fw, 'SYSTEMD_UNIT_DIR', str(tmp_path / 'system'))
     monkeypatch.delenv(fw.LLM_API_KEY_ENV, raising=False)
     monkeypatch.delenv(fw.NTFY_TOKEN_ENV, raising=False)
     monkeypatch.delenv(fw.EVENTS_TOKEN_ENV, raising=False)
     # a SIGHUP flag left set by one test must not reload patterns in the next, nor a stop flag stop it
     monkeypatch.setattr(fw, '_reload_requested', False)
     monkeypatch.setattr(fw, '_stop_requested', False)
+
+
+@pytest.fixture(autouse=True)
+def the_real_systemctl_is_never_run(monkeypatch):
+    """A test that installs without a systemctl of its own, and has not replaced subprocess.run either, fails instead of
+    running the host's systemctl."""
+    real_run, real_run_systemctl = subprocess.run, fw._run_systemctl
+
+    def guarded(systemctl, *cmd):
+        assert systemctl is not None or fw.subprocess.run is not real_run, \
+            'this test would run the real systemctl: pass systemctl= or replace subprocess.run'
+        return real_run_systemctl(systemctl, *cmd)
+
+    monkeypatch.setattr(fw, '_run_systemctl', guarded)
+
+
+# What a test's call of fw.main may take, in seconds: the slowest takes about 3 s (a test of the bound lowers it)
+MAIN_LIMIT = 20
+
+
+@pytest.fixture(autouse=True)
+def a_run_that_does_not_end_fails_its_test(monkeypatch):
+    """A call of fw.main in a test has MAIN_LIMIT seconds. A watcher that follows its log because a flag that ends the run
+    (--filter_only) was not applied, or an install through main that hangs, would otherwise run until the job's own limit.
+    Only fw.main is bounded, not a direct call of install_service or another function. The alarm raises in the test's
+    own thread (SIGTERM would be a graceful stop, which main returns from with 0, or, outside a watch run, kill pytest),
+    and a main that returns after it fired fails the test too."""
+    real_main = fw.main
+
+    def bounded_main(argv=None):
+        if threading.current_thread() is not threading.main_thread():
+            return real_main(argv)
+        fired = []
+
+        def alarm(signum, frame):
+            fired.append(True)
+            pytest.fail('fw.main did not end in %g s' % MAIN_LIMIT, pytrace=False)
+
+        before = signal.signal(signal.SIGALRM, alarm)
+        signal.setitimer(signal.ITIMER_REAL, MAIN_LIMIT)
+        try:
+            result = real_main(argv)
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            signal.signal(signal.SIGALRM, before)
+        if fired:
+            pytest.fail('fw.main did not end in %g s' % MAIN_LIMIT, pytrace=False)
+        return result
+
+    monkeypatch.setattr(fw, 'main', bounded_main)
 
 
 @pytest.fixture(autouse=True)
@@ -55,6 +146,29 @@ def ok_systemctl(*cmd):
     class R:
         returncode = 0
     return R()
+
+
+def exec_start_words(unit):
+    """The words of a unit's ExecStart as shlex splits them (double quotes, \\ and \" escapes), then %% and $$ undone.
+    systemd also reads C escapes such as \\n there, which this keeps as two characters."""
+    line = next(line for line in unit.splitlines() if line.startswith('ExecStart='))
+    return [word.replace('%%', '%').replace('$$', '$') for word in shlex.split(line[len('ExecStart='):])]
+
+
+def service_settings(unit):
+    """The settings the service of a unit starts with, from its ExecStart."""
+    return fw.resolve_settings(parse_cli(exec_start_words(unit)[1:]), environ={})
+
+
+def install_over(conf, argv, unit_dir, systemctl=None):
+    """Install with argv over the config file conf, with a systemctl that says yes to everything; (exit status, the unit file's text as it is after the call,
+    None when there is no unit file). A test of a refused install over a unit that is there compares it with the text before
+    the call."""
+    args = parse_cli(['--install-service', '--config', str(conf)] + list(argv))
+    rc = fw.install_service(args, systemd_available=True, unit_dir=str(unit_dir), systemctl=systemctl or ok_systemctl,
+                            executable='/bin/sh')
+    unit = os.path.join(str(unit_dir), 'firewatcher.service')
+    return rc, (open(unit, encoding='utf-8').read() if os.path.exists(unit) else None)
 
 
 def systemctl_recorder(calls, returncode=0):

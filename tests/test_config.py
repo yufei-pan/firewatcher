@@ -4,7 +4,7 @@ import re
 import pytest
 
 import firewatcher as fw
-from conftest import parse_cli, ok_systemctl
+from conftest import P, exec_start_words, install_over, ok_systemctl, parse_cli, service_settings
 
 
 def test_missing_default_config_uses_builtins():
@@ -83,7 +83,7 @@ def test_env_overrides_secrets_and_percent_roundtrips(tmp_path):
 
 
 @pytest.mark.parametrize('hostname, topic_host', [
-    ('ksxx', 'ksxx'),
+    ('testhost', 'testhost'),
     ('node.example/\u03c0', 'node-example'),
     ('n' * 80, 'n' * 39),
     ('...///', 'localhost'),
@@ -194,40 +194,26 @@ def test_tri_state_flags_reject_both_directions():
         parse_cli(['--filter_only', '--no-filter_only', 'p.txt'])
 
 
-def test_install_keeps_existing_config_and_appends_explicit_flags(tmp_path):
+def test_install_writes_the_flags_into_the_existing_config_and_keeps_its_other_lines(tmp_path):
     old_out = tmp_path / 'old-out'
     conf = tmp_path / 'keep.conf'
-    conf.write_text('[watch]\ncapture_time = 10\noutput_folder = %s\n' % old_out)
-    original = conf.read_text()
+    conf.write_text('[watch]\n# mine\ncapture_time = 10\noutput_folder = %s\n' % old_out)
     unit_dir = tmp_path / 'system'
     patterns = tmp_path / 'patterns.d'
-    parsed = parse_cli([
-        '--install-service', '--no-enable', '--config', str(conf), '-t', '15', str(patterns),
-    ])
-    rc = fw.install_service(
-        parsed,
-        systemd_available=True,
-        unit_dir=str(unit_dir),
-        systemctl=ok_systemctl,
-        executable='/bin/fw',
-    )
+    rc, text = install_over(conf, ['-t', '15', str(patterns)], unit_dir)
     assert rc == 0
-    assert conf.read_text() == original
-    text = (unit_dir / 'firewatcher.service').read_text()
-    assert '--config ' in text or '--config\n' in text or str(conf) in text
-    assert '-t 15' in text
-    assert str(patterns) in text
-    assert 'capture_time = 10' in conf.read_text()
+    assert conf.read_text() == '[watch]\n# mine\ncapture_time = 15\noutput_folder = %s\npatterns = %s\n' % (old_out, patterns)
+    assert exec_start_words(text) == ['/bin/sh', '--config', str(conf)]
 
 
 def test_install_rejects_enabled_llm_without_model(tmp_path):
     parsed = parse_cli(['--install-service', '--llm', str(tmp_path / 'p.d')])
-    rc = fw.install_service(parsed, systemd_available=True, unit_dir=str(tmp_path / 'system'), systemctl=ok_systemctl, executable='/bin/fw')
+    rc = fw.install_service(parsed, systemd_available=True, unit_dir=str(tmp_path / 'system'), systemctl=ok_systemctl, executable='/bin/sh')
     assert rc == 2
     assert not (tmp_path / 'system' / 'firewatcher.service').exists()
 
 
-def test_explicit_feature_flags_resolve_and_append_when_config_exists():
+def test_explicit_feature_flags_resolve_and_go_into_an_existing_config_as_false(tmp_path):
     parsed = parse_cli([
         '--print-unit',
         '--llm-base-url', ' http://llm.example/v1 ',
@@ -251,23 +237,22 @@ def test_explicit_feature_flags_resolve_and_append_when_config_exists():
     assert settings.ntfy_priority == 5
     assert settings.ntfy_timeout == 3
     assert settings.filter_only is False
-    unit = fw.render_unit_file(parsed, executable='/bin/fw', config_exists=True)
-    for flag in ('--llm-base-url', '--llm-model', '--llm-timeout 9', '--llm-max-bytes 1000',
-                 '--llm', '--notify', '--ntfy-url', '--ntfy-priority 5', '--ntfy-timeout 3',
-                 '--no-filter_only', 'p.txt'):
-        assert flag in unit
-    negated = parse_cli(['--print-unit', '--no-llm', '--no-notify', 'p.txt'])
-    unit = fw.render_unit_file(negated, executable='/bin/fw', config_exists=True)
-    assert '--no-llm' in unit
-    assert '--no-notify' in unit
-    resolved = fw.resolve_settings(parsed, environ={})
-    again = fw.render_unit_file(resolved, executable='/bin/fw', config_exists=False)
-    assert '--config' in again
+    # the negations go into an existing config as false
+    conf = tmp_path / 'fw.conf'
+    conf.write_text('[llm]\nenabled = true\nbase_url = http://llm.example/v1\nmodel = m\n'
+                    '[notify]\nenabled = true\nntfy_url = https://ntfy.example/t\n')
+    rc, unit = install_over(conf, ['--no-llm', '--no-notify', P], tmp_path / 'units')
+    assert rc == 0 and '--no-' not in unit and 'ntfy.example' not in unit
+    assert exec_start_words(unit) == ['/bin/sh', '--config', str(conf)]
+    assert '[llm]\nenabled = false\n' in conf.read_text() and '[notify]\nenabled = false\n' in conf.read_text()
+    resolved = service_settings(unit)
+    assert (resolved.llm_enabled, resolved.notify_enabled) == (False, False)
 
 
-def test_print_unit_without_patterns_uses_default_dir():
-    unit = fw.render_unit_file(parse_cli(['--print-unit']), executable='/bin/fw', config_exists=False)
-    assert '--config' in unit
+def test_print_unit_without_patterns_names_only_the_config():
+    # the default pattern folder is written into a config that names none (test_systemd.py), never onto the unit
+    unit = fw.render_unit_file(parse_cli(['--print-unit']), executable='/bin/sh')
+    assert exec_start_words(unit) == ['/bin/sh', '--config', fw.DEFAULT_CONFIG_PATH]
 
 
 def test_unreadable_and_duplicate_config(tmp_path):
@@ -277,6 +262,20 @@ def test_unreadable_and_duplicate_config(tmp_path):
     conf.write_text('[watch]\na = 1\n[watch]\nb = 2\n')
     with pytest.raises(fw.ConfigError, match='cannot read'):
         fw.resolve_settings(parse_cli(['--config', str(conf)]), environ={})
+
+
+def test_a_section_header_is_read_the_same_on_every_python(tmp_path):
+    # Python 3.6 to 3.9 take the first ] on the line as the header's end and 3.10 and later the last: the same line was
+    # one section for one service and another for the install that wrote its file
+    text = '[notify] # see [docs]\nenabled = true\nntfy_url = https://ntfy.example/t\n[watch]x]\ncapture_time = 7\n'
+    parser = fw._ConfigParser(interpolation=None)
+    parser.read_string(text)
+    assert parser.sections() == ['notify', 'watch']
+    values = fw._config_values(text, 'fw.conf')
+    assert values == {'notify_enabled': True, 'ntfy_url': 'https://ntfy.example/t', 'capture_time': 7}
+    conf = tmp_path / 'fw.conf'
+    conf.write_text(text)
+    assert fw.resolve_settings(parse_cli(['--config', str(conf), 'p.txt']), environ={}).notify_enabled is True
 
 
 def test_install_fills_empty_patterns_and_reports_config_write_errors(tmp_path, monkeypatch, capsys):
@@ -290,7 +289,7 @@ def test_install_fills_empty_patterns_and_reports_config_write_errors(tmp_path, 
         systemd_available=True,
         unit_dir=str(unit_dir),
         systemctl=ok_systemctl,
-        executable='/bin/fw',
+        executable='/bin/sh',
     )
     assert rc == 0
     assert fw.DEFAULT_PATTERNS_DIR in open(fw.DEFAULT_CONFIG_PATH, encoding='utf-8').read()
@@ -303,7 +302,7 @@ def test_install_fills_empty_patterns_and_reports_config_write_errors(tmp_path, 
         systemd_available=True,
         unit_dir=str(tmp_path / 'units2'),
         systemctl=ok_systemctl,
-        executable='/bin/fw',
+        executable='/bin/sh',
     )
     assert rc == 1
     assert 'cannot write config' in capsys.readouterr().err
@@ -377,11 +376,15 @@ def test_generated_config_round_trips_new_settings(tmp_path):
     ('[llm]\ntimeout = 0\n', 'llm.timeout'),
     ('[notify]\ntimeout = -1\n', 'notify.timeout'),
     ('[llm]\nenabled = true\nbase_url = 127.0.0.1:11434/v1\nmodel = m\n', 'llm.base_url'),
-    ('[notify]\nenabled = true\nntfy_url = ntfy.sh/secret-topic-123\n', 'notify.ntfy_url'),
-    ('[notify]\nenabled = true\nntfy_url = https://ntfy.sh/secret topic-123\n', 'notify.ntfy_url'),
-    ('[notify]\nenabled = true\nntfy_url = https://ntfy.sh/secret-topic-123\x7f\n', 'notify.ntfy_url'),
-    ('https://ntfy.sh/secret-topic-123\n[notify]\n', 'line 1 is not inside a [section]'),
-    ('[notify]\nntfy.sh/secret-topic-123\n', 'cannot parse line 2'),
+    ('[notify]\nenabled = true\nntfy_url = ntfy.example/secret-topic-123\n', 'notify.ntfy_url'),
+    ('[notify]\nenabled = true\nntfy_url = https://ntfy.example/secret topic-123\n', 'notify.ntfy_url'),
+    ('[notify]\nenabled = true\nntfy_url = https://ntfy.example/secret-topic-123\x7f\n', 'notify.ntfy_url'),
+    ('https://ntfy.example/secret-topic-123\n[notify]\n', 'line 1 is not inside a [section]'),
+    ('[notify]\nntfy.example/secret-topic-123\n', 'cannot parse line 2'),
+    # a value under the wrong key is the likeliest way a secret reaches a message: the key is named, never the value
+    ('[notify]\nenabled = https://ntfy.example/secret-topic-123\n', 'invalid boolean for notify.enabled'),
+    ('[watch]\ncapture_time = https://ntfy.example/secret-topic-123\n', 'invalid integer for watch.capture_time'),
+    ('[watch]\nmin_free_percent = https://ntfy.example/secret-topic-123\n', 'invalid number for watch.min_free_percent'),
     ('[watch]\ncapture_time = 1000000000000\n', 'watch.capture_time must be at most'),
     ('[watch]\ncapture_time_max = 10000000000\n', 'watch.capture_time_max must be at most'),
     ('[llm]\ntimeout = 100000\n', 'llm.timeout must be at most'),
@@ -393,6 +396,12 @@ def test_startup_rejects_out_of_range_settings(tmp_path, text, message):
     with pytest.raises(fw.ConfigError, match=re.escape(message)) as exc:
         fw.resolve_settings(parse_cli(['--config', str(conf), 'p.txt']), environ={})
     assert 'secret-topic' not in str(exc.value)
+    # nor in an error it was raised from or while handling, which a traceback or a log of the chain would show
+    error, chain = exc.value, []
+    while error is not None:
+        chain.append(str(error))
+        error = error.__cause__ or error.__context__
+    assert not [line for line in chain if 'secret-topic' in line]
 
 
 def test_main_does_not_print_the_ntfy_topic(tmp_path, monkeypatch, capsys):
@@ -409,11 +418,13 @@ def test_main_does_not_print_the_ntfy_topic(tmp_path, monkeypatch, capsys):
         str(pat),
     ])
     assert rc == 0
-    printed = capsys.readouterr().out
+    captured = capsys.readouterr()
+    printed = captured.out
     assert 'Notifications enabled (https://ntfy.example, topic not shown)' in printed
     assert 'LLM analysis enabled (http://127.0.0.1:9, model m)' in printed
-    assert 'secret-topic-123' not in printed
-    assert 'hunter2' not in printed
+    # the service's standard error goes to the journal too
+    assert 'secret-topic-123' not in printed + captured.err
+    assert 'hunter2' not in printed + captured.err
 
 
 def test_empty_always_notify_flag_clears_the_config_list(tmp_path):
@@ -438,8 +449,9 @@ def test_disk_and_memory_limits_load_and_validate(tmp_path):
     fw.write_config_file(str(generated), fw.render_config_text(cli))
     again = fw.resolve_settings(parse_cli(['--config', str(generated)]), environ={})
     assert (again.min_free_percent, again.buffer_max_mb) == (2, 8)
-    assert fw._explicit_cli_args(parse_cli(['--min-free-percent', '0.5', '--buffer-max-mb', '8', 'p.txt']))[:4] == [
-        '--buffer-max-mb', '8', '--min-free-percent', '0.5']
+    rc, unit = install_over(conf, ['--min-free-percent', '0.25', '--buffer-max-mb', '8', P], tmp_path / 'units')
+    assert rc == 0 and exec_start_words(unit) == ['/bin/sh', '--config', str(conf)]
+    assert 'min_free_percent = 0.25\nbuffer_max_mb = 8\n' in conf.read_text()
 
 
 @pytest.mark.parametrize('text, message', [
@@ -485,7 +497,9 @@ def test_purge_interval_loads_validates_and_round_trips(tmp_path, monkeypatch):
     generated = tmp_path / 'generated.conf'
     fw.write_config_file(str(generated), fw.render_config_text(cli))
     assert fw.resolve_settings(parse_cli(['--config', str(generated)]), environ={}).purge_interval == 0
-    assert fw._explicit_cli_args(parse_cli(['--purge-interval', '60', 'p.txt']))[:2] == ['--purge-interval', '60']
+    rc, unit = install_over(conf, ['--purge-interval', '60', P], tmp_path / 'units')
+    assert rc == 0 and exec_start_words(unit) == ['/bin/sh', '--config', str(conf)]
+    assert 'purge_interval = 60\n' in conf.read_text()
     conf.write_text('[watch]\npurge_interval = -1\n')
     with pytest.raises(fw.ConfigError, match='watch.purge_interval'):
         fw.resolve_settings(parse_cli(['--config', str(conf), 'p.txt']), environ={})
@@ -516,8 +530,10 @@ def test_position_file_and_resume_max_load_validate_and_round_trip(tmp_path):
     fw.write_config_file(str(generated), fw.render_config_text(cli))
     again = fw.resolve_settings(parse_cli(['--config', str(generated)]), environ={})
     assert (again.position_file, again.resume_max) == ('/x/pos', 0)
-    assert fw._explicit_cli_args(parse_cli(['--position-file', '', '--resume-max', '60', 'p.txt']))[:4] == [
-        '--position-file', '', '--resume-max', '60']
+    conf.write_text('[watch]\nposition_file = /srv/fw/position\n')
+    rc, unit = install_over(conf, ['--position-file', '', '--resume-max', '60', P], tmp_path / 'units')
+    assert rc == 0 and exec_start_words(unit) == ['/bin/sh', '--config', str(conf)]
+    assert conf.read_text() == '[watch]\nposition_file = \npatterns = ' + P + '\nresume_max = 60\n'
     for bad in ('-1', str(30 * 86400 + 1)):
         conf.write_text('[watch]\nresume_max = %s\n' % bad)
         with pytest.raises(fw.ConfigError, match='watch.resume_max'):
@@ -562,7 +578,7 @@ def test_notes_cli_flag_beats_the_config_and_empty_clears_it(tmp_path):
 
 
 def test_notes_survive_a_generated_config_round_trip(tmp_path):
-    note = 'loop/dm devices from pytest and /tmp/claude-*/scratchpad; OOMs in capped test containers are expected. 50% # ; = [x] "q" \\'
+    note = 'nightly backups and /tmp/x-*/scratch; busy disks are expected. 50% # ; = [x] "q" \\'
     settings = fw.resolve_settings(parse_cli(['--llm-notes', note + '\nand a second line', 'p.txt']), environ={})
     dest = tmp_path / 'written.conf'
     fw.write_config_file(str(dest), fw.render_config_text(settings))

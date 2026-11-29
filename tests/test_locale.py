@@ -85,7 +85,7 @@ def test_an_install_writes_escaped_utf8_as_its_text_and_the_service_reads_it_bac
     args = fw.build_parser().parse_args(['--install-service', '--no-enable', '-o', escaped(folder),
                                          '--llm-notes', escaped('café build box')])
     assert fw.install_service(args, systemd_available=True, unit_dir=str(tmp_path / 'units'),
-                              systemctl=lambda *cmd: None, executable='/bin/fw') == 0
+                              systemctl=lambda *cmd: None, executable='/bin/sh') == 0
     with open(fw.DEFAULT_CONFIG_PATH, 'rb') as config:
         text = config.read().decode('utf-8')
     assert 'output_folder = %s\n' % folder in text and 'notes = café build box\n' in text

@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 
+import conftest
 import firewatcher as fw
 from conftest import ROOT, parse_cli, fake_exists, incident_logs, ok_systemctl
 
@@ -112,7 +113,7 @@ def test_parser_rejects_conflicting_service_flags():
 def test_module_has_no_nebula_product_name():
     src = open(fw.__file__, encoding='utf-8').read().lower()
     assert 'nebula' not in src
-    assert fw.version == '1.73'
+    assert fw.version == '1.74'
     assert fw.__version__ == fw.version
 
 
@@ -144,7 +145,7 @@ def test_parser_accepts_the_hidden_workers_flag():
 def test_main_install_defaults_pattern_dir(tmp_path, monkeypatch):
     monkeypatch.setattr(fw, 'systemd_is_available', lambda: True)
     monkeypatch.setattr(fw, 'SYSTEMD_UNIT_DIR', str(tmp_path / 'units'))
-    monkeypatch.setattr(fw, 'resolve_executable', lambda: '/bin/fw')
+    monkeypatch.setattr(fw, 'resolve_executable', lambda: '/bin/sh')
     calls = []
     monkeypatch.setattr(fw, '_run_systemctl', lambda systemctl, *cmd: calls.append(cmd) or ok_systemctl())
     assert fw.main(['--install-service', '--no-enable', '-o', str(tmp_path / 'out')]) == 0
@@ -362,3 +363,23 @@ def test_sighup_is_handled_from_the_start(tmp_path, monkeypatch):
     assert fw.main([str(pat)]) == 1
     assert seen['sighup'] is fw._request_reload
     assert signal.getsignal(signal.SIGHUP) == before
+
+
+@pytest.mark.parametrize('swallowed', [False, True], ids=['the alarm ends the call', 'the call swallows the alarm'])
+def test_a_call_of_main_that_does_not_end_fails_its_test_at_the_limit(monkeypatch, swallowed):
+    # the bound of conftest.py itself: a lowered limit and an install through main that never returns
+    monkeypatch.setattr(conftest, 'MAIN_LIMIT', 0.3)
+
+    def hangs(*args, **kwargs):
+        try:
+            time.sleep(30)
+        except BaseException:
+            if not swallowed:
+                raise
+            return 0
+
+    monkeypatch.setattr(fw, 'install_service', hangs)
+    started = time.monotonic()
+    with pytest.raises(pytest.fail.Exception, match='did not end in 0.3 s'):
+        fw.main(['--install-service', 'p.txt'])
+    assert time.monotonic() - started < 10

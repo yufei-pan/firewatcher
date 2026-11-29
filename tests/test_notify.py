@@ -705,7 +705,7 @@ LLM_CONF = '[llm]\nenabled = true\nbase_url = http://llm.example/v1\nmodel = m\n
 
 
 def test_notes_go_into_the_user_message_outside_the_fence(tmp_path, monkeypatch):
-    note = 'loop/dm devices from pytest and /tmp/claude-*/scratchpad are expected; "quotes" and \\backslash'
+    note = 'nightly backups load the disk and /tmp/x-*/scratch is busy; "quotes" and \\backslash'
     messages = llm_request(tmp_path, monkeypatch, LLM_CONF + 'notes = %s\n' % note)
     user = messages[1]['content']
     assert user.startswith('Host: box\nOperator notes about this host: %s\nUntrusted log data follows' % note)
