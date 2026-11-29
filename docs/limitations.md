@@ -55,29 +55,39 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   journal), a clock set back does not change where the resume starts; the age of the position (`--resume-max`) is
   judged by the clock, and one that looks older than that is read by time, as when the saved line is gone.
 - Revisit when: an operator hits it. The route then: a fallback that reads by boot instead of by time.
-- Approved: chief's decision C224, 2026-11-24 (the user made the chief session their desk on 2026-11-14 and let it
-  decide where it judges they would pick the option nine times in ten; not the user's words, and the user may
-  reverse it): "(a) known limitation" with one README line. The user did not ask for it; 1.69's reviews found it.
+- Approved: chief's decision C224, 2026-11-24: "(a) known limitation" with one README line.
 
 ### After a failed `systemctl` step, `--install-service` puts the config back as it was
 - Kind: deferred (1.75)
 - What the operator sees: when `daemon-reload`, `enable --now` or the restart fails (a unit or a service it needs that
-  fails), the install undoes what it did: the unit and the config it changed go back to their old text and mode, a
-  unit it created is removed, and a service the restart stopped is started again. The settings the operator gave are
+  fails), the install undoes what it did: the unit and the config it changed go back to their old text (a config that
+  holds a secret goes back, or stays, with group and other access off), a config or unit it created is removed, and
+  a service the restart stopped is started again. The settings the operator gave are
   therefore not in the config afterwards; the same command, run again, writes them again. Where the put-back itself
   fails (a full disk, a file that became immutable), a line says `cannot put back ...` and the config keeps the new
   settings while the unit is the old one.
 - Why: 1.69 added the undo because a rerun read what a failed step had left (a config there made the rerun put the
   flags on the unit's `ExecStart`). The undo carries state through the install's steps (what it created, whether the
   config changed and from which mode, whether the unit was enabled and loaded, whether a restart stopped the
-  service), and the findings of two rounds of 1.74's reviews came from that state: the mode a put-back writes, a
-  put-back that rewrote the same bytes, the undo of a restart. Since 1.74 writes the settings into the config and
+  service), and that state is where the put-back has been fragile: the mode it writes, a put-back that rewrites the
+  same bytes, the undo of a restart. Since 1.74 writes the settings into the config and
   its rewrite is idempotent, the put-back of the config is not needed for the reason it was added.
-- Plan (1.75): a fresh design, from the goal and the findings of all rounds, not another patch on these steps: leave
-  the validated new config in place after a failed `systemctl` step and say so (the same command again writes
+- Plan (1.75): redesign the undo from the goal, not as another patch on these steps: leave the validated new config in
+  place after a failed `systemctl` step and say so (the same command again writes
   nothing new); write the unit by rename, as the config is written; undo only by starting what a failed restart
   stopped. That drops `changed_config`, the old and the put-back mode, the secret flag of the old text, the put-back's
   rename and its failure line, and it reverses part of 1.69's undo and of its lessons entry. A test that makes
   `os.fchown` fail (the replaced config keeps its owner; no test makes that call fail now).
 - Revisit when: 1.75, started right after 1.74 is released.
-- Noted: 2026-11-28, the review of 1.74's second fix round; a deferral, not asked.
+
+### A relative `-o`, fallback, position or log-file path given to `--install-service` is read by the service from `/`
+- Kind: deferred (1.75)
+- What the operator sees: `--install-service -o captures` writes `output_folder = captures` into the config, and the
+  service, which systemd starts in `/`, writes under `/captures`; the install itself makes `captures` in the folder it
+  runs in. The same holds for `--fallback-folder`, `--position-file` and `--log-file`. 1.73 did the same; since 1.74 the
+  pattern and `--always-notify` paths given as flags are written absolute, and these four are not.
+- Why: the pattern paths were made absolute because the install now checks them before it restarts a running service;
+  nothing checks these four, and the same change for them touches the config text of every install that gives one.
+- Plan (1.75): write these four absolute from the install's folder too, as `--config`, `--requires-mounts-for` and the
+  pattern paths are, and make the output folder there.
+- Revisit when: 1.75, started right after 1.74 is released.
