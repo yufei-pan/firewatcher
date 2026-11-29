@@ -262,6 +262,20 @@ def test_unreadable_and_duplicate_config(tmp_path):
         fw.resolve_settings(parse_cli(['--config', str(conf)]), environ={})
 
 
+def test_a_section_header_is_read_the_same_on_every_python(tmp_path):
+    # Python 3.6 to 3.9 take the first ] on the line as the header's end and 3.10 and later the last: the same line was
+    # one section for one service and another for the install that wrote its file
+    text = '[notify] # see [docs]\nenabled = true\nntfy_url = https://ntfy.example/t\n[watch]x]\ncapture_time = 7\n'
+    parser = fw._ConfigParser(interpolation=None)
+    parser.read_string(text)
+    assert parser.sections() == ['notify', 'watch']
+    values = fw._config_values(text, 'fw.conf')
+    assert values == {'notify_enabled': True, 'ntfy_url': 'https://ntfy.example/t', 'capture_time': 7}
+    conf = tmp_path / 'fw.conf'
+    conf.write_text(text)
+    assert fw.resolve_settings(parse_cli(['--config', str(conf), 'p.txt']), environ={}).notify_enabled is True
+
+
 def test_install_fills_empty_patterns_and_reports_config_write_errors(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(fw, 'DEFAULT_PATTERNS_DIR', str(tmp_path / 'patterns.d'))
     resolved = fw.resolve_settings(parse_cli(['--install-service']), environ={})
@@ -365,6 +379,10 @@ def test_generated_config_round_trips_new_settings(tmp_path):
     ('[notify]\nenabled = true\nntfy_url = https://ntfy.sh/secret-topic-123\x7f\n', 'notify.ntfy_url'),
     ('https://ntfy.sh/secret-topic-123\n[notify]\n', 'line 1 is not inside a [section]'),
     ('[notify]\nntfy.sh/secret-topic-123\n', 'cannot parse line 2'),
+    # a value under the wrong key is the likeliest way a secret reaches a message: the key is named, never the value
+    ('[notify]\nenabled = https://ntfy.sh/secret-topic-123\n', 'invalid boolean for notify.enabled'),
+    ('[watch]\ncapture_time = https://ntfy.sh/secret-topic-123\n', 'invalid integer for watch.capture_time'),
+    ('[watch]\nmin_free_percent = https://ntfy.sh/secret-topic-123\n', 'invalid number for watch.min_free_percent'),
     ('[watch]\ncapture_time = 1000000000000\n', 'watch.capture_time must be at most'),
     ('[watch]\ncapture_time_max = 10000000000\n', 'watch.capture_time_max must be at most'),
     ('[llm]\ntimeout = 100000\n', 'llm.timeout must be at most'),

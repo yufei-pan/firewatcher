@@ -1097,35 +1097,46 @@ def test_a_config_that_cannot_be_put_back_is_said(tmp_path, capsys, monkeypatch)
     assert 'cannot put back %s' % conf in err and 'Traceback' not in err
 
 
-def test_a_config_with_windows_line_ends_takes_the_settings(tmp_path):
+@pytest.mark.parametrize('before, flags, after', [
+    # every line ends with CRLF: the lines written do too, the one replaced and the one added, the list's continuation
+    # lines and a section added at the end
+    (b'[watch]\r\npatterns = p.txt\r\n', ['-t', '5'], b'[watch]\r\npatterns = p.txt\r\ncapture_time = 5\r\n'),
+    (b'# mine\r\n[watch]\r\npatterns = /a\r\n\t/b\r\ncapture_time = 1\r\n',
+     ['-t', '5', '/x', '/y'], b'# mine\r\n[watch]\r\npatterns = /x\r\n\t/y\r\ncapture_time = 5\r\n'),
+    (b'[watch]\r\npatterns = p.txt\r\n', ['--llm-notes', 'n'], b'[watch]\r\npatterns = p.txt\r\n\r\n[llm]\r\nnotes = n\r\n'),
+    # not every line: the file is read and written with LF, as a file with no line end at all is
+    (b'[watch]\r\npatterns = p.txt\ncapture_time = 1\r\n', ['-t', '5'], b'[watch]\npatterns = p.txt\ncapture_time = 5\n'),
+    (b'[watch]\npatterns = p.txt', ['-t', '5'], b'[watch]\npatterns = p.txt\ncapture_time = 5\n'),
+])
+def test_a_config_keeps_its_windows_line_ends_when_the_settings_are_written(tmp_path, before, flags, after):
     conf = tmp_path / 'fw.conf'
-    conf.write_bytes(b'[watch]\r\npatterns = p.txt\r\n')
-    rc, unit = install_over(conf, ['-t', '5'], tmp_path / 'units')
-    assert rc == 0 and conf.read_bytes() == b'[watch]\npatterns = p.txt\ncapture_time = 5\n'
-    assert service_settings(unit).capture_time == 5
+    conf.write_bytes(before)
+    rc, unit = install_over(conf, flags, tmp_path / 'units')
+    assert rc == 0 and conf.read_bytes() == after
+    assert service_settings(unit).capture_time == (5 if '-t' in flags else 300)
 
 
 @pytest.mark.parametrize('flags, key', [
-    (['-o', '/srv/a\nb'], 'watch.output_folder'),
-    (['-o', '/srv/out '], 'watch.output_folder'),
-    (['/etc/a,b.txt'], 'watch.patterns'),
-    (['/etc/a.txt', '/etc/b\nc.txt'], 'watch.patterns'),
-    (['/etc/a.d', '#b.txt'], 'watch.patterns'),
+    (['-o', '{root}/a\nb'], 'watch.output_folder'),
+    (['{root}/a,b.txt'], 'watch.patterns'),
+    (['{root}/a.txt', '{root}/b\nc.txt'], 'watch.patterns'),
+    (['{root}/a.d', '#b.txt'], 'watch.patterns'),
     (['--always-notify', ';x'], None),
     (['--always-notify', '/a', '--always-notify', ';x'], 'notify.always_notify'),
-    (['--tail-lines', ' 5'], 'watch.tail_lines'),
+    (['--tail-lines', '5\n6'], 'watch.tail_lines'),
 ])
 @pytest.mark.parametrize('config_there', [True, False])
 def test_a_value_the_config_cannot_hold_is_refused_before_anything_is_written(tmp_path, monkeypatch, capsys, flags, key,
                                                                              config_there):
-    # 1.73 wrote a new config without the newline, the spaces or a path split at the comma, so the service read
+    # 1.73 wrote a new config without the newline, or with a pattern path split at the comma, so the service read
     # another path; with a config there it put the value on ExecStart
     root = tmp_path / 'root'
     root.mkdir()
     conf = root / 'fw.conf'
+    before = '[watch]\npatterns = p.txt\n'
     if config_there:
-        conf.write_text('[watch]\npatterns = p.txt\n')
-    args = parse_cli(['--install-service', '--ntfy-url', 'https://ntfy.sh/private-topic'] + flags)
+        conf.write_text(before)
+    args = parse_cli(['--install-service', '--ntfy-url', 'https://ntfy.sh/private-topic'] + [flag.format(root=root) for flag in flags])
     if config_there:
         args.config = str(conf)
     else:
@@ -1137,22 +1148,75 @@ def test_a_value_the_config_cannot_hold_is_refused_before_anything_is_written(tm
         assert rc == 0, err
         return
     assert rc == 2, err
+    # the check comes before every write: the folders the install would make, the example patterns, the unit, the config
     assert os.listdir(str(root)) == (['fw.conf'] if config_there else [])
+    assert not os.path.exists(fw.DEFAULT_OUTPUT_FOLDER) and not os.path.exists(fw.DEFAULT_PATTERNS_DIR)
+    if config_there:
+        assert conf.read_text() == before
     assert key in err and 'Nothing was written' in err and 'private-topic' not in err and 'Traceback' not in err
+    # the message gives both causes: the value, and a layout in which a line takes in the next
+    assert 'newline' in err and 'indented' in err and '# or ;' in err and 'set them in it by hand' in err
+
+
+@pytest.mark.parametrize('config_there', [True, False])
+def test_a_stray_space_at_either_end_of_a_path_or_text_is_dropped_as_1_73_wrote_it(tmp_path, monkeypatch, config_there):
+    root = tmp_path / 'root'
+    root.mkdir()
+    conf = root / 'fw.conf'
+    if config_there:
+        conf.write_text('[watch]\npatterns = p.txt\n')
+    flags = ['--log-file', ' %s/log ' % root, '-o', ' %s/out ' % root, '--fallback-folder', ' %s/fb' % root,
+             '--position-file', '%s/pos ' % root, '--tail-lines', ' +5 ', '--always-notify', ' %s/always.txt ' % root,
+             ' %s/watch.txt ' % root]
+    if config_there:
+        flags = ['--config', str(conf)] + flags
+    else:
+        monkeypatch.setattr(fw, 'DEFAULT_CONFIG_PATH', str(conf))
+    args = parse_cli(['--install-service', '--no-enable'] + flags)
+    assert fw.install_service(args, systemd_available=True, unit_dir=str(root / 'units'), systemctl=ok_systemctl,
+                              executable='/bin/fw') == 0
+    got = fw.resolve_settings(parse_cli(['--config', str(conf)]), environ={})
+    assert (got.log_file, got.output_folder, got.fallback_folder, got.position_file, got.tail_lines) == (
+        '%s/log' % root, '%s/out' % root, '%s/fb' % root, '%s/pos' % root, '+5')
+    assert (got.always_notify, got.pattern_file) == (['%s/always.txt' % root], ['%s/watch.txt' % root])
+    # and a service started from the flags themselves has them too
+    again = fw.resolve_settings(args, environ={})
+    assert again.output_folder == '%s/out' % root and again.pattern_file == ['%s/watch.txt' % root]
 
 
 def test_a_layout_the_written_lines_would_change_is_refused(tmp_path, capsys):
     # after a section with no key, a deeper indented line is a line of its own; after a key, it is part of its value
     conf = tmp_path / 'fw.conf'
-    before = '[watch]\n  [llm]\nmodel = m\n'
+    before = '[llm]\n  [notify]\nenabled = false\n'
     conf.write_text(before)
-    rc, unit = install_over(conf, ['-t', '5', 'p.txt'], tmp_path / 'units')
+    # the key is the section's only one, so the line after it is its value, which is no number: the reader refuses at once
+    rc, unit = install_over(conf, ['--llm-timeout', '9', 'p.txt'], tmp_path / 'units')
     assert rc == 2 and unit is None and conf.read_text() == before
     err = capsys.readouterr().err
-    assert 'would not read back' in err and 'Traceback' not in err
-    rc, unit = install_over(conf, ['/a', '/b'], tmp_path / 'units')
+    assert 'the way its lines are indented, they would not read back' in err and 'Traceback' not in err
+    # a text, which the reader takes: it reads it as another one, and the section after it is gone
+    rc, unit = install_over(conf, ['--llm-notes', 'x', 'p.txt'], tmp_path / 'units')
     assert rc == 2 and unit is None and conf.read_text() == before
-    assert 'llm.model' in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert 'llm.notes' in err and 'notify.enabled' in err and 'indented' in err
+    # with the topic: the message does not blame a value, and does not show it
+    conf.write_text('[notify]\n  [watch]\npatterns = p.txt\n')
+    rc, unit = install_over(conf, ['--ntfy-url', 'https://ntfy.example/secret-topic'], tmp_path / 'units')
+    assert rc == 2 and unit is None
+    err = capsys.readouterr().err
+    assert 'watch.patterns' in err and 'indented' in err and 'secret-topic' not in err
+
+
+def test_a_key_is_written_under_a_header_with_text_after_it_as_every_python_reads_it(tmp_path):
+    # `[notify] # see [docs]` is the section notify on 3.6 to 3.9 and a section of another name on 3.10 and later; one rule
+    # on all: the key goes under the header, and no second [notify] is added for a service on another Python to refuse
+    conf = tmp_path / 'fw.conf'
+    conf.write_text('[watch]\npatterns = p.txt\n[notify] # see [docs]\nenabled = false\n')
+    rc, unit = install_over(conf, ['--ntfy-url', 'https://ntfy.example/t', '--notify'], tmp_path / 'units')
+    assert rc == 0
+    assert conf.read_text() == ('[watch]\npatterns = p.txt\n[notify] # see [docs]\nenabled = true\n'
+                                'ntfy_url = https://ntfy.example/t\n')
+    assert service_settings(unit).notify_enabled is True
 
 
 def test_a_new_config_with_an_empty_ntfy_url_still_gets_a_topic_of_its_own(tmp_path):

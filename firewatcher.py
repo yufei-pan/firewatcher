@@ -821,21 +821,22 @@ def _coerce_bool(value, key):
 		return True
 	if text in ('0', 'false', 'no', 'off'):
 		return False
-	raise ConfigError('invalid boolean for %s: %s' % (key, value if text else 'empty'))
+	# the message names the key, never the value: a mistyped key can hold a secret, such as the ntfy URL
+	raise ConfigError('invalid boolean for %s: %s' % (key, 'not true or false' if text else 'empty'))
 
 
 def _coerce_float(value, key):
 	try:
 		return float(str(value).strip().rstrip('%'))
 	except (TypeError, ValueError):
-		raise ConfigError('invalid number for %s: %s' % (key, value))
+		raise ConfigError('invalid number for %s' % key)
 
 
 def _coerce_int(value, key):
 	try:
 		return int(str(value).strip())
 	except (TypeError, ValueError):
-		raise ConfigError('invalid integer for %s: %s' % (key, value))
+		raise ConfigError('invalid integer for %s' % key)
 
 
 # Every setting the config file holds, as (section, key, Settings attribute, kind), in the order a new config lists
@@ -876,6 +877,14 @@ _CONFIG_KEYS = (
 )
 
 
+class _ConfigParser(configparser.ConfigParser):
+	"""ConfigParser with one rule for a section header on every Python: the first [...] on the line, whatever follows it,
+	as Python 3.6 to 3.9 read it. 3.10 and later take everything up to the last ] on the line, so `[notify] # see
+	[docs]` is the section notify on the one and `notify] # see [docs` on the other: an install on one Python then
+	writes a file that another Python's service reads differently, or refuses for a second [notify]."""
+	SECTCRE = re.compile(r'\[(?P<header>[^]]+)\]')
+
+
 def _read_config(path):
 	"""(bytes, text) of the config file at path: the text as UTF-8, its line ends read as a text-mode open reads them."""
 	try:
@@ -896,7 +905,7 @@ def _read_config_file(path):
 
 def _config_values(text, path):
 	"""{Settings attribute: value} for each setting a config file's text sets, by ConfigParser's rules."""
-	parser = configparser.ConfigParser(interpolation=None)
+	parser = _ConfigParser(interpolation=None)
 	try:
 		parser.read_string(text, source=path)
 	except configparser.Error as exc:
@@ -959,6 +968,10 @@ def _setting_flags(args):
 	"""(Settings attribute, flag, value) for each setting flag in args that was passed."""
 	for dest, flag in _SETTING_FLAGS:
 		value = getattr(args, dest, None)
+		if isinstance(value, str):
+			# a stray space at either end is not part of a path or text: the config's reader strips it, so an install
+			# writes it so, and the URLs are stripped below
+			value = value.strip()
 		if value is not None and (value != '' or dest not in _EMPTY_MEANS_DEFAULT):
 			yield {'llm': 'llm_enabled', 'notify': 'notify_enabled'}.get(dest, dest), flag, value
 
@@ -991,12 +1004,12 @@ def resolve_settings(args, environ=None):
 		if value or key not in _EMPTY_MEANS_DEFAULT:
 			setattr(settings, key, value)
 	if getattr(args, 'pattern_file', None):
-		settings.pattern_file = list(args.pattern_file)
+		settings.pattern_file = [path.strip() for path in args.pattern_file]
 	for attr, _flag, value in _setting_flags(args):
 		setattr(settings, attr, value)
 	if getattr(args, 'always_notify', None) is not None:
 		# --always-notify '' clears a list set in the config.
-		settings.always_notify = [path for path in args.always_notify if path]
+		settings.always_notify = [path for path in (path.strip() for path in args.always_notify) if path]
 	if LLM_API_KEY_ENV in environ:
 		settings.llm_api_key = environ[LLM_API_KEY_ENV]
 	if NTFY_TOKEN_ENV in environ:
@@ -1447,11 +1460,11 @@ def _as_read(kind, value):
 
 def _set_in_config(text, changes):
 	"""A config file's text with each setting in changes ({Settings attribute: value}) written in the config's format.
-	Its lines are read by ConfigParser's own patterns and indent rule (the patterns differ between Python versions): the
+	Its lines are read by the reader's own patterns and indent rule (_ConfigParser): the
 	line that sets the key in its section ([llm] notes and note both) becomes the new line, at its indent, and its
 	continuation lines go; a key its section lacks goes after the section's last line, at the indent in effect there; a
 	section the file lacks goes at its end. Every other line, comments and blank lines included, stays as it is."""
-	parser = configparser.ConfigParser
+	parser = _ConfigParser
 	lines = text.split('\n')
 	if lines[-1] == '':
 		lines.pop()
@@ -1516,14 +1529,17 @@ def _check_config(text, path, expected):
 		got = _config_values(text, path)
 	except ConfigError:
 		# a line written into a file whose next line is indented deeper takes that line in as part of its value
-		raise ConfigError('cannot write the settings into %s: the way its lines are indented, it would not read back; '
+		raise ConfigError('cannot write the settings into %s: the way its lines are indented, they would not read back; '
 						  'set them in it by hand. Nothing was written' % path)
 	wrong = ['%s.%s' % (section, key) for section, key, attr, _kind in _CONFIG_KEYS
 			 if attr in expected and got.get(attr) != expected[attr]]
 	if wrong:
-		raise ConfigError('cannot write the settings into %s: it would read %s back otherwise (a value there cannot '
-						  'hold a newline or start or end with a space, nor a path in a list hold a comma or start with '
-						  '# or ;). Nothing was written' % (path, ', '.join(wrong)))
+		# two causes, and the message cannot tell which: a value the format cannot hold, or a layout in which a line
+		# written takes in the line after it
+		raise ConfigError('cannot write the settings into %s: it would read %s back otherwise, because a value there '
+						  'cannot hold a newline, a path in a list cannot hold a comma or, after the first, start with '
+						  '# or ;, or because of how the lines around it are indented; set them in it by hand. '
+						  'Nothing was written' % (path, ', '.join(wrong)))
 	return got
 
 
@@ -2984,6 +3000,9 @@ def _render_install(args, raw=None, executable=None):
 		expected = {}
 	expected.update((attr, _as_read(_KIND[attr], value)) for attr, value in changes.items())
 	read = _check_config(config_text, path, expected)
+	if old_config and old_config.count(b'\r\n') == old_config.count(b'\n') > 0:
+		# every line of the file ends with CRLF, so the lines written do too (the reader takes both)
+		config_text = config_text.replace('\n', '\r\n')
 	return resolved, raw, unit_name, unit_text, config_text, old_config, _holds_secret(read)
 
 
