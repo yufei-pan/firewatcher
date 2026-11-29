@@ -2260,9 +2260,9 @@ def refused_with_nothing_written(tmp_path, argv, unit_dir, capsys):
 def test_a_masked_unit_is_refused_before_anything_is_written_and_dev_null_stays(tmp_path, monkeypatch, capsys, no_enable):
     # `systemctl mask` makes the unit file a link to /dev/null, which cannot be enabled. 1.70 to 1.73 wrote the unit into it,
     # and the undo of the failed enable then removed /dev/null as a file the install had created; the unit's rename would
-    # replace /dev/null itself. As root a device made in
-    # tmp_path stands for /dev/null (named by os.devnull, which the install compares with), so a slip here never removes
-    # the machine's own; as any other user the real one is used, which that user could not remove either.
+    # replace /dev/null itself. As root a device made in tmp_path stands for /dev/null (named by os.devnull, which the
+    # install compares with), so a slip here never touches the machine's own; as any other user the real one is used,
+    # which that user could not replace or remove either.
     null = os.devnull
     if os.geteuid() == 0:
         null = str(tmp_path / 'null')
