@@ -4,7 +4,7 @@ import re
 import pytest
 
 import firewatcher as fw
-from conftest import exec_start_words, install_over, ok_systemctl, parse_cli, service_settings
+from conftest import P, exec_start_words, install_over, ok_systemctl, parse_cli, service_settings
 
 
 def test_missing_default_config_uses_builtins():
@@ -241,7 +241,7 @@ def test_explicit_feature_flags_resolve_and_go_into_an_existing_config_as_false(
     conf = tmp_path / 'fw.conf'
     conf.write_text('[llm]\nenabled = true\nbase_url = http://llm.example/v1\nmodel = m\n'
                     '[notify]\nenabled = true\nntfy_url = https://ntfy.example/t\n')
-    rc, unit = install_over(conf, ['--no-llm', '--no-notify', 'p.txt'], tmp_path / 'units')
+    rc, unit = install_over(conf, ['--no-llm', '--no-notify', P], tmp_path / 'units')
     assert rc == 0 and '--no-' not in unit and 'ntfy.example' not in unit
     assert exec_start_words(unit) == ['/bin/sh', '--config', str(conf)]
     assert '[llm]\nenabled = false\n' in conf.read_text() and '[notify]\nenabled = false\n' in conf.read_text()
@@ -449,7 +449,7 @@ def test_disk_and_memory_limits_load_and_validate(tmp_path):
     fw.write_config_file(str(generated), fw.render_config_text(cli))
     again = fw.resolve_settings(parse_cli(['--config', str(generated)]), environ={})
     assert (again.min_free_percent, again.buffer_max_mb) == (2, 8)
-    rc, unit = install_over(conf, ['--min-free-percent', '0.25', '--buffer-max-mb', '8', 'p.txt'], tmp_path / 'units')
+    rc, unit = install_over(conf, ['--min-free-percent', '0.25', '--buffer-max-mb', '8', P], tmp_path / 'units')
     assert rc == 0 and exec_start_words(unit) == ['/bin/sh', '--config', str(conf)]
     assert 'min_free_percent = 0.25\nbuffer_max_mb = 8\n' in conf.read_text()
 
@@ -497,7 +497,7 @@ def test_purge_interval_loads_validates_and_round_trips(tmp_path, monkeypatch):
     generated = tmp_path / 'generated.conf'
     fw.write_config_file(str(generated), fw.render_config_text(cli))
     assert fw.resolve_settings(parse_cli(['--config', str(generated)]), environ={}).purge_interval == 0
-    rc, unit = install_over(conf, ['--purge-interval', '60', 'p.txt'], tmp_path / 'units')
+    rc, unit = install_over(conf, ['--purge-interval', '60', P], tmp_path / 'units')
     assert rc == 0 and exec_start_words(unit) == ['/bin/sh', '--config', str(conf)]
     assert 'purge_interval = 60\n' in conf.read_text()
     conf.write_text('[watch]\npurge_interval = -1\n')
@@ -531,9 +531,9 @@ def test_position_file_and_resume_max_load_validate_and_round_trip(tmp_path):
     again = fw.resolve_settings(parse_cli(['--config', str(generated)]), environ={})
     assert (again.position_file, again.resume_max) == ('/x/pos', 0)
     conf.write_text('[watch]\nposition_file = /srv/fw/position\n')
-    rc, unit = install_over(conf, ['--position-file', '', '--resume-max', '60', 'p.txt'], tmp_path / 'units')
+    rc, unit = install_over(conf, ['--position-file', '', '--resume-max', '60', P], tmp_path / 'units')
     assert rc == 0 and exec_start_words(unit) == ['/bin/sh', '--config', str(conf)]
-    assert conf.read_text() == '[watch]\nposition_file = \npatterns = p.txt\nresume_max = 60\n'
+    assert conf.read_text() == '[watch]\nposition_file = \npatterns = ' + P + '\nresume_max = 60\n'
     for bad in ('-1', str(30 * 86400 + 1)):
         conf.write_text('[watch]\nresume_max = %s\n' % bad)
         with pytest.raises(fw.ConfigError, match='watch.resume_max'):

@@ -1,10 +1,13 @@
+import atexit
 import contextlib
 import os
 import select
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import types
 from pathlib import Path
@@ -19,6 +22,15 @@ import firewatcher as fw  # noqa: E402
 
 # the real default, before the fixture below points it into each test's directory
 REAL_OUTPUT_FOLDER = fw.DEFAULT_OUTPUT_FOLDER
+
+# P and Q: two pattern files, each with one line, in a folder of their own (made when the tests are collected, removed when
+# they end; not in a test's tmp_path, which a test lists). Absolute paths, as the service reads them.
+_PATTERN_FOLDER = tempfile.mkdtemp(prefix='fw-test-patterns-')
+atexit.register(shutil.rmtree, _PATTERN_FOLDER, True)
+P, Q = (os.path.join(_PATTERN_FOLDER, name) for name in ('p.txt', 'q.txt'))
+for _path in (P, Q):
+    with open(_path, 'w') as _fh:
+        _fh.write('HIT\n')
 
 
 @pytest.fixture(autouse=True)
@@ -40,16 +52,6 @@ def isolated_firewatcher_config(tmp_path, monkeypatch):
     # a SIGHUP flag left set by one test must not reload patterns in the next, nor a stop flag stop it
     monkeypatch.setattr(fw, '_reload_requested', False)
     monkeypatch.setattr(fw, '_stop_requested', False)
-
-
-@pytest.fixture(autouse=True)
-def pattern_files_in_the_working_folder(tmp_path_factory, monkeypatch):
-    """p.txt and q.txt, the pattern files many tests name by their bare names, are in the working directory, a folder of
-    its own beside the test's tmp_path: an install refuses a pattern source the service could not load."""
-    folder = tmp_path_factory.mktemp('cwd')
-    for name in ('p.txt', 'q.txt'):
-        (folder / name).write_text('HIT\n')
-    monkeypatch.chdir(folder)
 
 
 @pytest.fixture(autouse=True)
@@ -135,10 +137,10 @@ def service_settings(unit):
 
 
 def install_over(conf, argv, unit_dir, systemctl=None):
-    """Install with argv (no enable) over the config file conf; (exit status, the unit file's text as it is after the call,
+    """Install with argv over the config file conf, with a systemctl that says yes to everything; (exit status, the unit file's text as it is after the call,
     None when there is no unit file). A test of a refused install over a unit that is there compares it with the text before
     the call."""
-    args = parse_cli(['--install-service', '--no-enable', '--config', str(conf)] + list(argv))
+    args = parse_cli(['--install-service', '--config', str(conf)] + list(argv))
     rc = fw.install_service(args, systemd_available=True, unit_dir=str(unit_dir), systemctl=systemctl or ok_systemctl,
                             executable='/bin/sh')
     unit = os.path.join(str(unit_dir), 'firewatcher.service')

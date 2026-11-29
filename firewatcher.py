@@ -1519,8 +1519,8 @@ def _check_config(text, path, expected):
 		# two causes, and the message cannot tell which: a value the format cannot hold, or a layout in which a line
 		# written takes in the line after it
 		raise ConfigError('cannot write the settings into %s: it would read %s back otherwise, because a value there '
-						  'cannot hold a newline, a path in a list cannot hold a comma or, after the first, start with '
-						  '# or ;, or because of how the lines around it are indented; set them in it by hand. '
+						  'cannot hold a newline, a path in a list cannot hold a comma, or because of how the lines around it are '
+						  'indented; set them in it by hand. '
 						  'Nothing was written' % (path, ', '.join(wrong)))
 	return got
 
@@ -1534,14 +1534,31 @@ def _holds_secret(values):
 	return any(values.get(attr) for attr in _SECRET_ATTRS)
 
 
+def _service_path(path, base):
+	"""path as a process that starts in the folder base reads it: an absolute path as it is, a relative one under base,
+	normalized as text (as --config's is), a trailing separator kept because it marks a folder to make."""
+	if not path or os.path.isabs(path):
+		return path
+	full = os.path.normpath(os.path.join(base, path))
+	return full + os.sep if path.endswith(os.sep) and not full.endswith(os.sep) else full
+
+
 def _prepare_unit_settings(args, raw=None):
-	"""(settings, parsed command line) for a unit, which watches DEFAULT_PATTERNS_DIR when no pattern is given."""
+	"""(settings, parsed command line) for a unit, which watches DEFAULT_PATTERNS_DIR when no pattern is given.
+
+	The pattern and --always-notify paths are made as the service reads them: systemd starts it in /, so one the config
+	holds is read under /, and one given as a flag is made absolute from the working directory, as --config and
+	--requires-mounts-for are, so the config an install writes names the file the install looked at."""
 	if getattr(args, '_resolved', False):
 		resolved, raw = args, args.raw if raw is None else raw
 	else:
 		resolved, raw = resolve_settings(args), args
 	if not resolved.pattern_file:
 		resolved.pattern_file = [DEFAULT_PATTERNS_DIR]
+	flagged = bool(getattr(raw, 'pattern_file', None))
+	resolved.pattern_file = [_service_path(path, os.getcwd() if flagged else '/') for path in resolved.pattern_file]
+	flagged = getattr(raw, 'always_notify', None) is not None
+	resolved.always_notify = [_service_path(path, os.getcwd() if flagged else '/') for path in resolved.always_notify]
 	return resolved, raw
 
 
@@ -2957,7 +2974,8 @@ def _render_install(args, raw=None, executable=None):
 	config holds a secret after the install, whether it did before), after every check the install runs; ConfigError or
 	ValueError when one refuses. The config text is what the install writes to the config, None when it leaves the file
 	as it is; the bytes before are None when there is no config yet.
-	--print-unit and --install-service both call it, so a print shows what the install would write, or its refusal."""
+	--print-unit and --install-service both call it, so a print shows what the install would write, or its refusal on the
+	config's rules; the pattern and executable checks are the install's own, and a print runs neither."""
 	resolved, raw = _prepare_unit_settings(args, raw=raw)
 	unit_name = unit_filename(resolved.unit_name)
 	_check_new_unit_name(unit_name)
@@ -2996,7 +3014,9 @@ def install_service(args, systemd_available=None, unit_dir=None, systemctl=None,
 		return 1
 	if unit_dir is None:
 		unit_dir = SYSTEMD_UNIT_DIR
-	# Everything is checked and rendered before anything is written, so a refused install leaves nothing behind.
+	# Everything is checked and rendered before anything is written, so a refused install leaves nothing behind. The one
+	# thing made first is the example patterns of an empty pattern folder, which the pattern check reads: they always
+	# load, so a refusal does not follow them.
 	executable = executable or resolve_executable()
 	try:
 		resolved, raw, unit_name, unit_text, config_text, old_config, has_secret, had_secret = _render_install(
@@ -3004,20 +3024,30 @@ def install_service(args, systemd_available=None, unit_dir=None, systemctl=None,
 	except (ConfigError, ValueError) as exc:
 		print(str(exc), file=sys.stderr)
 		return 2
+
+	def stops(refusal, warning):
+		"""Say why the service would not start: the refusal, and True. Under --no-enable, which starts nothing, the warning
+		instead, and False: the unit is written for a service that is started once what it needs is there."""
+		print(warning if resolved.no_enable else refusal, file=sys.stderr)
+		return not resolved.no_enable
+
 	if not os.access(executable, os.X_OK):
 		# the restart at the end would stop a running service for one that cannot start (systemd: 203/EXEC)
-		print(f"cannot install: the unit would run {executable}, which is not an executable file (chmod +x {shlex.quote(executable)})",
-			  file=sys.stderr)
-		return 2
+		problem = f"the unit would run {executable}, which is not an executable file"
+		if os.path.exists(executable):
+			problem += f" (chmod +x {shlex.quote(executable)})"
+		if stops('cannot install: ' + problem, 'Warning: ' + problem + ': the service cannot start until it can be run'):
+			return 2
 	config_path = resolved.config_path
-	os.makedirs(resolved.output_folder, exist_ok=True)
 	_seed_example_patterns(resolved.pattern_file)
 	try:
 		_startup_pattern_sets(resolved)
 	except ValueError as exc:
 		# the service would exit at start and, with Restart=always, loop; the restart below would do that to a running one
-		print(f"{exc} in {resolved.pattern_file}: the service would exit at start, so it is not installed", file=sys.stderr)
-		return 2
+		problem = f"{exc} in {resolved.pattern_file}: the service would exit at start"
+		if stops(problem + ', so it is not installed', 'Warning: ' + problem + ' until the files are there'):
+			return 2
+	os.makedirs(resolved.output_folder, exist_ok=True)
 	# The config and unit this run creates, removed again if a later step fails, and the config it changes, put back.
 	# The output folder and the example patterns stay: they hold nothing that changes what the next install does.
 	created = []
