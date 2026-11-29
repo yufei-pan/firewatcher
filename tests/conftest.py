@@ -2,6 +2,7 @@ import contextlib
 import os
 import select
 import shlex
+import signal
 import sys
 import threading
 import types
@@ -36,6 +37,25 @@ def isolated_firewatcher_config(tmp_path, monkeypatch):
     # a SIGHUP flag left set by one test must not reload patterns in the next, nor a stop flag stop it
     monkeypatch.setattr(fw, '_reload_requested', False)
     monkeypatch.setattr(fw, '_stop_requested', False)
+
+
+@pytest.fixture(autouse=True)
+def a_watcher_that_does_not_end_is_stopped(monkeypatch):
+    """A test that runs fw.main for real ends it with the stop signal after 20 s: the slowest run takes about 3 s. A watcher
+    that follows its log because a flag that ends the run (--filter_only) was not applied would otherwise run until the
+    job's own limit."""
+    real_main = fw.main
+
+    def bounded_main(argv=None):
+        timer = threading.Timer(20, os.kill, (os.getpid(), signal.SIGTERM))
+        timer.daemon = True
+        timer.start()
+        try:
+            return real_main(argv)
+        finally:
+            timer.cancel()
+
+    monkeypatch.setattr(fw, 'main', bounded_main)
 
 
 @pytest.fixture(autouse=True)

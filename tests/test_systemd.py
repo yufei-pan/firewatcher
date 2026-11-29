@@ -1044,6 +1044,56 @@ def test_an_in_place_write_that_fails_puts_the_old_bytes_back_and_says_what_to_d
     assert 'cannot write config %s' % conf in err and 'set the settings in it by hand and install without them' in err
 
 
+def test_an_in_place_write_keeps_the_secret_from_group_and_other_and_a_put_back_restores_the_mode(tmp_path, monkeypatch):
+    conf = tmp_path / 'fw.conf'
+    before = b'[watch]\npatterns = p.txt\n[notify]\nntfy_url = https://ntfy.example/old-topic\n'
+    conf.write_bytes(before)
+    os.chmod(str(conf), 0o644)
+    real_replace, real_open = os.replace, open
+
+    def replace(src, dst):
+        if dst == str(conf):
+            raise OSError(errno.EBUSY, 'Device or resource busy', dst)
+        return real_replace(src, dst)
+
+    opened = []
+
+    def recording_open(path, mode='r', *args, **kwargs):
+        if str(path) == str(conf) and mode == 'wb':
+            opened.append(os.stat(str(conf)).st_mode & 0o7777)  # as the file is when it is opened to be written
+        return real_open(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(fw.os, 'replace', replace)
+    monkeypatch.setattr(fw, 'open', recording_open, raising=False)
+    systemctl = Systemctl(str(tmp_path / 'units' / 'firewatcher.service'), lambda cmd: 4 if 'daemon-reload' in cmd else 0)
+    args = parse_cli(['--install-service', '--config', str(conf), '-t', '5'])
+    assert fw.install_service(args, systemd_available=True, unit_dir=str(tmp_path / 'units'), systemctl=systemctl,
+                              executable='/bin/fw') == 4
+    # written twice, the settings and then the old bytes: the first while the file is already private, the second
+    # while it still is, and the old mode is back after it
+    assert opened == [0o600, 0o600]
+    assert conf.read_bytes() == before and os.stat(str(conf)).st_mode & 0o7777 == 0o644
+
+
+def test_a_file_that_appears_at_the_name_beside_the_config_is_not_written_through(tmp_path, capsys, monkeypatch):
+    # the leftover is removed first; a link put there after that is refused, not followed
+    conf = tmp_path / 'fw.conf'
+    before = '[watch]\npatterns = p.txt\n'
+    conf.write_text(before)
+    elsewhere = tmp_path / 'elsewhere'
+    elsewhere.write_text('keep\n')
+    real_remove = fw._remove_if_there
+
+    def planted(path):
+        real_remove(path)
+        os.symlink(str(elsewhere), path)
+
+    monkeypatch.setattr(fw, '_remove_if_there', planted)
+    rc, unit = install_over(conf, ['-t', '5'], tmp_path / 'units')
+    assert rc == 1 and unit is None and elsewhere.read_text() == 'keep\n' and conf.read_text() == before
+    assert 'cannot write config %s' % conf in capsys.readouterr().err
+
+
 def test_a_config_that_cannot_be_written_says_what_to_do_but_a_new_one_has_no_such_remedy(tmp_path, capsys):
     conf = tmp_path / 'fw.conf'
     conf.write_text('[watch]\npatterns = p.txt\n')
@@ -1143,6 +1193,8 @@ def test_a_config_that_cannot_be_put_back_is_said(tmp_path, capsys, monkeypatch)
     # not every line: the file is read and written with LF, as a file with no line end at all is
     (b'[watch]\r\npatterns = p.txt\ncapture_time = 1\r\n', ['-t', '5'], b'[watch]\npatterns = p.txt\ncapture_time = 5\n'),
     (b'[watch]\npatterns = p.txt', ['-t', '5'], b'[watch]\npatterns = p.txt\ncapture_time = 5\n'),
+    (b'[watch]', ['-t', '5', 'p.txt'], b'[watch]\npatterns = p.txt\ncapture_time = 5\n'),
+    (b'', ['-t', '5', 'p.txt'], b'[watch]\npatterns = p.txt\ncapture_time = 5\n'),
 ])
 def test_a_config_keeps_its_windows_line_ends_when_the_settings_are_written(tmp_path, before, flags, after):
     conf = tmp_path / 'fw.conf'
