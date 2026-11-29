@@ -1,6 +1,7 @@
 import contextlib
 import os
 import select
+import shlex
 import sys
 import threading
 import types
@@ -55,6 +56,27 @@ def ok_systemctl(*cmd):
     class R:
         returncode = 0
     return R()
+
+
+def exec_start_words(unit):
+    """The words systemd hands to the program of a unit's ExecStart: double quotes with \\ escapes, then %% and $$
+    undone."""
+    line = next(line for line in unit.splitlines() if line.startswith('ExecStart='))
+    return [word.replace('%%', '%').replace('$$', '$') for word in shlex.split(line[len('ExecStart='):])]
+
+
+def service_settings(unit):
+    """The settings the service of a unit starts with, from its ExecStart."""
+    return fw.resolve_settings(parse_cli(exec_start_words(unit)[1:]), environ={})
+
+
+def install_over(conf, argv, unit_dir, systemctl=None):
+    """Install with argv (no enable) over the config file conf; (exit status, unit text or None)."""
+    args = parse_cli(['--install-service', '--no-enable', '--config', str(conf)] + list(argv))
+    rc = fw.install_service(args, systemd_available=True, unit_dir=str(unit_dir), systemctl=systemctl or ok_systemctl,
+                            executable='/bin/fw')
+    unit = os.path.join(str(unit_dir), 'firewatcher.service')
+    return rc, (open(unit, encoding='utf-8').read() if os.path.exists(unit) else None)
 
 
 def systemctl_recorder(calls, returncode=0):

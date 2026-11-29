@@ -5,7 +5,8 @@ import shlex
 import pytest
 
 import firewatcher as fw
-from conftest import file_size_limit, parse_cli, ok_systemctl, systemctl_recorder
+from conftest import (exec_start_words, file_size_limit, install_over, parse_cli, ok_systemctl, service_settings,
+                      systemctl_recorder)
 
 # --- systemd unit rendering ---
 
@@ -21,20 +22,19 @@ def test_unit_resolves_relative_config_path_before_systemd_changes_directory(tmp
     assert resolved.pattern_file == ['/etc/firewatcher/patterns.d']
 
 
-def test_install_existing_config_without_patterns_keeps_default_pattern_directory(tmp_path, monkeypatch):
+def test_install_over_a_config_without_patterns_writes_the_default_pattern_directory_into_it(tmp_path, monkeypatch):
+    # 1.73 put the folder on ExecStart, where it overrode a patterns line the operator added to the config later
     patterns = tmp_path / 'patterns.d'
     monkeypatch.setattr(fw, 'DEFAULT_PATTERNS_DIR', str(patterns))
     conf = tmp_path / 'firewatcher.conf'
-    original = '[llm]\nenabled = false\n'
-    conf.write_text(original)
-    args = parse_cli(['--install-service', '--no-enable', '--config', str(conf), '-o', str(tmp_path / 'out')])
-    assert fw.install_service(args, systemd_available=True, unit_dir=str(tmp_path / 'units'),
-                              systemctl=ok_systemctl, executable='/bin/fw') == 0
-    unit = (tmp_path / 'units' / 'firewatcher.service').read_text()
-    command = next(line.partition('=')[2] for line in unit.splitlines() if line.startswith('ExecStart='))
-    resolved = fw.resolve_settings(parse_cli(shlex.split(command)[1:]), environ={})
-    assert resolved.pattern_file == [str(patterns)]
-    assert conf.read_text() == original
+    conf.write_text('[llm]\nenabled = false\n')
+    rc, unit = install_over(conf, ['-o', str(tmp_path / 'out')], tmp_path / 'units')
+    assert rc == 0
+    assert exec_start_words(unit) == ['/bin/fw', '--config', str(conf)]
+    assert conf.read_text() == '[llm]\nenabled = false\n\n[watch]\npatterns = %s\noutput_folder = %s\n' % (
+        patterns, tmp_path / 'out')
+    resolved = service_settings(unit)
+    assert resolved.pattern_file == [str(patterns)] and resolved.output_folder == str(tmp_path / 'out')
 
 
 def test_render_unit_file_uses_pattern_dir_and_output():
@@ -55,44 +55,40 @@ def test_render_unit_file_uses_pattern_dir_and_output():
     assert 'Restart=always' in unit
     assert 'TimeoutStopSec=85' in unit
     assert '--config' in unit
-    exec_line = next(line for line in unit.splitlines() if line.startswith('ExecStart='))
-    assert '-o ' not in exec_line
-    assert '/etc/firewatcher/patterns.d' not in exec_line
-    override = fw.render_unit_file(parsed, executable='/usr/local/bin/firewatcher', config_exists=True)
-    assert '-o /mnt/logs/captured_messages' in override or '-o "/mnt/logs/captured_messages"' in override
-    assert '/etc/firewatcher/patterns.d' in override
+    assert exec_start_words(unit) == ['/usr/local/bin/firewatcher', '--config', fw.DEFAULT_CONFIG_PATH]
     assert unit.strip().endswith('WantedBy=multi-user.target')
 
 
-def test_render_unit_skips_journald_after_when_log_file_set():
+def test_with_a_config_there_execstart_still_names_only_the_config(tmp_path):
+    # 1.68 to 1.73 added the setting flags there, the ntfy URL among them, which any local user can read
+    conf = tmp_path / 'fw.conf'
+    conf.write_text('[watch]\ncapture_time = 10\n')
+    parsed = parse_cli(['--print-unit', '--config', str(conf), '-t', '15', '--ntfy-url', 'https://ntfy.sh/private-topic',
+                        '--llm-notes', 'a note', '--always-notify', '/a', '/etc/x.d'])
+    unit = fw.render_unit_file(parsed, executable='/bin/fw')
+    assert exec_start_words(unit) == ['/bin/fw', '--config', str(conf)]
+    assert 'private-topic' not in unit and 'a note' not in unit and '/etc/x.d' not in unit
+
+
+def test_render_unit_skips_journald_after_when_log_file_set(tmp_path):
     parsed = parse_cli(['--print-unit', '--log-file', '/var/log/messages', 'p.txt'])
-    fresh = fw.render_unit_file(parsed, executable='/usr/bin/firewatcher', config_exists=False)
+    fresh = fw.render_unit_file(parsed, executable='/usr/bin/firewatcher')
     assert 'systemd-journald.socket' not in fresh
     assert '--log-file' not in fresh
-    unit = fw.render_unit_file(parsed, executable='/usr/bin/firewatcher', config_exists=True)
-    assert 'systemd-journald.socket' not in unit
-    assert '--log-file /var/log/messages' in unit
+    conf = tmp_path / 'fw.conf'
+    conf.write_text('[watch]\nlog_file = /var/log/messages\n')
+    unit = fw.render_unit_file(parse_cli(['--print-unit', '--config', str(conf)]), executable='/usr/bin/firewatcher')
+    assert 'systemd-journald.socket' not in unit and '--log-file' not in unit
 
 
-def test_render_unit_quotes_spaces_and_omits_default_flags():
-    parsed = parse_cli(['--print-unit', '-o', '/mnt/My Logs/out', 'p.txt'])
-    unit = fw.render_unit_file(parsed, executable='/usr/local/bin/firewatcher', config_exists=True)
-    assert '"/mnt/My Logs/out"' in unit
-    assert '--compress-after-months' not in unit
-    assert '--filter_only' not in unit
-    parsed = parse_cli([
-        '--print-unit', '--filter_only', '-t', '15',
-        '--compress-after-months', '9', '--delete-after-months', '12',
-        '--capture_line_count_max', '50', '--tail_lines', '8',
-        'p.txt',
-    ])
-    unit = fw.render_unit_file(parsed, executable='/bin/fw', config_exists=True)
-    assert '--filter_only' in unit
-    assert '-t 15' in unit
-    assert '--compress-after-months 9' in unit
-    assert '--delete-after-months 12' in unit
-    assert '--capture_line_count_max 50' in unit
-    assert '--tail_lines 8' in unit
+def test_render_unit_quotes_a_config_path_with_spaces_and_specifiers(tmp_path):
+    folder = tmp_path / 'My Conf 100%'
+    folder.mkdir()
+    conf = folder / 'fw $X.conf'
+    conf.write_text('')
+    unit = fw.render_unit_file(parse_cli(['--print-unit', '--config', str(conf)]), executable='/bin/fw')
+    assert '"%s"' % str(conf).replace('%', '%%').replace('$', '$$') in unit
+    assert exec_start_words(unit) == ['/bin/fw', '--config', str(conf)]
 
 
 def test_render_unit_repeatable_requires_mounts():
@@ -335,7 +331,9 @@ def test_a_failed_systemctl_step_keeps_a_config_and_unit_that_were_there(tmp_pat
     with open(fw.DEFAULT_CONFIG_PATH) as config:
         assert config.read() == '[watch]\n'
     assert (unit_dir / 'firewatcher.service').read_text() == '[Service]\n'
-    assert 'Removed' not in capsys.readouterr().err
+    err = capsys.readouterr().err
+    # the pattern folder went into the config, and comes out again
+    assert 'Removed' not in err and 'Put back %s as it was' % fw.DEFAULT_CONFIG_PATH in err
 
 
 def test_a_failed_disable_is_said_and_the_clean_up_goes_on(tmp_path, capsys):
@@ -398,10 +396,10 @@ def test_a_unit_that_fills_the_disk_leaves_no_half_written_unit(tmp_path, capsys
     unit_path = unit_dir / 'firewatcher.service'
     if existing:
         unit_path.write_text(OLD_UNIT)
-    with open(fw.DEFAULT_CONFIG_PATH, 'w') as config:
-        config.write('[watch]\n')
     patterns = tmp_path / 'p.txt'
     patterns.write_text('HIT\n')
+    with open(fw.DEFAULT_CONFIG_PATH, 'w') as config:
+        config.write('[watch]\npatterns = %s\n' % patterns)
     with file_size_limit(len(OLD_UNIT) + 10):
         rc = fw.install_service(parse_cli(['--install-service', '--no-enable', str(patterns)]), systemd_available=True,
                                 unit_dir=str(unit_dir), executable='/bin/fw', systemctl=ok_systemctl)
@@ -416,10 +414,10 @@ def test_a_unit_that_cannot_be_put_back_is_said(tmp_path, capsys):
     unit_dir.mkdir()
     unit_path = unit_dir / 'firewatcher.service'
     unit_path.write_text(OLD_UNIT)
-    with open(fw.DEFAULT_CONFIG_PATH, 'w') as config:
-        config.write('[watch]\n')
     patterns = tmp_path / 'p.txt'
     patterns.write_text('HIT\n')
+    with open(fw.DEFAULT_CONFIG_PATH, 'w') as config:
+        config.write('[watch]\npatterns = %s\n' % patterns)
     with file_size_limit(10):
         rc = fw.install_service(parse_cli(['--install-service', '--no-enable', str(patterns)]), systemd_available=True,
                                 unit_dir=str(unit_dir), executable='/bin/fw', systemctl=ok_systemctl)
@@ -697,32 +695,289 @@ def test_render_unit_resolves_executable_when_omitted(monkeypatch):
     assert 'ExecStart=/opt/bin/firewatcher' in unit
 
 
-def test_unit_passes_new_flags_when_config_exists():
-    raw = parse_cli(['--capture-time-max', '600', '--fallback-folder', '', '--always-notify', '/a', '--always-notify', '/b', 'p.txt'])
-    parts = fw._explicit_cli_args(raw)
-    assert parts[:2] == ['--capture-time-max', '600']
-    assert ['--fallback-folder', ''] == parts[2:4]
-    assert parts[4:8] == ['--always-notify', '/a', '--always-notify', '/b']
-
-
-def test_install_warns_when_the_topic_goes_on_execstart(tmp_path, capsys, monkeypatch):
-    conf = tmp_path / 'fw.conf'
-    conf.write_text('[watch]\npatterns = %s\n' % (tmp_path / 'patterns.d'))
-    args = parse_cli(['--config', str(conf), '--ntfy-url', 'https://ntfy.example/secret-topic', '-o', str(tmp_path / 'out')])
-    rc = fw.install_service(args, systemd_available=True, unit_dir=str(tmp_path / 'units'), systemctl=ok_systemctl, executable='/bin/fw')
-    assert rc == 0
-    assert 'any user can read it' in capsys.readouterr().err
-
-
-# --- operator notes in the unit ---
-
 def exec_start_line(unit):
     return next(line for line in unit.splitlines() if line.startswith('ExecStart='))
 
 
-def systemd_words(exec_start):
-    """The words systemd would hand to the program: double quotes with \\ escapes, then %% and $$ undone."""
-    return [word.replace('%%', '%').replace('$$', '$') for word in shlex.split(exec_start[len('ExecStart='):])]
+# --- the settings given, written into an existing config ---
+
+def test_the_settings_given_go_into_the_config_and_the_service_reads_what_they_gave(tmp_path):
+    conf = tmp_path / 'fw.conf'
+    before = ('# my config\n[watch]\npatterns = /etc/mine.txt\ncapture_time = 10\n\n[llm]\n# off for now\n'
+              'enabled = false\n\n[notify]\nenabled = false\n')
+    conf.write_text(before)
+    os.chmod(str(conf), 0o600)
+    flags = ['-t', '15', '--capture-time-max', '600', '--fallback-folder', '', '--always-notify', '/a',
+             '--always-notify', '/b', '--ntfy-url', 'https://ntfy.sh/private-topic', '--notify']
+    # what 1.73's unit ran: the old config with the flags on the command line
+    as_flags = fw.resolve_settings(parse_cli(['--config', str(conf)] + flags), environ={})
+    rc, unit = install_over(conf, flags, tmp_path / 'units')
+    assert rc == 0
+    assert exec_start_words(unit) == ['/bin/fw', '--config', str(conf)] and 'private-topic' not in unit
+    assert conf.read_text() == (
+        '# my config\n[watch]\npatterns = /etc/mine.txt\ncapture_time = 15\ncapture_time_max = 600\nfallback_folder = \n'
+        '\n[llm]\n# off for now\nenabled = false\n'
+        '\n[notify]\nenabled = true\nntfy_url = https://ntfy.sh/private-topic\nalways_notify = /a\n\t/b\n')
+    assert os.stat(str(conf)).st_mode & 0o777 == 0o600
+    resolved = service_settings(unit)
+    for attr in ('capture_time', 'capture_time_max', 'fallback_folder', 'always_notify', 'ntfy_url', 'notify_enabled',
+                 'pattern_file'):
+        assert getattr(resolved, attr) == getattr(as_flags, attr), attr
+
+
+def test_every_setting_flag_has_a_config_key():
+    # an install writes each setting flag into the config by this table
+    attrs = [{'llm': 'llm_enabled', 'notify': 'notify_enabled'}.get(dest, dest) for dest, _flag in fw._SETTING_FLAGS]
+    assert set(attrs + ['always_notify', 'pattern_file']) <= set(fw._KIND)
+
+
+def every_flag(root):
+    """A value for each setting flag, none of them the default, as the command line gives it."""
+    return ['--log-file', '/var/log/other', '-t', '17', '--capture-time-max', '1800', '-o', str(root / 'out'),
+            '--fallback-folder', '/srv/fallback', '--tail_lines', '+5', '--filter_only', '--compress-after-months', '4',
+            '--capture_line_count_max', '77', '--buffer-max-mb', '3', '--min-free-percent', '2.5%',
+            '--purge-interval', '120', '--position-file', '/srv/pos', '--resume-max', '60',
+            '--delete-after-months', '9', '--llm', '--llm-base-url', 'http://llm.example/v1', '--llm-model', 'm',
+            '--llm-timeout', '9', '--llm-max-bytes', '1000', '--llm-notes', 'what is normal', '--notify',
+            '--ntfy-url', 'https://ntfy.sh/private-topic', '--ntfy-priority', '5', '--ntfy-timeout', '3',
+            '--always-notify', '/etc/always.d', str(root / 'watch.d')]
+
+
+@pytest.mark.parametrize('before', [
+    '',
+    '[watch]\n',
+    # a config with every key set otherwise, laid out as an operator might: keys in another case, ':' for '=',
+    # indented keys, a list over several lines, comments between them, and [llm] note for notes
+    '# mine\n[watch]\n  Patterns: /etc/a.d\n  \t/etc/b.d\n  # the rest\n  log_file = /x\ncapture_time = 1\n'
+    'capture_time_max = 2\noutput_folder = /o\nfallback_folder = /f\ntail_lines = 3\nfilter_only = false\n'
+    'compress_after_months = 1\ncapture_line_count_max = 1\nbuffer_max_mb = 1\nmin_free_percent = 1\n'
+    'purge_interval = 1\nposition_file = /p\nresume_max = 1\ndelete_after_months = 1\n'
+    '[llm]\nenabled = false\nbase_url = http://old.example/v1\nmodel = old\ntimeout = 1\nmax_bytes = 1\nnote = old\n'
+    '[notify]\nenabled = false\nntfy_url = https://ntfy.sh/old\npriority = 1\ntimeout = 1\nalways_notify = /old\n',
+])
+def test_every_setting_flag_reaches_the_service_through_the_config(tmp_path, before):
+    conf = tmp_path / 'fw.conf'
+    conf.write_text(before)
+    flags = every_flag(tmp_path)
+    as_flags = fw.resolve_settings(parse_cli(['--config', str(conf)] + flags), environ={})
+    rc, unit = install_over(conf, flags, tmp_path / 'units')
+    assert rc == 0
+    assert exec_start_words(unit) == ['/bin/fw', '--config', str(conf)]
+    def settings(resolved):  # whether the patterns came from the file is bookkeeping, not a setting
+        return dict((key, value) for key, value in vars(resolved).items() if key not in ('raw', 'config_has_patterns'))
+    assert settings(service_settings(unit)) == settings(as_flags)
+    # and again: nothing left to change, so the file is not written
+    stamp = os.stat(str(conf))
+    assert install_over(conf, flags, tmp_path / 'units')[0] == 0
+    again = os.stat(str(conf))
+    assert (again.st_ino, again.st_mtime_ns) == (stamp.st_ino, stamp.st_mtime_ns)
+
+
+def test_a_key_given_replaces_its_line_in_place_with_its_continuation_lines(tmp_path):
+    conf = tmp_path / 'fw.conf'
+    conf.write_text('[watch]\n    patterns = /a\n    \t/b\n    # between\n    \t/c\n  log_file = /l\n'
+                    '[llm]\nNOTES: old\n')
+    rc, unit = install_over(conf, ['--llm-notes', 'new note', '/x', '/y'], tmp_path / 'units')
+    assert rc == 0
+    # at the old line's indent, so the less indented line after it is still a key of its own
+    assert conf.read_text() == ('[watch]\n    patterns = /x\n    \t/y\n    # between\n  log_file = /l\n'
+                                '[llm]\nnotes = new note\n')
+    resolved = service_settings(unit)
+    assert (resolved.pattern_file, resolved.log_file, resolved.llm_notes) == (['/x', '/y'], '/l', 'new note')
+
+
+@pytest.mark.parametrize('before, after', [
+    ('[llm]\nnote = old\n', '[llm]\nnote = \n'),
+    ('[llm]\nnotes =\nnote = old\n', '[llm]\nnotes = \nnote = \n'),
+])
+def test_a_cleared_note_clears_both_spellings(tmp_path, before, after):
+    # [llm] note is read when notes is empty: a cleared notes alone would let it through
+    conf = tmp_path / 'fw.conf'
+    conf.write_text(before)
+    rc, unit = install_over(conf, ['--llm-notes', '', 'p.txt'], tmp_path / 'units')
+    assert rc == 0 and conf.read_text() == after + '\n[watch]\npatterns = p.txt\n'
+    assert service_settings(unit).llm_notes == ''
+
+
+def test_a_note_given_goes_over_the_spelling_the_config_uses(tmp_path):
+    conf = tmp_path / 'fw.conf'
+    conf.write_text('[watch]\npatterns = p.txt\n[llm]\nnote = old\n')
+    rc, unit = install_over(conf, ['--llm-notes=-noisy'], tmp_path / 'units')
+    assert rc == 0 and conf.read_text() == '[watch]\npatterns = p.txt\n[llm]\nnote = -noisy\n'
+    assert service_settings(unit).llm_notes == '-noisy'
+
+
+def test_an_install_keeps_the_config_mode_and_owner_and_a_symlink(tmp_path, monkeypatch):
+    etc = tmp_path / 'etc'
+    etc.mkdir()
+    target = etc / 'real.conf'
+    target.write_text('[watch]\npatterns = p.txt\n')
+    os.chmod(str(target), 0o640)
+    link = etc / 'fw.conf'
+    link.symlink_to(target)
+    owners = []
+    real_fchown = os.fchown
+    monkeypatch.setattr(fw.os, 'fchown', lambda fd, uid, gid: owners.append((uid, gid)) or real_fchown(fd, uid, gid))
+    rc, _unit = install_over(link, ['-t', '5'], tmp_path / 'units')
+    assert rc == 0
+    assert os.path.islink(str(link)) and target.read_text() == '[watch]\npatterns = p.txt\ncapture_time = 5\n'
+    assert os.stat(str(target)).st_mode & 0o7777 == 0o640
+    assert owners == [(os.stat(str(target)).st_uid, os.stat(str(target)).st_gid)]
+    assert sorted(os.listdir(str(etc))) == ['fw.conf', 'real.conf']
+
+
+def test_the_new_text_is_on_disk_before_it_replaces_the_config(tmp_path, monkeypatch):
+    conf = tmp_path / 'fw.conf'
+    conf.write_text('[watch]\npatterns = p.txt\n')
+    events = []
+    real_fsync, real_replace = fw._fsync_fd, os.replace
+    monkeypatch.setattr(fw, '_fsync_fd', lambda fd: events.append('fsync') or real_fsync(fd))
+    monkeypatch.setattr(fw.os, 'replace', lambda a, b: events.append('replace') or real_replace(a, b))
+    assert install_over(conf, ['-t', '5'], tmp_path / 'units')[0] == 0
+    assert events == ['fsync', 'replace']
+
+
+def test_a_config_that_cannot_be_written_is_left_whole_and_nothing_else_is_written(tmp_path, capsys):
+    conf = tmp_path / 'etc' / 'fw.conf'
+    conf.parent.mkdir()
+    before = '[watch]\npatterns = p.txt\n'
+    conf.write_text(before)
+    with file_size_limit(len(before) + 5):
+        rc, unit = install_over(conf, ['--llm-notes', 'a note that does not fit'], tmp_path / 'units')
+    assert rc == 1 and unit is None and not (tmp_path / 'units').exists()
+    assert conf.read_text() == before and os.listdir(str(conf.parent)) == ['fw.conf']
+    assert 'cannot write config %s' % conf in capsys.readouterr().err
+
+
+@pytest.mark.parametrize('failing', ['daemon-reload', 'enable'])
+def test_a_failed_step_after_the_config_was_written_puts_it_back_as_it_was(tmp_path, capsys, failing):
+    (tmp_path / 'etc').mkdir()
+    conf = tmp_path / 'etc' / 'fw.conf'
+    before = b'# mine\r\n[watch]\r\npatterns = p.txt\r\n'
+    conf.write_bytes(before)
+    os.chmod(str(conf), 0o600)
+    args = parse_cli(['--install-service', '--config', str(conf), '--ntfy-url', 'https://ntfy.sh/private-topic'])
+    systemctl = Systemctl(str(tmp_path / 'units' / 'firewatcher.service'), lambda cmd: 4 if failing in cmd else 0)
+    assert fw.install_service(args, systemd_available=True, unit_dir=str(tmp_path / 'units'), systemctl=systemctl,
+                              executable='/bin/fw') == 4
+    assert conf.read_bytes() == before and os.stat(str(conf)).st_mode & 0o777 == 0o600
+    assert 'Put back %s as it was' % conf in capsys.readouterr().err
+    assert os.listdir(str(tmp_path / 'etc')) == ['fw.conf']
+
+
+def test_a_config_with_windows_line_ends_takes_the_settings(tmp_path):
+    conf = tmp_path / 'fw.conf'
+    conf.write_bytes(b'[watch]\r\npatterns = p.txt\r\n')
+    rc, unit = install_over(conf, ['-t', '5'], tmp_path / 'units')
+    assert rc == 0 and conf.read_bytes() == b'[watch]\npatterns = p.txt\ncapture_time = 5\n'
+    assert service_settings(unit).capture_time == 5
+
+
+@pytest.mark.parametrize('flags, key', [
+    (['-o', '/srv/a\nb'], 'watch.output_folder'),
+    (['-o', '/srv/out '], 'watch.output_folder'),
+    (['/etc/a,b.txt'], 'watch.patterns'),
+    (['/etc/a.d', '#b.txt'], 'watch.patterns'),
+    (['--always-notify', ';x'], None),
+    (['--always-notify', '/a', '--always-notify', ';x'], 'notify.always_notify'),
+    (['--tail-lines', ' 5'], 'watch.tail_lines'),
+])
+@pytest.mark.parametrize('config_there', [True, False])
+def test_a_value_the_config_cannot_hold_is_refused_before_anything_is_written(tmp_path, monkeypatch, capsys, flags, key,
+                                                                             config_there):
+    # 1.73 wrote a new config without the newline, the spaces or a path split at the comma, so the service read
+    # another path; with a config there it put the value on ExecStart
+    root = tmp_path / 'root'
+    root.mkdir()
+    conf = root / 'fw.conf'
+    if config_there:
+        conf.write_text('[watch]\npatterns = p.txt\n')
+    args = parse_cli(['--install-service', '--ntfy-url', 'https://ntfy.sh/private-topic'] + flags)
+    if config_there:
+        args.config = str(conf)
+    else:
+        monkeypatch.setattr(fw, 'DEFAULT_CONFIG_PATH', str(conf))
+    rc = fw.install_service(args, systemd_available=True, unit_dir=str(root / 'units'), systemctl=ok_systemctl,
+                            executable='/bin/fw')
+    err = capsys.readouterr().err
+    if key is None:  # the first path in a list is on the key's own line, where a leading ';' is no comment
+        assert rc == 0, err
+        return
+    assert rc == 2, err
+    assert os.listdir(str(root)) == (['fw.conf'] if config_there else [])
+    assert key in err and 'Nothing was written' in err and 'private-topic' not in err and 'Traceback' not in err
+
+
+def test_a_layout_the_written_lines_would_change_is_refused(tmp_path, capsys):
+    # after a section with no key, a deeper indented line is a line of its own; after a key, it is part of its value
+    conf = tmp_path / 'fw.conf'
+    before = '[watch]\n  [llm]\nmodel = m\n'
+    conf.write_text(before)
+    rc, unit = install_over(conf, ['-t', '5', 'p.txt'], tmp_path / 'units')
+    assert rc == 2 and unit is None and conf.read_text() == before
+    err = capsys.readouterr().err
+    assert 'would not read back' in err and 'Traceback' not in err
+    rc, unit = install_over(conf, ['/a', '/b'], tmp_path / 'units')
+    assert rc == 2 and unit is None and conf.read_text() == before
+    assert 'llm.model' in capsys.readouterr().err
+
+
+def test_a_new_config_with_an_empty_ntfy_url_still_gets_a_topic_of_its_own(tmp_path):
+    args = parse_cli(['--install-service', '--no-enable', '--ntfy-url', '', 'p.txt'])
+    assert fw.install_service(args, systemd_available=True, unit_dir=str(tmp_path / 'units'), systemctl=ok_systemctl,
+                              executable='/bin/fw') == 0
+    with open(fw.DEFAULT_CONFIG_PATH) as config:
+        assert '\nntfy_url = https://ntfy.sh/firewatcher-' in config.read()
+
+
+@pytest.mark.parametrize('mode, warned', [(0o600, False), (0o640, True), (0o644, True)])
+def test_install_warns_when_other_users_can_read_the_config_that_holds_the_topic(tmp_path, capsys, mode, warned):
+    conf = tmp_path / 'fw.conf'
+    conf.write_text('[watch]\npatterns = %s\n' % (tmp_path / 'patterns.d'))
+    os.chmod(str(conf), mode)
+    rc, unit = install_over(conf, ['--ntfy-url', 'https://ntfy.example/secret-topic'], tmp_path / 'units')
+    assert rc == 0 and 'secret-topic' not in unit and 'secret-topic' in conf.read_text()
+    err = capsys.readouterr().err
+    assert ('other users can read %s (mode %04o)' % (conf, mode) in err) == warned
+    assert 'secret-topic' not in err
+    # no flag naming the topic, no warning
+    install_over(conf, ['-t', '9'], tmp_path / 'units')
+    assert 'other users can read' not in capsys.readouterr().err
+
+
+def test_a_reinstall_over_a_unit_with_the_flags_on_execstart_moves_them_into_the_config(tmp_path):
+    conf = tmp_path / 'fw.conf'
+    conf.write_text('[watch]\npatterns = /etc/old.txt\n')
+    unit_dir = tmp_path / 'units'
+    unit_dir.mkdir()
+    (unit_dir / 'firewatcher.service').write_text(
+        '[Service]\nExecStart=/bin/fw --config %s -t 60 --ntfy-url https://ntfy.sh/old-topic /etc/old.txt\n' % conf)
+    rc, unit = install_over(conf, ['-t', '60', '--ntfy-url', 'https://ntfy.sh/old-topic'], unit_dir)
+    assert rc == 0 and 'old-topic' not in unit and exec_start_words(unit) == ['/bin/fw', '--config', str(conf)]
+    assert conf.read_text() == '[watch]\npatterns = /etc/old.txt\ncapture_time = 60\n\n[notify]\nntfy_url = https://ntfy.sh/old-topic\n'
+
+
+def test_print_unit_says_the_install_also_writes_the_config_and_writes_nothing(tmp_path, capsys):
+    conf = tmp_path / 'fw.conf'
+    conf.write_text('[watch]\npatterns = p.txt\n')
+    assert fw.main(['--print-unit', '--config', str(conf), '-t', '5', '--ntfy-url', 'https://ntfy.sh/private-topic']) == 0
+    captured = capsys.readouterr()
+    assert exec_start_words(captured.out) == [fw.resolve_executable(), '--config', str(conf)]
+    assert 'private-topic' not in captured.out + captured.err
+    assert '--install-service would also write the settings into %s' % conf in captured.err
+    assert conf.read_text() == '[watch]\npatterns = p.txt\n'
+    # nothing to write: no note
+    assert fw.main(['--print-unit', '--config', str(conf)]) == 0
+    assert capsys.readouterr().err == ''
+
+
+def test_a_config_that_is_not_utf8_is_a_message_not_a_traceback(tmp_path, capsys):
+    conf = tmp_path / 'fw.conf'
+    conf.write_bytes(b'[llm]\nnotes = caf\xe9\n')
+    with pytest.raises(SystemExit) as exit_info:
+        fw.main(['--install-service', '--config', str(conf), 'p.txt'])
+    assert exit_info.value.code == 2
+    assert 'is not UTF-8' in capsys.readouterr().err
 
 
 def test_quote_unit_arg_escapes_for_systemd():
@@ -740,39 +995,15 @@ def test_quote_unit_arg_escapes_for_systemd():
     assert fw._quote_unit_arg('/opt/f$w/fw', program=True) == '/opt/f$w/fw'
 
 
-def test_notes_reach_the_unit_as_one_escaped_word(tmp_path):
+def test_a_note_with_quotes_specifiers_and_newlines_goes_into_the_config_and_reads_back(tmp_path):
+    # 1.73 quoted it onto ExecStart as one word
     conf = tmp_path / 'fw.conf'
-    conf.write_text('[llm]\nnotes = from file\n')
+    conf.write_text('[watch]\npatterns = p.txt\n[llm]\nnotes = from file\n')
     note = '  a  "b"\n c \\ don\'t; 100% $HOME '
-    parsed = parse_cli(['--config', str(conf), '--llm-notes', note, 'p.txt'])
-    unit = fw.render_unit_file(parsed, executable='/opt/f$w/fw', config_exists=True)
-    line = exec_start_line(unit)
-    assert line.startswith('ExecStart=/opt/f$w/fw ')
-    assert '"--llm-notes=a \\"b\\" c \\\\ don\'t; 100%% $$HOME"' in line
-    words = systemd_words(line)
-    assert 'a "b" c \\ don\'t; 100% $HOME' == next(w for w in words if w.startswith('--llm-notes='))[len('--llm-notes='):]
-    assert fw.resolve_settings(parse_cli(words[1:]), environ={}).llm_notes == 'a "b" c \\ don\'t; 100% $HOME'
-    plain = fw.render_unit_file(parse_cli(['--config', str(conf), 'p.txt']), executable='/bin/fw', config_exists=True)
-    assert '--llm-notes' not in plain
-
-
-def test_a_cleared_note_reaches_the_unit_as_an_empty_override(tmp_path):
-    conf = tmp_path / 'fw.conf'
-    conf.write_text('[llm]\nnotes = from file\n')
-    unit = fw.render_unit_file(parse_cli(['--config', str(conf), '--llm-notes', '', 'p.txt']), executable='/bin/fw', config_exists=True)
-    words = systemd_words(exec_start_line(unit))
-    assert '--llm-notes=' in words
-    assert fw.resolve_settings(parse_cli(words[1:]), environ={}).llm_notes == ''
-
-
-def test_notes_starting_with_a_dash_stay_one_unit_argument(tmp_path):
-    conf = tmp_path / 'fw.conf'
-    conf.write_text('[llm]\nnotes = from file\n')
-    parsed = parse_cli(['--config', str(conf), '--llm-notes=-noisy', 'p.txt'])
-    line = exec_start_line(fw.render_unit_file(parsed, executable='/bin/fw', config_exists=True))
-    assert ' --llm-notes=-noisy ' in line
-    # What systemd hands back to firewatcher parses to the same note.
-    assert fw.resolve_settings(parse_cli(systemd_words(line)[1:]), environ={}).llm_notes == '-noisy'
+    rc, unit = install_over(conf, ['--llm-notes', note], tmp_path / 'units')
+    assert rc == 0 and 'HOME' not in unit
+    assert conf.read_text() == '[watch]\npatterns = p.txt\n[llm]\nnotes = a "b" c \\ don\'t; 100% $HOME\n'
+    assert service_settings(unit).llm_notes == 'a "b" c \\ don\'t; 100% $HOME'
 
 
 def test_install_with_notes_and_no_config_writes_them_to_the_new_config(tmp_path):
@@ -785,17 +1016,18 @@ def test_install_with_notes_and_no_config_writes_them_to_the_new_config(tmp_path
     assert 'llm-notes' not in (tmp_path / 'units' / 'firewatcher.service').read_text()
 
 
-def test_a_rendered_unit_with_a_note_passes_systemd_analyze_verify(tmp_path):
+def test_a_rendered_unit_passes_systemd_analyze_verify(tmp_path):
     import shutil
     import subprocess
     analyze = shutil.which('systemd-analyze')
     if not analyze:
         pytest.skip('systemd-analyze is not installed')
-    conf = tmp_path / 'fw.conf'
+    folder = tmp_path / "don't 100% $HOME"
+    folder.mkdir()
+    conf = folder / 'fw.conf'
     conf.write_text('[llm]\nenabled = false\n')
-    parsed = parse_cli(['--config', str(conf), '--llm-notes', "don't; 100% $HOME", 'p.txt'])
     unit = tmp_path / 'fwtest.service'
-    unit.write_text(fw.render_unit_file(parsed, executable='/bin/true', config_exists=True))
+    unit.write_text(fw.render_unit_file(parse_cli(['--config', str(conf), 'p.txt']), executable='/bin/true'))
     done = subprocess.run([analyze, 'verify', str(unit)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True, timeout=60)
     assert done.returncode == 0, done.stdout
 
@@ -1028,22 +1260,22 @@ def test_a_value_that_is_not_utf8_is_refused_before_anything_is_written(tmp_path
 
 
 def test_a_value_that_is_not_utf8_is_refused_with_a_config_that_exists(tmp_path, capsys):
-    # The folder goes on ExecStart then, and only the unit text holds it: that text is checked too.
+    # The folder goes into the config then, as UTF-8 text: a value that is not UTF-8 is refused there too.
     root = tmp_path / 'root'
     root.mkdir()
     conf = tmp_path / 'fw.conf'
-    conf.write_text('[watch]\npatterns = %s\n' % (tmp_path / 'p.txt'))
+    before = '[watch]\npatterns = %s\n' % (tmp_path / 'p.txt')
+    conf.write_text(before)
     args = parse_cli(['--install-service', '--no-enable', '--config', str(conf), '-o', not_utf8(root)])
     assert fw.install_service(args, systemd_available=True, unit_dir=str(root / 'units'),
                               systemctl=ok_systemctl, executable='/bin/fw') == 2
-    assert os.listdir(str(root)) == [] and not os.path.exists(not_utf8(root))
+    assert os.listdir(str(root)) == [] and not os.path.exists(not_utf8(root)) and conf.read_text() == before
     assert 'UTF-8' in capsys.readouterr().err
-    # escaped UTF-8 goes on ExecStart as the text it spells
+    # escaped UTF-8 goes into the config as the text it spells
     args = parse_cli(['--install-service', '--no-enable', '--config', str(conf), '-o', c_locale_utf8(root)])
     assert fw.install_service(args, systemd_available=True, unit_dir=str(root / 'units'),
                               systemctl=ok_systemctl, executable='/bin/fw') == 0
-    unit = (root / 'units' / 'firewatcher.service').read_bytes().decode('utf-8')
-    assert ' -o %s/caf\u00e9' % root in unit
+    assert conf.read_bytes().decode('utf-8') == before + 'output_folder = %s/caf\u00e9\n' % root
 
 
 def test_a_non_ascii_path_and_note_are_written_as_utf8(tmp_path):
@@ -1055,11 +1287,14 @@ def test_a_non_ascii_path_and_note_are_written_as_utf8(tmp_path):
                               systemctl=ok_systemctl, executable='/bin/fw') == 0
     again = fw.resolve_settings(parse_cli(['--config', fw.DEFAULT_CONFIG_PATH]), environ={})
     assert again.output_folder == folder and again.llm_notes == 'café build box'
-    # with the config there, the folder goes on ExecStart instead
+    # with the config there, they are its values already: the file is left as it is
+    with open(fw.DEFAULT_CONFIG_PATH, 'rb') as config:
+        before = config.read()
+    args = parse_cli(['--install-service', '--no-enable', '-o', folder, '--llm-notes', 'café build box'])
     assert fw.install_service(args, systemd_available=True, unit_dir=str(tmp_path / 'units'),
                               systemctl=ok_systemctl, executable='/bin/fw') == 0
-    unit = (tmp_path / 'units' / 'firewatcher.service').read_bytes().decode('utf-8')
-    assert ' -o %s ' % folder in unit
+    with open(fw.DEFAULT_CONFIG_PATH, 'rb') as config:
+        assert config.read() == before
 
 
 def test_a_secret_that_is_not_written_is_no_reason_to_refuse(tmp_path, monkeypatch):
