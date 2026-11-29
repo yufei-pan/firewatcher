@@ -62,7 +62,8 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - What the operator sees: when `daemon-reload`, `enable --now` or the restart fails (a unit or a service it needs that
   fails), the install undoes what it did: the unit and the config it changed go back to their old text (a config that
   holds a secret goes back, or stays, with group and other access off), a config or unit it created is removed, and
-  a service the restart stopped is started again. The settings the operator gave are
+  a service the restart stopped is started again (if that start fails too, a line says the service is stopped and how to
+  start it). The settings the operator gave are
   therefore not in the config afterwards; the same command, run again, writes them again. Where the put-back itself
   fails (a full disk, a file that became immutable), a line says `cannot put back ...` and the config keeps the new
   settings while the unit is the old one.
@@ -90,4 +91,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   nothing checks these four, and the same change for them touches the config text of every install that gives one.
 - Plan (1.75): write these four absolute from the install's folder too, as `--config`, `--requires-mounts-for` and the
   pattern paths are, and make the output folder there.
+- Also deferred (1.75), another path case: a trailing `/` on a path that is a file (`--install-service sys.txt/`) ends in a
+  `FileExistsError` traceback, with nothing written; 1.73 the same. A path that exists and is not a folder is never a folder
+  to make (`_looks_like_pattern_dir`).
 - Revisit when: 1.75, started right after 1.74 is released.
