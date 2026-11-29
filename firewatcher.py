@@ -1430,7 +1430,7 @@ def _as_read(kind, value):
 	"""value as the config's reader gives it back from what _config_value_text writes, where the file can hold it: a
 	text as the UTF-8 text of its bytes (a path then as _fs_path makes it), a number of another kind as '%g' keeps it."""
 	if kind == 'patterns':
-		return [_fs_path(_strict_utf8(path)) for path in value]
+		return [_fs_path(_strict_utf8(path)) for path in value if path]
 	if kind == 'path':
 		return _fs_path(_strict_utf8(value))
 	if kind == 'str':
@@ -1534,11 +1534,18 @@ def _holds_secret(values):
 	return any(values.get(attr) for attr in _SECRET_ATTRS)
 
 
-def _service_path(path, base):
-	"""path as a process that starts in the folder base reads it: an absolute path as it is, a relative one under base,
-	normalized as text (as --config's is), a trailing separator kept because it marks a folder to make."""
+def _service_path(path, flagged):
+	"""path as the service reads it: an absolute path as it is, a relative one under / (systemd starts the service there)
+	when the config holds it, under the folder the install runs in when flagged (a flag); normalized as text (as
+	--config's is), a trailing separator kept because it marks a folder to make. The working folder is looked up only for
+	a relative flagged path; one that is gone is a ConfigError, as for --requires-mounts-for."""
 	if not path or os.path.isabs(path):
 		return path
+	try:
+		base = os.getcwd() if flagged else '/'
+	except OSError as exc:  # the working folder is gone
+		raise ConfigError('cannot make the path %r absolute: the folder the install runs in is gone (%s)'
+						  % (path, exc.strerror or exc))
 	full = os.path.normpath(os.path.join(base, path))
 	return full + os.sep if path.endswith(os.sep) and not full.endswith(os.sep) else full
 
@@ -1556,9 +1563,9 @@ def _prepare_unit_settings(args, raw=None):
 	if not resolved.pattern_file:
 		resolved.pattern_file = [DEFAULT_PATTERNS_DIR]
 	flagged = bool(getattr(raw, 'pattern_file', None))
-	resolved.pattern_file = [_service_path(path, os.getcwd() if flagged else '/') for path in resolved.pattern_file]
+	resolved.pattern_file = [_service_path(path, flagged) for path in resolved.pattern_file]
 	flagged = getattr(raw, 'always_notify', None) is not None
-	resolved.always_notify = [_service_path(path, os.getcwd() if flagged else '/') for path in resolved.always_notify]
+	resolved.always_notify = [_service_path(path, flagged) for path in resolved.always_notify]
 	return resolved, raw
 
 

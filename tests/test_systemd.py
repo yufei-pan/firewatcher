@@ -1927,6 +1927,81 @@ def test_an_empty_pattern_path_is_not_the_working_folder(tmp_path, capsys, monke
     assert capsys.readouterr().err.count('\n') == 1
 
 
+def install_at_the_default_config(tmp_path, argv, config_text=None):
+    """Install with argv, over the default config path (the test's own) with config_text there when it is given; (exit
+    status, the unit file's text or None)."""
+    if config_text is not None:
+        with open(fw.DEFAULT_CONFIG_PATH, 'w') as handle:
+            handle.write(config_text)
+    rc = fw.install_service(parse_cli(['--install-service'] + argv), systemd_available=True, unit_dir=str(tmp_path / 'units'),
+                            systemctl=ok_systemctl, executable='/bin/sh')
+    unit = tmp_path / 'units' / 'firewatcher.service'
+    return rc, (unit.read_text() if unit.exists() else None)
+
+
+@pytest.mark.parametrize('config_text', [None, '[watch]\npatterns = ' + P + '\n'], ids=['new config', 'config with the path'])
+def test_an_empty_pattern_path_beside_a_good_one_is_dropped_as_the_reader_drops_it(tmp_path, config_text):
+    # "$A" "$B" with one unset: the config reads the empty path back as nothing, so the install is not refused for it (1.73
+    # installed it, and the service ran)
+    rc, unit = install_at_the_default_config(tmp_path, ['--always-notify', Q, '--always-notify', '', P, ''], config_text)
+    assert rc == 0 and unit is not None
+    service = service_settings(unit)
+    assert service.pattern_file == [P] and service.always_notify == [Q]
+    assert fw._startup_pattern_sets(service)[1]
+
+
+@pytest.mark.parametrize('config_text', [None, '[watch]\npatterns = ' + P + '\n'], ids=['new config', 'config with the path'])
+def test_an_empty_pattern_path_alone_is_refused_by_the_pattern_check_in_its_own_words(tmp_path, capsys, config_text):
+    # not by the config check, whose message blames a newline, a comma or indentation
+    rc, unit = install_at_the_default_config(tmp_path, [''], config_text)
+    assert rc == 2 and unit is None
+    assert capsys.readouterr().err == "No usable patterns in ['']: the service would exit at start, so it is not installed\n"
+    assert not (tmp_path / 'units').exists()
+    if config_text is None:
+        assert not os.path.exists(fw.DEFAULT_CONFIG_PATH)
+    else:
+        assert open(fw.DEFAULT_CONFIG_PATH).read() == config_text
+
+
+def removed_working_folder(tmp_path, monkeypatch):
+    """Leave the test in a folder that is gone: where a shell is left by `rm -r` of its own folder."""
+    folder = tmp_path / 'gone'
+    folder.mkdir()
+    monkeypatch.chdir(folder)
+    folder.rmdir()
+
+
+def test_a_removed_working_folder_does_not_stop_an_install_or_a_print_that_names_absolute_paths(tmp_path, capsys, monkeypatch):
+    # the folder is read only for a relative flag path: from here, 1.73 installed and printed, and 1.74 as first built
+    # ended in a FileNotFoundError traceback
+    removed_working_folder(tmp_path, monkeypatch)
+    rc, systemctl, conf, unit_dir = over_a_running_unit(tmp_path, [P, '--always-notify', Q])
+    assert rc == 0 and 'restart' in systemctl.verbs()
+    assert conf.read_text() == '[watch]\npatterns = %s\n\n[notify]\nalways_notify = %s\n' % (P, Q)
+    capsys.readouterr()
+    assert fw.main(['--print-unit', P, '--always-notify', Q]) == 0
+    assert 'ExecStart=' in capsys.readouterr().out
+
+
+@pytest.mark.parametrize('flags', [['p.txt'], [P, '--always-notify', 'q.txt']], ids=['pattern', 'always-notify'])
+@pytest.mark.parametrize('print_unit', [False, True], ids=['install', 'print-unit'])
+def test_a_removed_working_folder_with_a_relative_flag_path_is_a_message_that_names_the_path(tmp_path, capsys, monkeypatch,
+                                                                                            flags, print_unit):
+    removed_working_folder(tmp_path, monkeypatch)
+    relative = flags[-1]
+    if print_unit:
+        rc = fw.main(['--print-unit'] + flags)
+        assert not os.path.exists(fw.DEFAULT_CONFIG_PATH)
+    else:
+        rc, systemctl, conf, unit_dir = over_a_running_unit(tmp_path, flags)
+        assert systemctl.calls == []
+        assert conf.read_text() == '[watch]\npatterns = ' + P + '\n'
+        assert (unit_dir / 'firewatcher.service').read_text() == OLD_UNIT
+    captured = capsys.readouterr()
+    assert rc == 2 and captured.out == ''
+    assert captured.err == "cannot make the path '%s' absolute: the folder the install runs in is gone (No such file or directory)\n" % relative
+
+
 def test_a_relative_path_that_starts_with_a_comment_character_is_written_absolute_and_read_back(tmp_path, monkeypatch):
     # after the first path of a list the config's reader would take `#b.txt` for a comment; as <folder>/#b.txt it is a path
     folder = tmp_path / 'folder'
