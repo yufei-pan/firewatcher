@@ -572,7 +572,7 @@ def test_notes_cli_flag_beats_the_config_and_empty_clears_it(tmp_path):
 
 
 def test_notes_survive_a_generated_config_round_trip(tmp_path):
-    note = 'loop/dm devices from pytest and /tmp/claude-*/scratchpad; OOMs in capped test containers are expected. 50% # ; = [x] "q" \\'
+    note = 'nightly backups and /tmp/x-*/scratch; busy disks are expected. 50% # ; = [x] "q" \\'
     settings = fw.resolve_settings(parse_cli(['--llm-notes', note + '\nand a second line', 'p.txt']), environ={})
     dest = tmp_path / 'written.conf'
     fw.write_config_file(str(dest), fw.render_config_text(settings))

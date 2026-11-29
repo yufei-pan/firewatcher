@@ -60,7 +60,7 @@ def test_render_unit_file_has_the_unit_settings_and_names_only_the_config():
 
 
 def test_with_a_config_there_execstart_still_names_only_the_config(tmp_path):
-    # 1.68 to 1.73 added the setting flags there, the ntfy URL among them, which any local user can read
+    # 1.73 and earlier added the setting flags there, the ntfy URL among them, which any local user can read
     conf = tmp_path / 'fw.conf'
     conf.write_text('[watch]\ncapture_time = 10\n')
     parsed = parse_cli(['--print-unit', '--config', str(conf), '-t', '15', '--ntfy-url', 'https://ntfy.sh/private-topic',
