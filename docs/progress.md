@@ -8,7 +8,7 @@ Open work lives here and nowhere else (RULES, "Long work: the progress file"). E
 ## Open work
 
 ### Next version (1.74)
-- **With a config already there, `--install-service` puts its setting flags on the world-readable unit's `ExecStart`** (the ntfy URL among them; 1.68 to 1.73 the same). Plan: the flags go into the 0600 config, `ExecStart` names only the config (docs/limitations.md, deferred (1.74)). State: building (feat/174 from master 06f8361, 2026-11-28). From: the cas-toolbox 2026.49.1 review before upload (2026-11-28), a deferral, not asked.
+- **With a config already there, `--install-service` puts its setting flags on the world-readable unit's `ExecStart`** (the ntfy URL among them; 1.68 to 1.73 the same). Plan: the flags go into the 0600 config, `ExecStart` names only the config (docs/limitations.md, deferred (1.74)). State: built (b174fw, d8d4a50 to 8a9336d on feat/174 from master 06f8361, 2026-11-28: with a config there, `ExecStart` is `--config PATH` only and each setting given goes into the config, at its own line, comments kept; the new text read back with the service's own reader before it is written, a synced file renamed over the config and put back if a later step fails; CI's five jobs green at first runs; a real install on systemd 257 in a container: no topic in `systemctl cat` or `ps`, the config 0600 with its comments, the service's settings as 1.73's; 43 mutants). Its final review running (fw174fr, 2026-11-28). From: the cas-toolbox 2026.49.1 review before upload (2026-11-28), a deferral, not asked.
 
 ### Standing rows
 - **Deferred work** is in `docs/limitations.md` (entries of kind "deferred"); each names when it is revisited. The file holds four known limitations and one deferral (1.74).
