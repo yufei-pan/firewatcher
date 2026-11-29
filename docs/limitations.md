@@ -79,7 +79,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   stopped. That drops `changed_config`, the old and the put-back mode, the secret flag of the old text, the put-back's
   rename and its failure line, and it reverses part of 1.69's undo and of its lessons entry. A test that makes
   `os.fchown` fail (the replaced config keeps its owner; no test makes that call fail now).
-- Revisit when: 1.75 is planned.
+- Revisit when: 1.75 starts.
 
 ### A relative `-o`, fallback, position or log-file path given to `--install-service` is read by the service from `/`
 - Kind: deferred (1.75)
@@ -95,4 +95,4 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   `FileExistsError` traceback before the config or unit is written (1.73 the same, after making the output folder). Today
   `_looks_like_pattern_dir` takes `sys.txt/` for a folder to make, because `isfile` does not see a file under its slash; the
   1.75 fix tests the path without the slash.
-- Revisit when: 1.75 is planned.
+- Revisit when: 1.75 starts.

@@ -2068,7 +2068,7 @@ def test_a_removed_working_folder_does_not_stop_an_install_over_a_config_that_ho
 
 @pytest.mark.parametrize('argv', [['--install-service'], ['--print-unit'], []], ids=['install', 'print-unit', 'watch'])
 def test_a_relative_config_path_from_a_removed_working_folder_is_a_message_that_names_the_path(tmp_path, capsys, monkeypatch, argv):
-    # as --requires-mounts-for is (1.73: a traceback)
+    # a message, as for --requires-mounts-for (1.73: a traceback for --config)
     removed_working_folder(tmp_path, monkeypatch)
     with pytest.raises(SystemExit) as exit_info:
         fw.main(argv + ['--config', 'site.conf', P])
