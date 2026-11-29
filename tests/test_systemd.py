@@ -1148,17 +1148,16 @@ def test_a_config_path_that_is_a_dangling_link_is_not_written_through(tmp_path, 
     assert not (tmp_path / 'units').exists() and 'cannot write config %s' % link in capsys.readouterr().err
 
 
+@pytest.mark.skipif(not hasattr(os, 'geteuid') or os.geteuid() != 0,
+                    reason="giving a file to another user takes root; as any other user the config is the user's own, "
+                           'which a replacement that took the installer\'s owner keeps too, so the test would pass without checking it')
 def test_the_replaced_config_keeps_its_owner(tmp_path):
-    # given to another user and group where the test runs as root; as any other user it is the user's own, which a
-    # replacement that took the owner of whoever runs the install would keep too, so only root's run tells them apart
     conf = tmp_path / 'fw.conf'
     conf.write_text('[watch]\npatterns = ' + P + '\n')
-    if hasattr(os, 'geteuid') and os.geteuid() == 0:
-        os.chown(str(conf), 4321, 8765)
-    before = os.stat(str(conf))
+    os.chown(str(conf), 4321, 8765)
     assert install_over(conf, ['-t', '5'], tmp_path / 'units')[0] == 0
     after = os.stat(str(conf))
-    assert (after.st_uid, after.st_gid) == (before.st_uid, before.st_gid) and conf.read_text().endswith('capture_time = 5\n')
+    assert (after.st_uid, after.st_gid) == (4321, 8765) and conf.read_text().endswith('capture_time = 5\n')
 
 
 def test_a_config_that_cannot_be_written_is_left_whole_and_nothing_else_is_written(tmp_path, capsys):
@@ -1990,7 +1989,7 @@ def install_at_the_default_config(tmp_path, argv, config_text=None):
 
 
 @pytest.mark.parametrize('config_text', [None, '[watch]\npatterns = ' + P + '\n'], ids=['new config', 'config with the path'])
-def test_an_empty_pattern_path_beside_a_good_one_is_dropped_as_the_reader_drops_it(tmp_path, config_text):
+def test_an_empty_pattern_path_beside_a_good_one_is_dropped_as_the_reader_drops_it(tmp_path, capsys, config_text):
     # "$A" "$B" with one unset: the config reads the empty path back as nothing, so the install is not refused for it (1.73
     # installed it, and the service ran)
     rc, unit = install_at_the_default_config(tmp_path, ['--always-notify', Q, '--always-notify', '', P, ''], config_text)
@@ -1998,6 +1997,8 @@ def test_an_empty_pattern_path_beside_a_good_one_is_dropped_as_the_reader_drops_
     service = service_settings(unit)
     assert service.pattern_file == [P] and service.always_notify == [Q]
     assert fw._startup_pattern_sets(service)[1]
+    # an empty name is no file: not reported as a missing one ("Pattern file not found: ")
+    assert 'Pattern file not found' not in capsys.readouterr().out
 
 
 @pytest.mark.parametrize('config_text', [None, '[watch]\npatterns = ' + P + '\n'], ids=['new config', 'config with the path'])
@@ -2005,7 +2006,9 @@ def test_an_empty_pattern_path_alone_is_refused_by_the_pattern_check_in_its_own_
     # not by the config check, whose message blames a newline, a comma or indentation
     rc, unit = install_at_the_default_config(tmp_path, [''], config_text)
     assert rc == 2 and unit is None
-    assert capsys.readouterr().err == "No usable patterns in ['']: the service would exit at start, so it is not installed\n"
+    captured = capsys.readouterr()
+    assert captured.err == "No usable patterns in ['']: the service would exit at start, so it is not installed\n"
+    assert captured.out == ''  # an empty name is no file: not reported as a missing one ("Pattern file not found: ")
     assert not (tmp_path / 'units').exists()
     if config_text is None:
         assert not os.path.exists(fw.DEFAULT_CONFIG_PATH)
@@ -2050,6 +2053,30 @@ def test_a_removed_working_folder_with_a_relative_flag_path_is_a_message_that_na
     captured = capsys.readouterr()
     assert rc == 2 and captured.out == ''
     assert captured.err == "cannot make the path '%s' absolute: the folder the install runs in is gone (No such file or directory)\n" % relative
+
+
+def test_a_removed_working_folder_does_not_stop_an_install_over_a_config_that_holds_a_relative_path(tmp_path, monkeypatch):
+    # the config's path is read from /, as the service reads it: the folder is not looked up for it, so it is no reason to
+    # refuse (a lookup for every relative path would refuse this one, and no other test would fail)
+    relative = os.path.relpath(P, '/')
+    assert not os.path.isabs(relative)
+    removed_working_folder(tmp_path, monkeypatch)
+    rc, systemctl, conf, unit_dir = over_a_running_unit(tmp_path, ['-t', '60'], '[watch]\npatterns = %s\n' % relative)
+    assert rc == 0 and 'restart' in systemctl.verbs()
+    assert conf.read_text() == '[watch]\npatterns = %s\ncapture_time = 60\n' % relative
+
+
+@pytest.mark.parametrize('argv', [['--install-service'], ['--print-unit'], []], ids=['install', 'print-unit', 'watch'])
+def test_a_relative_config_path_from_a_removed_working_folder_is_a_message_that_names_the_path(tmp_path, capsys, monkeypatch, argv):
+    # as --requires-mounts-for is (1.73: a traceback)
+    removed_working_folder(tmp_path, monkeypatch)
+    with pytest.raises(SystemExit) as exit_info:
+        fw.main(argv + ['--config', 'site.conf', P])
+    assert exit_info.value.code == 2
+    captured = capsys.readouterr()
+    assert captured.out == '' and captured.err.endswith(
+        "--config cannot make 'site.conf' absolute: [Errno 2] No such file or directory\n")
+    assert 'Traceback' not in captured.err and os.listdir(str(tmp_path)) == []
 
 
 def test_a_relative_path_that_starts_with_a_comment_character_is_written_absolute_and_read_back(tmp_path, monkeypatch):
@@ -2114,7 +2141,7 @@ def test_print_unit_runs_neither_the_pattern_check_nor_the_executable_check_and_
     # a folder an install would make and seed, and the output folder it would make
     assert fw.main(['--print-unit', '-o', str(tmp_path / 'captures'), str(tmp_path / 'typo.txt'), str(tmp_path / 'new.d')]) == 0
     captured = capsys.readouterr()
-    assert captured.out.startswith('[Unit]') and 'ExecStart=%s --config' % exe in captured.out
+    assert captured.out.startswith('[Unit]') and exec_start_words(captured.out)[0] == str(exe)
     assert 'No usable patterns' not in captured.err and 'not an executable' not in captured.err
     assert os.listdir(str(tmp_path)) == ['fw']
 
@@ -2146,8 +2173,6 @@ def test_an_executable_that_cannot_be_run_refuses_the_install_before_anything_is
     # made one, the same command goes through
     exe.write_text('#!/bin/sh\n')
     os.chmod(str(exe), 0o755)
-    if not os.access(str(exe), os.X_OK):
-        pytest.skip('this temp folder is on a noexec mount: a file with the execute bit is refused there too')
     assert fw.install_service(args, systemd_available=True, unit_dir=str(unit_dir), systemctl=systemctl_recorder(calls),
                               **kwargs) == 0
     assert exec_start_words((unit_dir / 'firewatcher.service').read_text())[0] == str(exe)

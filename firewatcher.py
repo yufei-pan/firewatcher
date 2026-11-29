@@ -660,6 +660,8 @@ def load_patterns(pattern_files):
 	"""Load patterns from a file and compile them if regex is used."""
 	rtn_patterns = {}
 	for pattern_file in expand_pattern_sources(pattern_files):
+		if not pattern_file:  # an empty name is no file: the config's reader drops one, so it is not a missing file to report
+			continue
 		if not os.path.exists(pattern_file):
 			print(f"Pattern file not found: {pattern_file}")
 			continue
@@ -993,7 +995,10 @@ def resolve_settings(args, environ=None):
 	else:
 		config_path = DEFAULT_CONFIG_PATH
 		required = False
-	config_path = os.path.abspath(config_path)
+	try:
+		config_path = os.path.abspath(config_path)
+	except OSError as exc:  # a relative path, and the current directory is gone
+		raise ConfigError('--config cannot make %r absolute: %s' % (config_path, exc))
 	existed = os.path.isfile(config_path)
 	if not existed:
 		if required:

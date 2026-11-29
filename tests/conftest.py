@@ -45,6 +45,16 @@ def pytest_configure(config):
     for path in (P, Q):
         with open(path, 'w') as handle:
             handle.write('HIT\n')
+    # Tests write a script (a stand-in journalctl, a child for a stop test) into their temp folder and run it. On a mount
+    # with noexec, which Docker's plain --tmpfs /tmp and hardened hosts have, those tests fail with errors that name no
+    # mount: refuse the run here, once, with what to set.
+    probe = os.path.join(folder, 'exec-check.sh')
+    with open(probe, 'w') as handle:
+        handle.write('#!/bin/sh\n')
+    os.chmod(probe, 0o755)
+    if not os.access(probe, os.X_OK):
+        raise pytest.UsageError('%s does not allow running a file (a noexec mount), and the tests run scripts they write '
+                                'there: set TMPDIR or --basetemp to a folder on a mount without noexec' % folder)
 
 
 @pytest.fixture(autouse=True)
