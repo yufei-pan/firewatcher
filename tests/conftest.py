@@ -66,12 +66,17 @@ def the_real_systemctl_is_never_run(monkeypatch):
     monkeypatch.setattr(fw, '_run_systemctl', guarded)
 
 
+# What a test's call of fw.main may take, in seconds: the slowest takes about 3 s (a test of the bound lowers it)
+MAIN_LIMIT = 20
+
+
 @pytest.fixture(autouse=True)
 def a_run_that_does_not_end_fails_its_test(monkeypatch):
-    """A test that runs fw.main for real has 20 s: the slowest run takes about 3 s. A watcher that follows its log because a
-    flag that ends the run (--filter_only) was not applied, or an install that hangs, would otherwise run until the job's
-    own limit. The alarm raises in the test's own thread (SIGTERM would be a graceful stop, which main returns from with 0,
-    or, outside a watch run, kill pytest), and a main that returns after it fired fails the test too."""
+    """A call of fw.main in a test has MAIN_LIMIT seconds. A watcher that follows its log because a flag that ends the run
+    (--filter_only) was not applied, or an install through main that hangs, would otherwise run until the job's own limit.
+    Only fw.main is bounded, not a direct call of install_service or another function. The alarm raises in the test's
+    own thread (SIGTERM would be a graceful stop, which main returns from with 0, or, outside a watch run, kill pytest),
+    and a main that returns after it fired fails the test too."""
     real_main = fw.main
 
     def bounded_main(argv=None):
@@ -81,17 +86,17 @@ def a_run_that_does_not_end_fails_its_test(monkeypatch):
 
         def alarm(signum, frame):
             fired.append(True)
-            pytest.fail('fw.main did not end in 20 s', pytrace=False)
+            pytest.fail('fw.main did not end in %g s' % MAIN_LIMIT, pytrace=False)
 
         before = signal.signal(signal.SIGALRM, alarm)
-        signal.setitimer(signal.ITIMER_REAL, 20)
+        signal.setitimer(signal.ITIMER_REAL, MAIN_LIMIT)
         try:
             result = real_main(argv)
         finally:
             signal.setitimer(signal.ITIMER_REAL, 0)
             signal.signal(signal.SIGALRM, before)
         if fired:
-            pytest.fail('fw.main did not end in 20 s', pytrace=False)
+            pytest.fail('fw.main did not end in %g s' % MAIN_LIMIT, pytrace=False)
         return result
 
     monkeypatch.setattr(fw, 'main', bounded_main)
@@ -131,7 +136,8 @@ def service_settings(unit):
 
 def install_over(conf, argv, unit_dir, systemctl=None):
     """Install with argv (no enable) over the config file conf; (exit status, the unit file's text as it is after the call,
-    None when there is no unit file). A test of a refused or failed install compares it with the text before the call."""
+    None when there is no unit file). A test of a refused install over a unit that is there compares it with the text before
+    the call."""
     args = parse_cli(['--install-service', '--no-enable', '--config', str(conf)] + list(argv))
     rc = fw.install_service(args, systemd_available=True, unit_dir=str(unit_dir), systemctl=systemctl or ok_systemctl,
                             executable='/bin/sh')

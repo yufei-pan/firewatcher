@@ -418,11 +418,13 @@ def test_main_does_not_print_the_ntfy_topic(tmp_path, monkeypatch, capsys):
         str(pat),
     ])
     assert rc == 0
-    printed = capsys.readouterr().out
+    captured = capsys.readouterr()
+    printed = captured.out
     assert 'Notifications enabled (https://ntfy.example, topic not shown)' in printed
     assert 'LLM analysis enabled (http://127.0.0.1:9, model m)' in printed
-    assert 'secret-topic-123' not in printed
-    assert 'hunter2' not in printed
+    # the service's standard error goes to the journal too
+    assert 'secret-topic-123' not in printed + captured.err
+    assert 'hunter2' not in printed + captured.err
 
 
 def test_empty_always_notify_flag_clears_the_config_list(tmp_path):

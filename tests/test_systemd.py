@@ -215,20 +215,21 @@ def test_install_service_no_enable_skips_enable(tmp_path):
 
 
 class Systemctl(object):
-    """A systemctl that records each call with whether the unit file and the config exist at that moment (and, in
-    texts, the unit file's text then, None when it is not there), and fails the calls fails(cmd) names: with an exit
-    status, or with the OSError a systemctl that cannot be run raises."""
+    """A systemctl that records each call with whether the unit file and the config exist at that moment (and, in texts
+    and configs, the unit file's and the config's text then, None when it is not there), and fails the calls
+    fails(cmd) names: with an exit status, or with the OSError a systemctl that cannot be run raises."""
 
     def __init__(self, unit_path, fails=lambda cmd: 0):
-        self.unit_path, self.fails, self.calls, self.texts = unit_path, fails, [], []
+        self.unit_path, self.fails, self.calls, self.texts, self.configs = unit_path, fails, [], [], []
 
     def __call__(self, *cmd):
         self.calls.append((cmd, os.path.exists(self.unit_path), os.path.exists(fw.DEFAULT_CONFIG_PATH)))
-        try:
-            with open(self.unit_path) as unit:
-                self.texts.append(unit.read())
-        except OSError:
-            self.texts.append(None)
+        for path, texts in ((self.unit_path, self.texts), (fw.DEFAULT_CONFIG_PATH, self.configs)):
+            try:
+                with open(path) as handle:
+                    texts.append(handle.read())
+            except OSError:
+                texts.append(None)
         outcome = self.fails(cmd)
         if isinstance(outcome, BaseException):
             raise outcome
@@ -364,9 +365,12 @@ def test_a_failed_restart_puts_back_the_config_and_unit_and_disables_only_what_i
     assert systemctl.verbs() == (['daemon-reload', 'is-enabled', 'is-active', 'enable', 'restart']
                                  + ([] if enabled_before else ['disable']) + ['daemon-reload', 'start'])
     assert systemctl.calls[-1][0] == ('start', '--', 'firewatcher.service')
-    assert systemctl.texts[-1] == OLD_UNIT and unit_path.read_text() == OLD_UNIT
+    # the reload and the start each see the old unit and the old config, which are back before either
+    old_config = '[watch]\npatterns = %s\n' % (tmp_path / 'p.d')
+    assert systemctl.texts[-2:] == [OLD_UNIT, OLD_UNIT] and systemctl.configs[-2:] == [old_config, old_config]
+    assert unit_path.read_text() == OLD_UNIT
     with open(fw.DEFAULT_CONFIG_PATH) as config:
-        assert config.read() == '[watch]\npatterns = %s\n' % (tmp_path / 'p.d')
+        assert config.read() == old_config
     err = capsys.readouterr().err
     assert 'systemctl restart failed (exit 6)' in err and 'Started firewatcher.service again' in err
     assert 'is stopped' not in err
@@ -1284,20 +1288,23 @@ def test_a_layout_the_written_lines_would_change_is_refused(tmp_path, capsys):
     conf = tmp_path / 'fw.conf'
     before = '[llm]\n  [notify]\nenabled = false\n'
     conf.write_text(before)
+    # a unit that is there stays as it is
+    (tmp_path / 'units').mkdir()
+    (tmp_path / 'units' / 'firewatcher.service').write_text(OLD_UNIT)
     # the key is the section's only one, so the line after it is its value, which is no number: the reader refuses at once
     rc, unit = install_over(conf, ['--llm-timeout', '9', 'p.txt'], tmp_path / 'units')
-    assert rc == 2 and unit is None and conf.read_text() == before
+    assert rc == 2 and unit == OLD_UNIT and conf.read_text() == before
     err = capsys.readouterr().err
     assert 'the way its lines are indented, they would not read back' in err and 'Traceback' not in err
     # a text, which the reader takes: it reads it as another one, and the section after it is gone
     rc, unit = install_over(conf, ['--llm-notes', 'x', 'p.txt'], tmp_path / 'units')
-    assert rc == 2 and unit is None and conf.read_text() == before
+    assert rc == 2 and unit == OLD_UNIT and conf.read_text() == before
     err = capsys.readouterr().err
     assert 'llm.notes' in err and 'notify.enabled' in err and 'indented' in err
     # with the topic: the message does not blame a value, and does not show it
     conf.write_text('[notify]\n  [watch]\npatterns = p.txt\n')
     rc, unit = install_over(conf, ['--ntfy-url', 'https://ntfy.example/secret-topic'], tmp_path / 'units')
-    assert rc == 2 and unit is None
+    assert rc == 2 and unit == OLD_UNIT
     err = capsys.readouterr().err
     assert 'watch.patterns' in err and 'indented' in err and 'secret-topic' not in err
 

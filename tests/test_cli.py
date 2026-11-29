@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 
+import conftest
 import firewatcher as fw
 from conftest import ROOT, parse_cli, fake_exists, incident_logs, ok_systemctl
 
@@ -362,3 +363,23 @@ def test_sighup_is_handled_from_the_start(tmp_path, monkeypatch):
     assert fw.main([str(pat)]) == 1
     assert seen['sighup'] is fw._request_reload
     assert signal.getsignal(signal.SIGHUP) == before
+
+
+@pytest.mark.parametrize('swallowed', [False, True], ids=['the alarm ends the call', 'the call swallows the alarm'])
+def test_a_call_of_main_that_does_not_end_fails_its_test_at_the_limit(monkeypatch, swallowed):
+    # the bound of conftest.py itself: a lowered limit and an install through main that never returns
+    monkeypatch.setattr(conftest, 'MAIN_LIMIT', 0.3)
+
+    def hangs(*args, **kwargs):
+        try:
+            time.sleep(30)
+        except BaseException:
+            if not swallowed:
+                raise
+            return 0
+
+    monkeypatch.setattr(fw, 'install_service', hangs)
+    started = time.monotonic()
+    with pytest.raises(pytest.fail.Exception, match='did not end in 0.3 s'):
+        fw.main(['--install-service', 'p.txt'])
+    assert time.monotonic() - started < 10
