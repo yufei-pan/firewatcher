@@ -37,7 +37,7 @@ def test_install_over_a_config_without_patterns_writes_the_default_pattern_direc
     assert resolved.pattern_file == [str(patterns)] and resolved.output_folder == str(tmp_path / 'out')
 
 
-def test_render_unit_file_uses_pattern_dir_and_output():
+def test_render_unit_file_has_the_unit_settings_and_names_only_the_config():
     parsed = parse_cli([
         '--print-unit',
         '-o', '/mnt/logs/captured_messages',
@@ -505,6 +505,29 @@ def test_a_config_that_fills_the_disk_leaves_no_partial_config(tmp_path, capsys)
     assert 'cannot write config' in capsys.readouterr().err
 
 
+def test_a_unit_that_cannot_be_written_puts_back_the_config_it_changed(tmp_path, capsys, monkeypatch):
+    # the config was rewritten, the topic in it, before the unit was tried: the install fails, so the file is as it was
+    unit_dir = tmp_path / 'units'
+    unit_dir.mkdir()
+    conf = tmp_path / 'fw.conf'
+    before = b'[watch]\npatterns = p.txt\n'
+    conf.write_bytes(before)
+    os.chmod(str(conf), 0o640)
+
+    def refusing_open(path, *args, **kwargs):
+        if str(path).startswith(str(unit_dir)):
+            raise PermissionError(13, 'Permission denied', str(path))
+        return open(path, *args, **kwargs)
+
+    monkeypatch.setattr(fw, 'open', refusing_open, raising=False)
+    args = parse_cli(['--install-service', '--config', str(conf), '--ntfy-url', 'https://ntfy.example/secret-topic'])
+    assert fw.install_service(args, systemd_available=True, unit_dir=str(unit_dir), systemctl=ok_systemctl,
+                              executable='/bin/fw') == 1
+    assert conf.read_bytes() == before and os.stat(str(conf)).st_mode & 0o7777 == 0o640
+    err = capsys.readouterr().err
+    assert 'cannot write unit' in err and 'Put back %s as it was' % conf in err and 'secret-topic' not in err
+
+
 def test_a_unit_that_cannot_be_written_removes_the_new_config(tmp_path, capsys, monkeypatch):
     blocker = tmp_path / 'system'
     blocker.write_text('')  # a file where the unit folder should be
@@ -793,6 +816,15 @@ def test_every_setting_flag_has_a_config_key():
     assert set(attrs + ['always_notify', 'pattern_file']) <= set(fw._KIND)
 
 
+# the setting each flag in every_flag() sets, listed here and not taken from the table the install goes by
+SETTING_ATTRS = (
+    'log_file', 'capture_time', 'capture_time_max', 'output_folder', 'fallback_folder', 'tail_lines', 'filter_only',
+    'compress_after_months', 'capture_line_count_max', 'buffer_max_mb', 'min_free_percent', 'purge_interval',
+    'position_file', 'resume_max', 'delete_after_months', 'llm_enabled', 'llm_base_url', 'llm_model', 'llm_timeout',
+    'llm_max_bytes', 'llm_notes', 'notify_enabled', 'ntfy_url', 'ntfy_priority', 'ntfy_timeout', 'always_notify',
+    'pattern_file')
+
+
 def every_flag(root):
     """A value for each setting flag, none of them the default, as the command line gives it."""
     return ['--log-file', '/var/log/other', '-t', '17', '--capture-time-max', '1800', '-o', str(root / 'out'),
@@ -822,6 +854,10 @@ def test_every_setting_flag_reaches_the_service_through_the_config(tmp_path, bef
     conf.write_text(before)
     flags = every_flag(tmp_path)
     as_flags = fw.resolve_settings(parse_cli(['--config', str(conf)] + flags), environ={})
+    # each flag changes its setting: a flag the resolver ignored would be written as what the config says already
+    plain = fw.resolve_settings(parse_cli(['--config', str(conf)]), environ={})
+    for attr in SETTING_ATTRS:
+        assert getattr(as_flags, attr) != getattr(plain, attr), attr
     rc, unit = install_over(conf, flags, tmp_path / 'units')
     assert rc == 0
     assert exec_start_words(unit) == ['/bin/fw', '--config', str(conf)]
@@ -1239,7 +1275,7 @@ def test_a_topic_written_into_a_config_others_can_read_takes_group_and_other_acc
     assert 'Took group and other access off %s (mode %04o, now %04o)' % (conf, before, after) in captured.out
     assert 'secret-topic' not in captured.out + captured.err
     # one line, once: the same install again finds nothing to change
-    install_over(conf, ['--ntfy-url', 'https://ntfy.example/secret-topic'], tmp_path / 'units')
+    assert install_over(conf, ['--ntfy-url', 'https://ntfy.example/secret-topic'], tmp_path / 'units')[0] == 0
     assert 'Took group' not in capsys.readouterr().out
 
 
@@ -1331,6 +1367,21 @@ def test_a_config_whose_mode_cannot_be_changed_stops_the_install_with_what_to_do
     assert 'cannot write config %s' % conf in err and 'old-topic' not in err and 'Traceback' not in err
 
 
+def test_a_reinstall_without_flags_over_a_unit_with_them_rewrites_the_unit_and_leaves_the_config_alone(tmp_path):
+    # 1.73's unit holds the flags and the topic; the config holds neither. The install has no flags to move, so the
+    # unit loses them, and the next install that gives them writes them into the config (README, upgrading).
+    conf = tmp_path / 'fw.conf'
+    before = '[watch]\npatterns = /etc/old.txt\n'
+    conf.write_text(before)
+    unit_dir = tmp_path / 'units'
+    unit_dir.mkdir()
+    (unit_dir / 'firewatcher.service').write_text(
+        '[Service]\nExecStart=/bin/fw --config %s -t 60 --ntfy-url https://ntfy.sh/old-topic /etc/old.txt\n' % conf)
+    rc, unit = install_over(conf, [], unit_dir)
+    assert rc == 0 and 'old-topic' not in unit and exec_start_words(unit) == ['/bin/fw', '--config', str(conf)]
+    assert conf.read_text() == before
+
+
 def test_a_reinstall_over_a_unit_with_the_flags_on_execstart_moves_them_into_the_config(tmp_path):
     conf = tmp_path / 'fw.conf'
     conf.write_text('[watch]\npatterns = /etc/old.txt\n')
@@ -1381,7 +1432,7 @@ def test_quote_unit_arg_escapes_for_systemd():
     assert fw._quote_unit_arg('/opt/f$w/fw', program=True) == '/opt/f$w/fw'
 
 
-def test_a_note_with_quotes_specifiers_and_newlines_goes_into_the_config_and_reads_back(tmp_path):
+def test_a_note_with_quotes_specifiers_and_a_newline_goes_into_the_config_as_one_line_and_reads_back(tmp_path):
     # 1.73 quoted it onto ExecStart as one word
     conf = tmp_path / 'fw.conf'
     conf.write_text('[watch]\npatterns = p.txt\n[llm]\nnotes = from file\n')
@@ -1508,7 +1559,8 @@ def test_requires_mounts_for_refuses_a_newline_the_current_directory_brings_in(t
 def test_requires_mounts_for_keeps_a_utf8_path_whatever_python_decoded(tmp_path):
     # Python 3.6 under a C locale hands over 'caf\u00e9' as surrogate-escaped bytes; the unit gets the text.
     path = b'/mnt/caf\xc3\xa9'.decode('ascii', 'surrogateescape')
-    assert _mounts_line(path) == ['RequiresMountsFor=/mnt/caf\u00e9']
+    # render_unit_file keeps the escaped bytes of a locale that cannot spell the text; what is written is the text
+    assert [fw._strict_utf8(line) for line in _mounts_line(path)] == ['RequiresMountsFor=/mnt/caf\u00e9']
 
 
 def test_requires_mounts_for_refuses_a_path_that_is_not_utf8():
@@ -1666,7 +1718,11 @@ def test_a_value_that_is_not_utf8_is_refused_with_a_config_that_exists(tmp_path,
 
 def test_a_non_ascii_path_and_note_are_written_as_utf8(tmp_path):
     # Under a UTF-8 locale (Python 3.7 and later under a C locale too) 'café' arrives as text and is installed.
-    folder = str(tmp_path / 'café')
+    try:
+        folder = str(tmp_path / 'café')
+        os.fsencode(folder)
+    except UnicodeEncodeError:
+        pytest.skip('this locale cannot spell it (Python 3.6 under a C locale hands over escaped bytes instead)')
     args = parse_cli(['--install-service', '--no-enable', '-o', folder, '--llm-notes', 'café build box',
                       str(tmp_path / 'p.d')])
     assert fw.install_service(args, systemd_available=True, unit_dir=str(tmp_path / 'units'),
@@ -1682,15 +1738,19 @@ def test_a_non_ascii_path_and_note_are_written_as_utf8(tmp_path):
     assert (again.st_ino, again.st_mtime_ns) == (stamp.st_ino, stamp.st_mtime_ns)
 
 
-def test_a_secret_that_is_not_written_is_no_reason_to_refuse(tmp_path, monkeypatch):
-    # With a config already there, the API key from the environment goes into neither file.
+@pytest.mark.parametrize('key', [b'k\xe9'.decode('utf-8', 'surrogateescape'), 'sk-secret-key'])
+def test_a_secret_that_is_not_written_is_no_reason_to_refuse(tmp_path, monkeypatch, key):
+    # With a config already there, the API key from the environment goes into neither file: the service takes it from
+    # its own environment, and a key that is not UTF-8 is no reason to refuse an install that never writes it.
     conf = tmp_path / 'fw.conf'
     conf.write_text('[watch]\npatterns = %s\n' % (tmp_path / 'p.txt'))
-    monkeypatch.setenv('FIREWATCHER_LLM_API_KEY', b'k\xe9'.decode('utf-8', 'surrogateescape'))
+    monkeypatch.setenv('FIREWATCHER_LLM_API_KEY', key)
     args = parse_cli(['--install-service', '--no-enable', '--config', str(conf), '-o', str(tmp_path / 'out')])
     assert fw.install_service(args, systemd_available=True, unit_dir=str(tmp_path / 'units'),
                               systemctl=ok_systemctl, executable='/bin/fw') == 0
-    assert (tmp_path / 'units' / 'firewatcher.service').exists()
+    unit = (tmp_path / 'units' / 'firewatcher.service').read_text()
+    assert conf.read_text() == '[watch]\npatterns = %s\noutput_folder = %s\n' % (tmp_path / 'p.txt', tmp_path / 'out')
+    assert 'secret-key' not in unit and 'api_key' not in conf.read_text()
     assert fw.main(['--print-unit', '--config', str(conf), 'p.txt']) == 0
 
 

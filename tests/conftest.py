@@ -59,8 +59,8 @@ def ok_systemctl(*cmd):
 
 
 def exec_start_words(unit):
-    """The words systemd hands to the program of a unit's ExecStart: double quotes with \\ escapes, then %% and $$
-    undone."""
+    """The words of a unit's ExecStart as shlex splits them (double quotes, \\ and \" escapes), then %% and $$ undone.
+    systemd also reads C escapes such as \\n there, which this keeps as two characters."""
     line = next(line for line in unit.splitlines() if line.startswith('ExecStart='))
     return [word.replace('%%', '%').replace('$$', '$') for word in shlex.split(line[len('ExecStart='):])]
 
@@ -76,7 +76,8 @@ def install_over(conf, argv, unit_dir, systemctl=None):
     rc = fw.install_service(args, systemd_available=True, unit_dir=str(unit_dir), systemctl=systemctl or ok_systemctl,
                             executable='/bin/fw')
     unit = os.path.join(str(unit_dir), 'firewatcher.service')
-    return rc, (open(unit, encoding='utf-8').read() if os.path.exists(unit) else None)
+    # a refused or failed install has no unit to show: one on disk is an earlier install's
+    return rc, (open(unit, encoding='utf-8').read() if rc == 0 and os.path.exists(unit) else None)
 
 
 def systemctl_recorder(calls, returncode=0):

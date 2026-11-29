@@ -1,5 +1,5 @@
 import firewatcher as fw
-from conftest import fake_exists, install_over, parse_cli, use_journal
+from conftest import exec_start_words, fake_exists, install_over, parse_cli, use_journal
 
 # --- log source ---
 
@@ -92,5 +92,6 @@ def test_an_empty_tail_lines_flag_is_not_passed_as_in_the_config(tmp_path, monke
     settings = fw.resolve_settings(parse_cli(['--config', str(conf), '--tail-lines', '', 'p.txt']), environ={})
     assert settings.tail_lines == '7'
     # nor does an install with it write it into the config
-    assert install_over(conf, ['--tail-lines', '', 'p.txt'], tmp_path / 'units')[0] == 0
+    rc, unit = install_over(conf, ['--tail-lines', '', 'p.txt'], tmp_path / 'units')
+    assert rc == 0 and exec_start_words(unit) == ['/bin/fw', '--config', str(conf)]
     assert conf.read_text() == '[watch]\ntail_lines = 7\npatterns = p.txt\n'
