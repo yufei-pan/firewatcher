@@ -72,14 +72,16 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 ### `--install-service` given settings for a config it cannot write stops with exit 1
 - Kind: known limitation
 - What the operator sees: where the config is on a read-only file system, is a file mounted on its own (a container's
-  bind mount, which cannot be renamed over), or is on a mount that refuses chown or chmod (NFS with root_squash, CIFS),
-  an install given a setting that changes it exits 1 with `cannot write config ...` and the remedy it prints,
-  `set the settings in it by hand and install without them`. The config and the unit are as they were; the output
-  folder and the example patterns may already be made. 1.73 put the settings on the unit's `ExecStart`, where they worked.
-  Since 1.75 the unit is written the same way, so a unit file mounted on its own stops the install too: exit 1 with
-  `cannot write unit ...` (`Device or resource busy`), after the config is written, and the old unit as it was. 1.74 wrote
-  the unit in place there. Put the text `--print-unit` prints into it by hand, then `systemctl daemon-reload` and
-  `systemctl enable --now` the unit.
+  bind mount, which cannot be renamed over), or is on a mount that refuses a chown or chmod to another owner or mode
+  (NFS with root_squash, CIFS), an install given a setting that changes it exits 1 with `cannot write config ...` and
+  the remedy it prints, `set the settings in it by hand and install without them`. The config and the unit are as they
+  were; the output folder and the example patterns may already be made. 1.73 put the settings on the unit's `ExecStart`,
+  where they worked.
+  Since 1.75 the unit is written the same way, so a unit file mounted on its own stops an install that has to change it:
+  exit 1 with `cannot write unit ...` (`Device or resource busy`), after the config is written, and the old unit as it
+  was. 1.74 wrote the unit in place there. Put the text `--print-unit` prints (given the same flags) into it by hand,
+  then run `systemctl daemon-reload`, `systemctl enable --now -- UNIT`, and `systemctl restart -- UNIT` if it runs; or
+  run the same command again, which does not write a unit that holds its text and goes on with those steps.
 - Why: putting settings back on the unit is the leak 1.74 removes, and another place for them (a drop-in beside the
   unit) would be a second `0600` file for them. A unit written in place is left cut short by a full disk or a crash, and
   systemd then loads what is there; renamed into place, the old unit stays whole until the new one is complete.
