@@ -23,14 +23,28 @@ import firewatcher as fw  # noqa: E402
 # the real default, before the fixture below points it into each test's directory
 REAL_OUTPUT_FOLDER = fw.DEFAULT_OUTPUT_FOLDER
 
-# P and Q: two pattern files, each with one line, in a folder of their own (made when the tests are collected, removed when
-# they end; not in a test's tmp_path, which a test lists). Absolute paths, as the service reads them.
-_PATTERN_FOLDER = tempfile.mkdtemp(prefix='fw-test-patterns-')
-atexit.register(shutil.rmtree, _PATTERN_FOLDER, True)
-P, Q = (os.path.join(_PATTERN_FOLDER, name) for name in ('p.txt', 'q.txt'))
-for _path in (P, Q):
-    with open(_path, 'w') as _fh:
-        _fh.write('HIT\n')
+# P and Q: two pattern files, each with one line, in a folder of their own (made by pytest_configure, before the test files
+# are imported, and removed when the run ends; not in a test's tmp_path, which a test lists). Absolute paths, as the service
+# reads them.
+P = Q = None
+
+
+def pytest_configure(config):
+    """Make the folder of P and Q beside --basetemp when one is given, else in the temp folder: pytest empties basetemp
+    itself when it first uses it, so not inside it, and a run kept off the machine's temp folder keeps this out of it too."""
+    global P, Q
+    basetemp = getattr(config.option, 'basetemp', None)
+    if basetemp:
+        parent, leaf = os.path.split(os.path.abspath(str(basetemp)))
+        os.makedirs(parent, exist_ok=True)
+        folder = tempfile.mkdtemp(prefix=leaf + '-patterns-', dir=parent)
+    else:
+        folder = tempfile.mkdtemp(prefix='fw-test-patterns-')
+    atexit.register(shutil.rmtree, folder, True)
+    P, Q = (os.path.join(folder, name) for name in ('p.txt', 'q.txt'))
+    for path in (P, Q):
+        with open(path, 'w') as handle:
+            handle.write('HIT\n')
 
 
 @pytest.fixture(autouse=True)

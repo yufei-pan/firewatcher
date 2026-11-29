@@ -1005,7 +1005,7 @@ def test_the_new_text_is_on_disk_before_it_replaces_the_config(tmp_path, monkeyp
     monkeypatch.setattr(fw, '_fsync_fd', lambda fd: events.append(('fsync', os.fstat(fd).st_size)) or real_fsync(fd))
     monkeypatch.setattr(fw.os, 'replace', lambda a, b: events.append(('replace', os.stat(a).st_size)) or real_replace(a, b))
     assert install_over(conf, ['-t', '5'], tmp_path / 'units')[0] == 0
-    size = len('[watch]\npatterns = ' + P + '\ncapture_time = 5\n')
+    size = len(('[watch]\npatterns = ' + P + '\ncapture_time = 5\n').encode('utf-8'))
     assert events == [('fsync', size), ('replace', size)]
 
 
@@ -1016,7 +1016,7 @@ def test_a_new_config_is_synced_with_its_text_in_it(tmp_path, monkeypatch):
     monkeypatch.setattr(fw, '_fsync_fd', lambda fd: seen.append(os.fstat(fd).st_size) or real_fsync(fd))
     text = '[watch]\npatterns = ' + P + '\n'
     fw.write_config_file(str(tmp_path / 'new.conf'), text)
-    assert seen == [len(text)]
+    assert seen == [len(text.encode('utf-8'))]
 
 
 def test_the_file_beside_the_config_has_one_name_and_a_leftover_of_it_is_removed_first(tmp_path):
@@ -1085,7 +1085,7 @@ def test_the_new_file_that_cannot_be_synced_is_not_renamed_over_the_config(tmp_p
 
     monkeypatch.setattr(fw, '_fsync_fd', fsync)
     rc, unit = install_over(conf, ['-t', '5'], tmp_path / 'units')
-    assert rc == 1 and unit is None and failed == [len('[watch]\npatterns = ' + P + '\ncapture_time = 5\n')]
+    assert rc == 1 and unit is None and failed == [len(('[watch]\npatterns = ' + P + '\ncapture_time = 5\n').encode('utf-8'))]
     assert conf.read_text() == before and not (tmp_path / 'units').exists()
     assert [name for name in os.listdir(str(tmp_path)) if name.startswith('fw.conf')] == ['fw.conf']
     assert 'cannot write config %s' % conf in capsys.readouterr().err
@@ -1141,14 +1141,17 @@ def test_a_config_path_that_is_a_dangling_link_is_not_written_through(tmp_path, 
     assert not (tmp_path / 'units').exists() and 'cannot write config %s' % link in capsys.readouterr().err
 
 
-@pytest.mark.skipif(not hasattr(os, 'geteuid') or os.geteuid() != 0, reason='giving a file to another user takes root')
 def test_the_replaced_config_keeps_its_owner(tmp_path):
+    # given to another user and group where the test runs as root; as any other user it is the user's own, which a
+    # replacement that took the owner of whoever runs the install would keep too, so only root's run tells them apart
     conf = tmp_path / 'fw.conf'
     conf.write_text('[watch]\npatterns = ' + P + '\n')
-    os.chown(str(conf), 4321, 8765)
+    if hasattr(os, 'geteuid') and os.geteuid() == 0:
+        os.chown(str(conf), 4321, 8765)
+    before = os.stat(str(conf))
     assert install_over(conf, ['-t', '5'], tmp_path / 'units')[0] == 0
     after = os.stat(str(conf))
-    assert (after.st_uid, after.st_gid) == (4321, 8765) and conf.read_text().endswith('capture_time = 5\n')
+    assert (after.st_uid, after.st_gid) == (before.st_uid, before.st_gid) and conf.read_text().endswith('capture_time = 5\n')
 
 
 def test_a_config_that_cannot_be_written_is_left_whole_and_nothing_else_is_written(tmp_path, capsys):
@@ -1156,7 +1159,7 @@ def test_a_config_that_cannot_be_written_is_left_whole_and_nothing_else_is_writt
     conf.parent.mkdir()
     before = '[watch]\npatterns = ' + P + '\n'
     conf.write_text(before)
-    with file_size_limit(len(before) + 5):
+    with file_size_limit(len(before.encode('utf-8')) + 5):
         rc, unit = install_over(conf, ['--llm-notes', 'a note that does not fit'], tmp_path / 'units')
     assert rc == 1 and unit is None and not (tmp_path / 'units').exists()
     assert conf.read_text() == before and os.listdir(str(conf.parent)) == ['fw.conf']
@@ -1211,7 +1214,8 @@ def test_a_config_that_cannot_be_put_back_is_said(tmp_path, capsys, monkeypatch)
     (b'[watch]\npatterns = ' + P.encode() + b'', ['-t', '5'], b'[watch]\npatterns = ' + P.encode() + b'\ncapture_time = 5\n'),
     (b'[watch]', ['-t', '5', P], b'[watch]\npatterns = ' + P.encode() + b'\ncapture_time = 5\n'),
     (b'', ['-t', '5', P], b'[watch]\npatterns = ' + P.encode() + b'\ncapture_time = 5\n'),
-])
+], ids=['CRLF: a line added', 'CRLF: a list and a line replaced', 'CRLF: a section added', 'mixed line ends: LF',
+        'LF, the last line unended', 'a section header alone', 'an empty file'])
 def test_a_config_keeps_its_windows_line_ends_when_the_settings_are_written(tmp_path, before, flags, after):
     conf = tmp_path / 'fw.conf'
     conf.write_bytes(before)
@@ -1895,6 +1899,7 @@ def test_a_pattern_path_in_the_config_is_checked_as_the_service_reads_it_from_th
     # the config's path is read by the service as it stands, from /: a path that exists from there is no reason to refuse
     # (the installer's folder, which lacks it, is no part of it), and one that exists only in the installer's folder is
     monkeypatch.setattr(fw.syslog, 'syslog', lambda *args: None)
+    monkeypatch.chdir(tmp_path)  # a run that starts in / finds the path from there too
     relative = os.path.relpath(P, '/')
     assert not os.path.isabs(relative) and not os.path.exists(relative)
     text = '[watch]\npatterns = %s\n[notify]\nalways_notify = %s\n' % (relative, relative)
@@ -2049,7 +2054,7 @@ def test_under_no_enable_a_missing_pattern_file_and_an_executable_that_cannot_ru
     assert rc == 0, err
     assert err.splitlines() == [
         "Warning: the unit would run %s, which is not an executable file (chmod +x %s): the service cannot start until it can be run"
-        % (exe, exe),
+        % (exe, shlex.quote(str(exe))),
         "Warning: No usable patterns in ['%s']: the service would exit at start until the files are there" % later]
     assert [call[0] for call in calls] == ['daemon-reload'] and out.is_dir()
     assert (tmp_path / 'units' / 'firewatcher.service').exists() and os.path.exists(fw.DEFAULT_CONFIG_PATH)
@@ -2084,7 +2089,7 @@ def test_an_executable_that_cannot_be_run_refuses_the_install_before_anything_is
     err = capsys.readouterr().err
     assert rc == 2 and err.count('\n') == 1 and str(exe) in err and 'not an executable file' in err
     # chmod +x is the remedy for a file that is there, not for one that is not
-    assert ('chmod +x %s' % exe in err) == (how == 'no x bit')
+    assert ('chmod +x %s' % shlex.quote(str(exe)) in err) == (how == 'no x bit')
     assert calls == [] and not unit_dir.exists() and not out.exists() and not os.path.exists(fw.DEFAULT_CONFIG_PATH)
     # made one, the same command goes through
     exe.write_text('#!/bin/sh\n')
