@@ -1521,11 +1521,11 @@ def _check_config(text, path, expected):
 	wrong = ['%s.%s' % (section, key) for section, key, attr, _kind in _CONFIG_KEYS
 			 if attr in expected and got.get(attr) != expected[attr]]
 	if wrong:
-		# two causes, and the message cannot tell which: a value the format cannot hold, or a layout in which a line
-		# written takes in the line after it
-		raise ConfigError('cannot write the settings into %s: it would read %s back otherwise, because a value there '
-						  'cannot hold a newline, a path in a list cannot hold a comma, or because of how the lines around it are '
-						  'indented; set them in it by hand. '
+		# two causes, and the message cannot tell which: a value the format cannot hold, which no hand-set line can either,
+		# or a layout in which a line written takes in the line after it, where a hand-set line is read as it is written
+		raise ConfigError('cannot write the settings into %s: it would read %s back otherwise. A value there cannot hold '
+						  'a newline and a path in a list cannot hold a comma (rename the file, or keep the value off the install); '
+						  'or the way the lines around it are indented would take a line in (set them in it by hand). '
 						  'Nothing was written' % (path, ', '.join(wrong)))
 	return got
 
@@ -3053,12 +3053,19 @@ def install_service(args, systemd_available=None, unit_dir=None, systemctl=None,
 	config_path = resolved.config_path
 	unit_path = os.path.join(unit_dir, unit_name)
 	unit_target = os.path.realpath(unit_path)
-	if os.path.exists(unit_target) and not os.path.isfile(unit_target):
+	masked = unit_target == os.devnull
+	if masked or (os.path.exists(unit_target) and not os.path.isfile(unit_target)):
 		# The unit is written in place, so what is there takes the text, and a failed step then removes it as a file this run
 		# made: /dev/null itself for a masked unit (systemctl mask links the unit to it, and a masked unit cannot be enabled).
-		# A link that leads nowhere is not this: it is written through.
-		print(f"cannot install: {unit_path} is " + (f"masked (a link to {os.devnull}): systemctl unmask -- {shlex.quote(unit_name)}"
-			  if unit_target == os.devnull else f"not a file ({unit_target})"), file=sys.stderr)
+		# A masked unit is refused whether or not /dev/null is there: where an earlier version removed it, the write would
+		# make a regular file at /dev/null. Any other link that leads nowhere is not this: it is written through.
+		if masked:
+			problem = f"masked (a link to {os.devnull}): systemctl unmask -- {shlex.quote(unit_name)}"
+			if not os.path.exists(os.devnull):
+				problem += f" ({os.devnull} is missing here; a reboot makes it again)"
+		else:
+			problem = f"not a file ({unit_target})"
+		print(f"cannot install: {unit_path} is {problem}", file=sys.stderr)
 		return 2
 	_seed_example_patterns(resolved.pattern_file)
 	try:

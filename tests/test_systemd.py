@@ -1262,8 +1262,11 @@ def test_a_value_the_config_cannot_hold_is_refused_before_anything_is_written(tm
     if config_there:
         assert conf.read_text() == before
     assert key in err and 'Nothing was written' in err and 'private-topic' not in err and 'Traceback' not in err
-    # the message gives both causes: the value, and a layout in which a line takes in the next
-    assert 'newline' in err and 'indented' in err and 'set them in it by hand' in err
+    # the message gives both causes, each with its own remedy: a value the format cannot hold is not set by hand (a hand-set
+    # line is read the same way), and only a layout in which a line takes in the next is
+    held, layout = err.split('; or ')
+    assert 'newline' in held and 'comma' in held and 'rename the file' in held and 'by hand' not in held
+    assert 'indented' in layout and 'set them in it by hand' in layout and 'rename' not in layout
 
 
 @pytest.mark.parametrize('config_there', [True, False])
@@ -2366,10 +2369,26 @@ def test_a_masked_unit_is_refused_before_anything_is_written_and_dev_null_stays(
     assert os.readlink(str(unit_dir / 'firewatcher.service')) == null and stat.S_ISCHR(os.stat(null).st_mode)
 
 
+@pytest.mark.parametrize('no_enable', [[], ['--no-enable']])
+def test_a_link_to_a_missing_dev_null_is_refused_too_and_nothing_is_made_there(tmp_path, monkeypatch, capsys, no_enable):
+    # A host whose /dev/null an earlier version removed (the undo of a failed enable did) keeps the masked unit's link, and
+    # writing through it would make a regular file at /dev/null. os.devnull names a path in tmp_path that is not there, never
+    # the machine's own device; the message adds that it is missing, which a reboot makes again.
+    gone = str(tmp_path / 'gone')
+    monkeypatch.setattr(os, 'devnull', gone)
+    unit_dir = tmp_path / 'system'
+    unit_dir.mkdir()
+    (unit_dir / 'firewatcher.service').symlink_to(gone)
+    err = refused_with_nothing_written(tmp_path, no_enable, unit_dir, capsys)
+    assert err == ('cannot install: %s is masked (a link to %s): systemctl unmask -- firewatcher.service (%s is missing here; '
+                   'a reboot makes it again)\n' % (unit_dir / 'firewatcher.service', gone, gone))
+    assert os.readlink(str(unit_dir / 'firewatcher.service')) == gone and not os.path.lexists(gone)
+
+
 @pytest.mark.parametrize('link', [False, True])
 @pytest.mark.parametrize('no_enable', [[], ['--no-enable']])
 def test_a_unit_path_that_is_a_folder_is_refused_before_anything_is_written(tmp_path, capsys, link, no_enable):
-    # exit 1 after the config was written, in 1.70 to 1.73 and in 1.74's first builds
+    # exit 1 after the config was written, in 1.70 to 1.73
     unit_dir = tmp_path / 'system'
     unit_dir.mkdir()
     folder = unit_dir / 'firewatcher.service'

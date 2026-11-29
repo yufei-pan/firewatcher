@@ -57,12 +57,13 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Revisit when: an operator hits it. The route then: a fallback that reads by boot instead of by time.
 - Approved: chief's decision C224, 2026-11-24: "(a) known limitation" with one README line.
 
-### Over an existing config, `--install-service` refuses a pattern path that holds a comma
+### `--install-service` refuses a pattern path that holds a comma
 - Kind: known limitation
-- What the operator sees: `--install-service --always-notify '/a,b'` (or a pattern path with a comma) where the config
-  already exists exits 2 with a message naming the key, and writes nothing. 1.73 put such a path on the unit's
-  `ExecStart`, where it worked, and where every local user could read it and the settings beside it. A new config
-  refused such a path in 1.73 too (it wrote a different path without a word).
+- What the operator sees: `--install-service --always-notify '/a,b'` (or a pattern path with a comma, as a flag or a
+  pattern argument) exits 2 with a message naming the key and saying to rename the file, and writes nothing. Over a config
+  that already exists, 1.73 put such a path on the unit's `ExecStart`, where it worked, and where every local user could
+  read it and the settings beside it. For a new config 1.73 wrote the path split at its comma, so the service read another
+  path without a word; 1.74 refuses it there too.
 - Why: the config's list format splits on commas, so no config line can hold such a path; only a new list syntax would.
   Writing it to `ExecStart` again is the leak 1.74 removes.
 - Revisit when: an operator needs a pattern path with a comma.
@@ -72,11 +73,11 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Kind: known limitation
 - What the operator sees: where the config is on a read-only file system, is a file mounted on its own (a container's
   bind mount, which cannot be renamed over), or is on a mount that refuses chown or chmod (NFS with root_squash, CIFS),
-  an install given a setting that changes it exits 1 with `cannot write config ...` and the remedy (set the settings in
-  the file where it is made, install without them). The config and the unit are as they were; the output folder and the
-  example patterns may already be made. 1.73 put the settings on the unit's `ExecStart`, where they worked.
+  an install given a setting that changes it exits 1 with `cannot write config ...` and the remedy it prints,
+  `set the settings in it by hand and install without them`. The config and the unit are as they were; the output
+  folder and the example patterns may already be made. 1.73 put the settings on the unit's `ExecStart`, where they worked.
 - Why: putting settings back on the unit is the leak 1.74 removes, and another place for them (a drop-in beside the
-  unit) would need its own `0600` file, on a system whose config cannot be written anyway.
+  unit) would be a second `0600` file for them, which this release does not build.
 - Revisit when: an operator installs onto a read-only config.
 - Approved: chief's decision C285, 2026-11-29: "(a) known limitation".
 
