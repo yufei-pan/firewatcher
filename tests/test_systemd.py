@@ -286,7 +286,8 @@ def test_a_failed_enable_puts_back_the_unit_it_replaced_and_disables_only_what_i
     unit_dir.mkdir()
     unit_path = unit_dir / 'firewatcher.service'
     unit_path.write_text(OLD_UNIT)
-    systemctl = Systemctl(str(unit_path), lambda cmd: 3 if enabling(cmd) else (0 if enabled_before else 1) if 'is-enabled' in cmd else 0)
+    systemctl = Systemctl(str(unit_path), lambda cmd: 3 if enabling(cmd) else (0 if enabled_before else 1) if 'is-enabled' in cmd
+                          else 3 if 'is-active' in cmd else 0)
     rc = fw.install_service(parse_cli(['--install-service', str(tmp_path / 'p.d')]), systemd_available=True,
                             unit_dir=str(unit_dir), executable='/bin/fw', systemctl=systemctl)
     assert rc == 3
@@ -294,7 +295,7 @@ def test_a_failed_enable_puts_back_the_unit_it_replaced_and_disables_only_what_i
     err = capsys.readouterr().err
     assert 'Removed %s' % fw.DEFAULT_CONFIG_PATH in err and 'Put back %s' % unit_path in err
     # a unit that was enabled before stays enabled; one this run enabled is disabled again
-    expected = ['daemon-reload', 'is-enabled', 'enable'] + ([] if enabled_before else ['disable']) + ['daemon-reload']
+    expected = ['daemon-reload', 'is-enabled', 'is-active', 'enable'] + ([] if enabled_before else ['disable']) + ['daemon-reload']
     assert systemctl.verbs() == expected
     assert systemctl.calls[1][0] == ('is-enabled', '--quiet', '--', 'firewatcher.service')
     # systemd loaded the new text first; the last reload comes after the old one is back, and loads it again
@@ -315,6 +316,67 @@ def test_a_failed_daemon_reload_puts_back_the_unit_it_replaced(tmp_path, capsys)
     assert systemctl.verbs() == ['daemon-reload']
     err = capsys.readouterr().err
     assert 'failed (exit 3)' in err and 'Removed %s' % fw.DEFAULT_CONFIG_PATH in err and 'Put back %s' % unit_path in err
+
+
+@pytest.mark.parametrize('running', [True, False])
+def test_an_install_restarts_a_unit_that_was_running_and_starts_one_that_was_not(tmp_path, capsys, running):
+    # `enable --now` leaves a running unit alone: it kept the command line and settings it started with, a 1.73 unit's
+    # ntfy topic in the process list among them, until something restarted it
+    unit_dir = tmp_path / 'system'
+    unit_dir.mkdir()
+    (unit_dir / 'firewatcher.service').write_text(OLD_UNIT)
+    systemctl = Systemctl(str(unit_dir / 'firewatcher.service'), lambda cmd: 0 if running or 'is-active' not in cmd else 3)
+    assert fw.install_service(parse_cli(['--install-service', str(tmp_path / 'p.d')]), systemd_available=True,
+                              unit_dir=str(unit_dir), executable='/bin/fw', systemctl=systemctl) == 0
+    assert systemctl.verbs() == ['daemon-reload', 'is-enabled', 'is-active', 'enable'] + (['restart'] if running else [])
+    assert systemctl.calls[-1][0] == (('restart', '--', 'firewatcher.service') if running else
+                                      ('enable', '--now', '--', 'firewatcher.service'))
+    # the unit systemd restarts it with is the new one, already loaded
+    assert systemctl.texts[-1] != OLD_UNIT
+    out = capsys.readouterr().out
+    assert ('Enabled and restarted firewatcher.service' in out) == running
+    assert ('Enabled and started firewatcher.service' in out) != running
+
+
+def test_an_install_without_a_unit_before_it_has_nothing_to_restart(tmp_path):
+    systemctl = Systemctl(str(tmp_path / 'system' / 'firewatcher.service'))
+    assert fw.install_service(parse_cli(['--install-service', str(tmp_path / 'p.d')]), systemd_available=True,
+                              unit_dir=str(tmp_path / 'system'), executable='/bin/fw', systemctl=systemctl) == 0
+    assert systemctl.verbs() == ['daemon-reload', 'enable']
+
+
+def test_a_failed_restart_puts_back_the_config_and_unit_and_disables_only_what_it_enabled(tmp_path, capsys):
+    unit_dir = tmp_path / 'system'
+    unit_dir.mkdir()
+    unit_path = unit_dir / 'firewatcher.service'
+    unit_path.write_text(OLD_UNIT)
+    with open(fw.DEFAULT_CONFIG_PATH, 'w') as config:
+        config.write('[watch]\npatterns = %s\n' % (tmp_path / 'p.d'))
+    # running, but not enabled: the enable this run did is undone
+    systemctl = Systemctl(str(unit_path), lambda cmd: 6 if 'restart' in cmd else 1 if 'is-enabled' in cmd else 0)
+    rc = fw.install_service(parse_cli(['--install-service', '-t', '15']), systemd_available=True,
+                            unit_dir=str(unit_dir), executable='/bin/fw', systemctl=systemctl)
+    assert rc == 6
+    assert systemctl.verbs() == ['daemon-reload', 'is-enabled', 'is-active', 'enable', 'restart', 'disable', 'daemon-reload']
+    assert unit_path.read_text() == OLD_UNIT
+    with open(fw.DEFAULT_CONFIG_PATH) as config:
+        assert config.read() == '[watch]\npatterns = %s\n' % (tmp_path / 'p.d')
+    assert 'systemctl restart failed (exit 6)' in capsys.readouterr().err
+
+
+def test_no_enable_says_a_running_unit_needs_a_restart(tmp_path, capsys):
+    unit_dir = tmp_path / 'system'
+    unit_dir.mkdir()
+    for there in (False, True):  # the unit is there for the second install
+        if there:
+            (unit_dir / 'firewatcher.service').write_text(OLD_UNIT)
+        systemctl = Systemctl(str(unit_dir / 'firewatcher.service'))
+        assert fw.install_service(parse_cli(['--install-service', '--no-enable', str(tmp_path / 'p.d')]),
+                                  systemd_available=True, unit_dir=str(unit_dir), executable='/bin/fw',
+                                  systemctl=systemctl) == 0
+        assert systemctl.verbs() == ['daemon-reload']
+        assert ('keeps its old settings until it restarts: systemctl restart -- firewatcher.service'
+                in capsys.readouterr().out) == there
 
 
 def test_a_failed_systemctl_step_keeps_a_config_and_unit_that_were_there(tmp_path, capsys):

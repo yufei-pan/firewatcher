@@ -3041,13 +3041,25 @@ def install_service(args, systemd_available=None, unit_dir=None, systemctl=None,
 		return failed(f"systemctl daemon-reload failed (exit {reload.returncode})", reload.returncode)
 	loaded = True
 	if resolved.no_enable:
+		if existed:
+			print(f"A running {unit_name} keeps its old settings until it restarts: systemctl restart -- {unit_name}")
 		return 0
+	was_active = False
 	if existed:
 		was_enabled = getattr(_run_systemctl(systemctl, 'is-enabled', '--quiet', '--', unit_name), 'returncode', 0) == 0
+		was_active = getattr(_run_systemctl(systemctl, 'is-active', '--quiet', '--', unit_name), 'returncode', 0) == 0
 	# '--': a name starting with '-' is a name, not an option.
 	enable = _run_systemctl(systemctl, 'enable', '--now', '--', unit_name)
 	if getattr(enable, 'returncode', 0):
 		return failed(f"systemctl enable --now failed (exit {enable.returncode})", enable.returncode, enabled=True)
+	if was_active:
+		# enable --now starts a unit that is stopped and leaves a running one alone, with the command line and settings
+		# it started with: the topic of a 1.73 unit stays in its process list until it restarts
+		restart = _run_systemctl(systemctl, 'restart', '--', unit_name)
+		if getattr(restart, 'returncode', 0):
+			return failed(f"systemctl restart failed (exit {restart.returncode})", restart.returncode, enabled=True)
+		print(f"Enabled and restarted {unit_name}, which was running")
+		return 0
 	print(f"Enabled and started {unit_name}")
 	return 0
 
