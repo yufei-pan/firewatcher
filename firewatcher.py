@@ -663,7 +663,7 @@ def load_patterns(pattern_files):
 		if not pattern_file:  # an empty name is no file: the config's reader drops one, so it is not a missing file to report
 			continue
 		if not os.path.exists(pattern_file):
-			if pattern_file.endswith(os.sep) and os.path.isfile(pattern_file.rstrip(os.sep)):
+			if os.path.isfile(pattern_file.rstrip(os.sep)):
 				# a slash names a folder, which os.path.exists does not see a file as
 				print(f"Pattern file {pattern_file} is a file, not a folder: drop the trailing slash")
 			else:
@@ -1411,8 +1411,8 @@ def replace_file(path, data, mode=None, new_mode=None):
 		with os.fdopen(fd, 'wb') as fh:
 			made = os.fstat(fh.fileno())
 			# Owner and mode are set only where the new file differs from the old one: a mount that refuses a chown or a
-			# chmod (NFS with root_squash, CIFS) takes the owner and mode the file already has, and 1.74 wrote in place
-			# without either.
+			# chmod (NFS with root_squash, CIFS) takes the owner and mode the file already has. 1.74 wrote the unit in
+			# place with neither, and set both on every config it renamed over.
 			if old is not None and (made.st_uid, made.st_gid) != (old.st_uid, old.st_gid):
 				# chown first: it can clear the mode's set-id bits
 				os.fchown(fh.fileno(), old.st_uid, old.st_gid)
@@ -3155,10 +3155,10 @@ def install_service(args, systemd_available=None, unit_dir=None, systemctl=None,
 			wrote = True
 	except OSError as exc:
 		if exc.errno == errno.EBUSY:
-			# the other ending's "run the same command again" is one that a rerun never meets here: the unit stays as it is
+			# a rerun meets the same EBUSY until the unit holds the text, so the text goes in by hand first: the rerun then
+			# writes no unit and goes on to the systemctl steps, as --no-enable and a running service decide them
 			remedy = (f"{config_path} holds the settings. A file mounted on its own cannot be replaced: put the text "
-					  f"--print-unit prints (with the same flags) into it by hand, then run: systemctl daemon-reload, "
-					  f"systemctl enable --now -- {name}, and systemctl restart -- {name} if it runs")
+					  f"--print-unit prints (with the same flags) into it by hand, then run the same command again")
 		else:
 			remedy = f"{config_path} holds the settings: run the same command again once the unit can be written"
 		print(f"cannot write unit {unit_path}: {exc}; {remedy}", file=sys.stderr)

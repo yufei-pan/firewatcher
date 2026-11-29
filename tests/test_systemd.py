@@ -555,8 +555,7 @@ def test_a_unit_mounted_on_its_own_stops_the_install_with_a_remedy_and_the_same_
         err = capsys.readouterr().err
         assert err.count('\n') == 1 and err.startswith('cannot write unit %s: [Errno 16] Device or resource busy' % unit)
         assert err.endswith('; %s holds the settings. A file mounted on its own cannot be replaced: put the text --print-unit '
-                            'prints (with the same flags) into it by hand, then run: systemctl daemon-reload, systemctl '
-                            'enable --now -- firewatcher.service, and systemctl restart -- firewatcher.service if it runs\n'
+                            'prints (with the same flags) into it by hand, then run the same command again\n'
                             % conf) and 'secret-topic' not in err
         # by hand: the text --print-unit prints, put into the file where it is mounted
         assert fw.main(['--print-unit', '--config', str(conf)] + argv) == 0
@@ -1146,13 +1145,15 @@ def test_a_config_path_that_is_a_dangling_link_is_not_written_through(tmp_path, 
 @pytest.mark.skipif(not hasattr(os, 'geteuid') or os.geteuid() != 0,
                     reason="giving a file to another user takes root; as any other user the config is the user's own, "
                            'which a replacement that took the installer\'s owner keeps too, so the test would pass without checking it')
-def test_the_replaced_config_keeps_its_owner(tmp_path):
+@pytest.mark.parametrize('owner', [(4321, 8765), (0, 8765), (4321, 0)], ids=['user-and-group', 'group-only', 'user-only'])
+def test_the_replaced_config_keeps_its_owner(tmp_path, owner):
+    # the new file is made by root: where only the group, or only the user, differs from the old file's, that one is set
     conf = tmp_path / 'fw.conf'
     conf.write_text('[watch]\npatterns = ' + P + '\n')
-    os.chown(str(conf), 4321, 8765)
+    os.chown(str(conf), *owner)
     assert install_over(conf, ['-t', '5'], tmp_path / 'units')[0] == 0
     after = os.stat(str(conf))
-    assert (after.st_uid, after.st_gid) == (4321, 8765) and conf.read_text().endswith('capture_time = 5\n')
+    assert (after.st_uid, after.st_gid) == owner and conf.read_text().endswith('capture_time = 5\n')
 
 
 def test_a_config_that_cannot_be_written_is_left_whole_and_nothing_else_is_written(tmp_path, capsys):
@@ -2457,16 +2458,40 @@ def test_a_new_unit_is_0644_whatever_the_umask_and_one_that_was_there_keeps_its_
     assert unit.read_text() == text and unit.stat().st_mode & 0o7777 == 0o600 and unit.stat().st_ino != inode
 
 
-def test_a_unit_that_cannot_be_read_is_replaced_not_taken_for_current(tmp_path):
-    # what it holds is not known, and a rename needs no read access to the file it replaces
+def test_a_unit_that_holds_the_text_and_one_more_line_is_replaced(tmp_path):
+    # only a unit that holds exactly the text is current: a line added by hand is not kept (1.74 wrote the unit every time)
+    unit_dir = tmp_path / 'system'
+    unit = unit_dir / 'firewatcher.service'
+    argv = ['--install-service', '--no-enable', P]
+    assert fw.install_service(parse_cli(argv), systemd_available=True, unit_dir=str(unit_dir), systemctl=ok_systemctl,
+                              executable='/bin/sh') == 0
+    text = unit.read_text()
+    unit.write_text(text + 'Environment=BY_HAND=1\n')
+    assert fw.install_service(parse_cli(argv), systemd_available=True, unit_dir=str(unit_dir), systemctl=ok_systemctl,
+                              executable='/bin/sh') == 0
+    assert unit.read_text() == text
+
+
+def test_a_unit_that_cannot_be_read_is_replaced_not_taken_for_current(tmp_path, monkeypatch):
+    # what it holds is not known, and a rename needs no read access to the file it replaces. The read is refused here
+    # for whoever runs the tests: as root a mode of 0 still reads
     unit_dir = tmp_path / 'system'
     unit_dir.mkdir()
     unit = unit_dir / 'firewatcher.service'
     unit.write_text(OLD_UNIT)
-    os.chmod(str(unit), 0)
+    real_open = open
+    refused = []
+
+    def refused_for_the_unit(path, *args, **kwargs):
+        if str(path) == str(unit):
+            refused.append(path)
+            raise PermissionError(errno.EACCES, 'Permission denied', str(path))
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(fw, 'open', refused_for_the_unit, raising=False)
     assert fw.install_service(parse_cli(['--install-service', '--no-enable', P]), systemd_available=True,
                               unit_dir=str(unit_dir), systemctl=ok_systemctl, executable='/bin/sh') == 0
-    os.chmod(str(unit), 0o600)
+    assert refused == [str(unit)]
     assert unit.read_text() != OLD_UNIT and unit.read_text().startswith('[Unit]')
 
 
@@ -2483,7 +2508,8 @@ def test_an_owner_or_mode_that_cannot_be_set_stops_that_write_and_leaves_the_old
     unit.write_text(OLD_UNIT)
     conf = tmp_path / 'fw.conf'
     conf.write_text('[watch]\npatterns = ' + P + '\n')
-    # the new file is made 0600: only the file under test has another mode, so that only it needs the chmod
+    # the new file is made 0600: the config is 0600 too when the unit is under test, so that the unit's write is the one that
+    # needs the chmod (with the config under test the unit's write is not reached: the config's stops the install first)
     os.chmod(str(unit), 0o644)
     os.chmod(str(conf), 0o644 if which == 'config' else 0o600)
     before = {'config': stamp(conf), 'unit': stamp(unit)}
