@@ -893,6 +893,26 @@ def test_a_failed_step_after_the_config_was_written_puts_it_back_as_it_was(tmp_p
     assert os.listdir(str(tmp_path / 'etc')) == ['fw.conf']
 
 
+def test_a_config_that_cannot_be_put_back_is_said(tmp_path, capsys, monkeypatch):
+    conf = tmp_path / 'fw.conf'
+    conf.write_text('[watch]\npatterns = p.txt\n')
+    real_replace = fw.replace_config_file
+    calls = []
+
+    def replace(path, data):
+        calls.append(path)
+        if len(calls) > 1:
+            raise PermissionError(errno.EACCES, 'Permission denied', path)
+        return real_replace(path, data)
+
+    monkeypatch.setattr(fw, 'replace_config_file', replace)
+    systemctl = Systemctl(str(tmp_path / 'units' / 'firewatcher.service'), lambda cmd: 3 if 'daemon-reload' in cmd else 0)
+    rc, _unit = install_over(conf, ['-t', '5'], tmp_path / 'units', systemctl=systemctl)
+    assert rc == 3 and len(calls) == 2
+    err = capsys.readouterr().err
+    assert 'cannot put back %s' % conf in err and 'Traceback' not in err
+
+
 def test_a_config_with_windows_line_ends_takes_the_settings(tmp_path):
     conf = tmp_path / 'fw.conf'
     conf.write_bytes(b'[watch]\r\npatterns = p.txt\r\n')
