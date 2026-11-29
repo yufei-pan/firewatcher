@@ -786,6 +786,34 @@ def test_a_key_given_replaces_its_line_in_place_with_its_continuation_lines(tmp_
     assert (resolved.pattern_file, resolved.log_file, resolved.llm_notes) == (['/x', '/y'], '/l', 'new note')
 
 
+def test_a_key_added_to_an_indented_section_is_indented_like_its_keys(tmp_path):
+    # at column 0, the indented header after it would be read as part of its value
+    conf = tmp_path / 'fw.conf'
+    conf.write_text('  [watch]\n  capture_time = 1\n  [llm]\n  model = m\n')
+    rc, unit = install_over(conf, ['/a', '/b'], tmp_path / 'units')
+    assert rc == 0
+    assert conf.read_text() == '  [watch]\n  capture_time = 1\n  patterns = /a\n  \t/b\n  [llm]\n  model = m\n'
+    resolved = service_settings(unit)
+    assert (resolved.pattern_file, resolved.capture_time, resolved.llm_model) == (['/a', '/b'], 1, 'm')
+
+
+def test_a_key_added_after_a_list_goes_after_the_list_s_continuation_lines(tmp_path):
+    conf = tmp_path / 'fw.conf'
+    conf.write_text('[watch]\npatterns = /a\n\t/b\n\n[llm]\nenabled = false\n')
+    rc, unit = install_over(conf, ['-t', '5'], tmp_path / 'units')
+    assert rc == 0 and conf.read_text() == '[watch]\npatterns = /a\n\t/b\ncapture_time = 5\n\n[llm]\nenabled = false\n'
+    assert service_settings(unit).pattern_file == ['/a', '/b']
+
+
+def test_a_number_goes_into_the_config_as_the_unit_gave_it(tmp_path):
+    # '%g', as 1.73's ExecStart and a new config write it
+    conf = tmp_path / 'fw.conf'
+    conf.write_text('[watch]\npatterns = p.txt\n')
+    rc, unit = install_over(conf, ['--min-free-percent', '1.2345678'], tmp_path / 'units')
+    assert rc == 0 and conf.read_text() == '[watch]\npatterns = p.txt\nmin_free_percent = 1.23457\n'
+    assert service_settings(unit).min_free_percent == 1.23457
+
+
 @pytest.mark.parametrize('before, after', [
     ('[llm]\nnote = old\n', '[llm]\nnote = \n'),
     ('[llm]\nnotes =\nnote = old\n', '[llm]\nnotes = \nnote = \n'),
@@ -877,6 +905,7 @@ def test_a_config_with_windows_line_ends_takes_the_settings(tmp_path):
     (['-o', '/srv/a\nb'], 'watch.output_folder'),
     (['-o', '/srv/out '], 'watch.output_folder'),
     (['/etc/a,b.txt'], 'watch.patterns'),
+    (['/etc/a.txt', '/etc/b\nc.txt'], 'watch.patterns'),
     (['/etc/a.d', '#b.txt'], 'watch.patterns'),
     (['--always-notify', ';x'], None),
     (['--always-notify', '/a', '--always-notify', ';x'], 'notify.always_notify'),
