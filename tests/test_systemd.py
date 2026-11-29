@@ -385,7 +385,8 @@ def test_a_restart_that_fails_and_a_start_that_fails_too_says_the_service_is_sto
                             unit_dir=str(unit_dir), executable='/bin/sh', systemctl=systemctl)
     assert rc == 6 and systemctl.verbs()[-1] == 'start'
     err = capsys.readouterr().err
-    assert 'firewatcher.service is stopped' in err and 'start it with: systemctl start -- firewatcher.service' in err
+    assert 'firewatcher.service is stopped' in err
+    assert 'start it with: systemctl reset-failed -- firewatcher.service, then systemctl start -- firewatcher.service' in err
     assert 'again' not in err
 
 
@@ -1765,9 +1766,11 @@ def test_requires_mounts_for_empty_path_is_dropped():
 def test_requires_mounts_for_strips_a_space_at_either_end_as_every_other_path_is(tmp_path, monkeypatch):
     # 1.73 read ' /mnt/nas' as a relative path, '<current directory>/ /mnt/nas', a mount the unit then waited for in vain
     monkeypatch.chdir(tmp_path)
-    assert _mounts_line(' /mnt/nas', '/mnt/logs ', '\t/mnt/a b\t') == [
-        'RequiresMountsFor=/mnt/nas', 'RequiresMountsFor=/mnt/logs', 'RequiresMountsFor="/mnt/a b"']
-    assert _mounts_line('  ', '\t') == []
+    # a newline at either end goes too, as any whitespace does (the help says so); one inside the path is refused
+    assert _mounts_line(' /mnt/nas', '/mnt/logs ', '\t/mnt/a b\t', '/mnt/c\n', '\n/mnt/d') == [
+        'RequiresMountsFor=/mnt/nas', 'RequiresMountsFor=/mnt/logs', 'RequiresMountsFor="/mnt/a b"',
+        'RequiresMountsFor=/mnt/c', 'RequiresMountsFor=/mnt/d']
+    assert _mounts_line('  ', '\t', '\n') == []
 
 
 @pytest.mark.parametrize('path', ['/mnt/a\nb', '/mnt/a\rb', 'rel\nx'])

@@ -58,3 +58,27 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Approved: chief's decision C224, 2026-11-24 (the user made the chief session their desk on 2026-11-14 and let it
   decide where it judges they would pick the option nine times in ten; not the user's words, and the user may
   reverse it): "(a) known limitation" with one README line. The user did not ask for it; 1.69's reviews found it.
+
+### After a failed `systemctl` step, `--install-service` puts the config back as it was
+- Kind: deferred (1.75)
+- What the operator sees: when `daemon-reload`, `enable --now` or the restart fails (a unit or a service it needs that
+  fails), the install undoes what it did: the unit and the config it changed go back to their old text and mode, a
+  unit it created is removed, and a service the restart stopped is started again. The settings the operator gave are
+  therefore not in the config afterwards; the same command, run again, writes them again. Where the put-back itself
+  fails (a full disk, a file that became immutable), a line says `cannot put back ...` and the config keeps the new
+  settings while the unit is the old one.
+- Why: 1.69 added the undo because a rerun read what a failed step had left (a config there made the rerun put the
+  flags on the unit's `ExecStart`). The undo carries state through the install's steps (what it created, whether the
+  config changed and from which mode, whether the unit was enabled and loaded, whether a restart stopped the
+  service), and the findings of two rounds of 1.74's reviews came from that state: the mode a put-back writes, a
+  put-back that rewrote the same bytes, the undo of a restart. Since 1.74 writes the settings into the config and
+  its rewrite is idempotent, the put-back of the config is not needed for the reason it was added.
+- Plan (1.75): a fresh design, by an agent that reads the user's words, the findings of all rounds and the code:
+  leave the validated new config in place after a failed `systemctl` step and say so (the same command again writes
+  nothing new); write the unit by rename, as the config is written; undo only by starting what a failed restart
+  stopped. That drops `changed_config`, the old and the put-back mode, the secret flag of the old text, the put-back's
+  rename and its failure line, and it reverses part of 1.69's undo and of its lessons entry. A test that makes
+  `os.fchown` fail (the replaced config keeps its owner; no test makes that call fail now).
+- Revisit when: 1.75, started right after 1.74 is released.
+- Noted: 2026-11-28, 1.74's second re-review (the step back of RULES.md, "Step back when findings repeat"); a deferral,
+  not asked.

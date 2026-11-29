@@ -3101,8 +3101,9 @@ def install_service(args, systemd_available=None, unit_dir=None, systemctl=None,
 			# a restart is a stop and a start: the service this run found running is stopped now, as the old files are back
 			start = _run_systemctl(systemctl, 'start', '--', unit_name)
 			if getattr(start, 'returncode', 0):
-				print(f"{unit_name} is stopped (systemctl start exited {start.returncode}): start it with: systemctl start -- {unit_name}",
-					  file=sys.stderr)
+				# reset-failed first: systemd refuses a start for a few seconds after too many (its start limit)
+				print(f"{unit_name} is stopped (systemctl start exited {start.returncode}): start it with: "
+					  f"systemctl reset-failed -- {unit_name}, then systemctl start -- {unit_name}", file=sys.stderr)
 			else:
 				print(f"Started {unit_name} again, with the files that were there", file=sys.stderr)
 		return returncode
@@ -3216,7 +3217,7 @@ def build_parser():
 	svc.add_argument('--print-unit', action='store_true', help='Print the systemd unit that --install-service would write, then exit. Works without systemd.')
 	svc.add_argument('--uninstall-service', action='store_true', help='Disable and remove the systemd unit. Warns and exits if systemd is not available.')
 	parser.add_argument('--unit-name', type=str, default=DEFAULT_UNIT_NAME, help='systemd unit name (default: firewatcher).')
-	parser.add_argument('--requires-mounts-for', action='append', default=[], metavar='PATH', help='Add RequiresMountsFor= to the unit (repeatable). Use when -o is on NFS or another remote filesystem. The path is made absolute and normalized (symlinks are not followed); one with a newline or not in UTF-8 is refused.')
+	parser.add_argument('--requires-mounts-for', action='append', default=[], metavar='PATH', help='Add RequiresMountsFor= to the unit (repeatable). Use when -o is on NFS or another remote filesystem. The path is made absolute and normalized (symlinks are not followed), with any space or newline at either end dropped; one with a newline inside it or not in UTF-8 is refused.')
 	parser.add_argument('--no-enable', action='store_true', help='With --install-service, write the settings into the config and the unit, and daemon-reload, but do not enable, start or restart it.')
 
 	parser.add_argument('--config', default=None, help='INI config file. Default: /etc/firewatcher/firewatcher.conf when that file exists. An explicit path must exist. CLI flags override the file.')
