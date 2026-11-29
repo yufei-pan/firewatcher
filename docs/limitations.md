@@ -73,12 +73,11 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   service), and the findings of two rounds of 1.74's reviews came from that state: the mode a put-back writes, a
   put-back that rewrote the same bytes, the undo of a restart. Since 1.74 writes the settings into the config and
   its rewrite is idempotent, the put-back of the config is not needed for the reason it was added.
-- Plan (1.75): a fresh design, by an agent that reads the user's words, the findings of all rounds and the code:
-  leave the validated new config in place after a failed `systemctl` step and say so (the same command again writes
+- Plan (1.75): a fresh design, from the goal and the findings of all rounds, not another patch on these steps: leave
+  the validated new config in place after a failed `systemctl` step and say so (the same command again writes
   nothing new); write the unit by rename, as the config is written; undo only by starting what a failed restart
   stopped. That drops `changed_config`, the old and the put-back mode, the secret flag of the old text, the put-back's
   rename and its failure line, and it reverses part of 1.69's undo and of its lessons entry. A test that makes
   `os.fchown` fail (the replaced config keeps its owner; no test makes that call fail now).
 - Revisit when: 1.75, started right after 1.74 is released.
-- Noted: 2026-11-28, 1.74's second re-review (the step back of RULES.md, "Step back when findings repeat"); a deferral,
-  not asked.
+- Noted: 2026-11-28, the review of 1.74's second fix round; a deferral, not asked.
