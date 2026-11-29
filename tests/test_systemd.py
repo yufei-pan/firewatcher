@@ -1431,7 +1431,7 @@ def test_a_failed_step_puts_back_a_config_whose_secret_the_install_cleared_witho
 def test_a_config_whose_mode_cannot_be_changed_is_said_in_one_line_and_the_install_goes_on(tmp_path, capsys, monkeypatch, flags):
     # a read-only mount, an immutable file, a root_squash share: the settings given (none, or the config's own) have
     # nothing to write, and stopping would protect nothing: 1.73 went on
-    conf = tmp_path / 'fw.conf'
+    conf = tmp_path / 'my fw.conf'  # the remedy is a command line: its path is quoted
     text = '[watch]\npatterns = p.txt\n[notify]\nntfy_url = https://ntfy.example/old-topic\n'
     conf.write_text(text)
     os.chmod(str(conf), 0o644)
@@ -1442,7 +1442,7 @@ def test_a_config_whose_mode_cannot_be_changed_is_said_in_one_line_and_the_insta
 
     monkeypatch.setattr(fw.os, 'chmod', refused)
     rc, unit = install_over(conf, flags, tmp_path / 'units')
-    assert rc == 0 and unit is not None and exec_start_line(unit).endswith('--config %s' % conf)
+    assert rc == 0 and unit is not None and exec_start_words(unit)[1:] == ['--config', str(conf)]
     assert 'old-topic' not in unit
     captured = capsys.readouterr()
     assert captured.err.count('\n') == 1
@@ -1452,6 +1452,15 @@ def test_a_config_whose_mode_cannot_be_changed_is_said_in_one_line_and_the_insta
     assert 'old-topic' not in captured.out + captured.err
     # the config is as it was, and was not put back by a later step (nothing was changed)
     assert conf.read_text() == text and os.stat(str(conf)).st_mode == stamp.st_mode
+
+
+def test_an_install_that_names_no_unit_folder_or_systemctl_reaches_neither_the_hosts(tmp_path):
+    # the isolation in conftest: the unit goes into the test's folder, and the real systemctl is not run (the guard fails
+    # the call that would run it, after the unit was written)
+    args = parse_cli(['--install-service', str(tmp_path / 'p.d')])
+    with pytest.raises(AssertionError, match='real systemctl'):
+        fw.install_service(args, systemd_available=True, executable='/bin/fw')
+    assert (tmp_path / 'system' / 'firewatcher.service').is_file()
 
 
 def test_a_config_whose_mode_cannot_be_changed_is_still_a_failure_where_settings_were_to_be_written(tmp_path, capsys, monkeypatch):
