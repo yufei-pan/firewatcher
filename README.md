@@ -245,7 +245,7 @@ Lines firewatcher writes back to the journal are a single physical line containi
 - `--print-unit` given setting flags prints a unit without them, and says on stderr that `--install-service` would write the settings into the config.
 - `--install-service` refuses (exit 2, nothing written) a setting given as a flag whose value the config cannot hold as given: a newline, or in a list of paths a comma, or after the first a path that starts with `#` or `;`. 1.73 wrote a new config without the newline or with a pattern path split at a comma, so the service read another path. A space at either end of a path or text is dropped, as 1.73 wrote it.
 - A config file that is not UTF-8 stops firewatcher with a message (exit 2); 1.73 stopped with a traceback.
-- A section header with text after it is the section on every Python. Python 3.10 and later read `[notify] # see [docs]`, with a `]` later in the line, as a section named `notify] # see [docs`, so its settings did not apply there; they do now. Look at such a line in a config you wrote by hand.
+- A section header with text after it is the section on every Python. Python 3.10 and later read `[notify] # see [docs]`, with a `]` later in the line, as a section named `notify] # see [docs`, so its settings did not apply there (with `enabled = true` under it, notifications stayed off); they do now. Look at such a line in a config you wrote by hand.
 
 ## Upgrading to 1.71 from 1.70
 
