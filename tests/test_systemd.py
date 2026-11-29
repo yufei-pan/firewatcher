@@ -1243,7 +1243,7 @@ def test_a_value_the_config_cannot_hold_is_refused_before_anything_is_written(tm
         assert conf.read_text() == before
     assert key in err and 'Nothing was written' in err and 'private-topic' not in err and 'Traceback' not in err
     # the message gives both causes: the value, and a layout in which a line takes in the next
-    assert 'newline' in err and 'indented' in err and '# or ;' in err and 'set them in it by hand' in err
+    assert 'newline' in err and 'indented' in err and 'after the first, start with # or ;' in err and 'set them in it by hand' in err
 
 
 @pytest.mark.parametrize('config_there', [True, False])
