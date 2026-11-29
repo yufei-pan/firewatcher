@@ -1,7 +1,9 @@
+import contextlib
 import errno
 import os
 import shlex
 import stat
+import subprocess
 
 import pytest
 
@@ -260,6 +262,13 @@ def stamp(path):
         return info.st_ino, info.st_mtime_ns, info.st_mode, handle.read()
 
 
+def aged_stamp(path):
+    """stamp(path) after the file's mtime is set to a long gone time, so that a rewrite of it shows in the mtime whatever
+    tick of the clock it falls in (on a coarse clock two writes in one tick have the same mtime)."""
+    os.utime(str(path), ns=(10 ** 9, 10 ** 9))
+    return stamp(path)
+
+
 @pytest.mark.parametrize('failing', ['daemon-reload', 'enable'])
 def test_a_failed_step_of_a_new_install_leaves_the_config_and_unit_and_the_same_command_writes_nothing_new(tmp_path, capsys,
                                                                                                          failing):
@@ -279,11 +288,12 @@ def test_a_failed_step_of_a_new_install_leaves_the_config_and_unit_and_the_same_
     assert 'run the same command again' in err and 'private-topic' not in err
     assert os.listdir(str(unit_dir)) == ['firewatcher.service']
     assert exec_start_line(unit.read_text()) == 'ExecStart=/bin/sh --config %s' % fw.DEFAULT_CONFIG_PATH
-    config, text = stamp(fw.DEFAULT_CONFIG_PATH), unit.read_text()
+    config, written = aged_stamp(fw.DEFAULT_CONFIG_PATH), aged_stamp(unit)
     assert config[2] & 0o777 == 0o600 and b'private-topic' in config[3] and b'capture_time = 120' in config[3]
     assert fw.install_service(parse_cli(argv), systemd_available=True, unit_dir=str(unit_dir), systemctl=ok_systemctl,
                               executable='/bin/sh') == 0
-    assert stamp(fw.DEFAULT_CONFIG_PATH) == config and unit.read_text() == text
+    # neither file is written again: one that holds the text is left as it is (inode, time, mode and bytes)
+    assert stamp(fw.DEFAULT_CONFIG_PATH) == config and stamp(unit) == written
 
 
 OLD_UNIT = '[Service]\nExecStart=/bin/sh -t 60 --ntfy-url https://ntfy.example/old /etc/old.d\n'
@@ -291,8 +301,9 @@ OLD_UNIT = '[Service]\nExecStart=/bin/sh -t 60 --ntfy-url https://ntfy.example/o
 
 @pytest.mark.parametrize('running', [True, False])
 def test_a_failed_enable_over_a_unit_leaves_the_new_files_and_says_whether_the_old_service_runs(tmp_path, capsys, running):
-    # enable --now starts a unit that runs no second time, so a failure there (a mount the new unit needs that cannot be
-    # made) leaves its process running with the settings it started with. 1.74 put the old unit and config back.
+    # enable --now starts a unit that is stopped and leaves a running one alone, so a failure there (a mount the new unit
+    # needs that cannot be made) leaves its process running with the settings it started with. 1.74 put the old unit and
+    # config back.
     unit_dir = tmp_path / 'system'
     unit_dir.mkdir()
     unit = unit_dir / 'firewatcher.service'
@@ -489,31 +500,75 @@ def test_a_config_that_fills_the_disk_leaves_no_partial_config(tmp_path, capsys)
     assert 'cannot write config' in capsys.readouterr().err
 
 
-def test_a_unit_mounted_on_its_own_is_not_written_and_the_line_says_the_config_holds_the_settings(tmp_path, capsys, monkeypatch):
+@contextlib.contextmanager
+def mounted_alone(monkeypatch, tmp_path, unit, really):
+    """The file at unit, holding OLD_UNIT, mounted on its own as a container's bind mount of one file is: rename(2) over it
+    gives EBUSY. Really bind-mounted where this process can mount (it takes root and CAP_SYS_ADMIN, which a container has
+    with --cap-add SYS_ADMIN), else rename over it is made to give the error."""
+    if not really:
+        unit.write_text(OLD_UNIT)
+        real_replace = os.replace
+
+        def replace(src, dst):
+            if dst == str(unit):
+                raise OSError(errno.EBUSY, 'Device or resource busy', src, dst)
+            return real_replace(src, dst)
+
+        monkeypatch.setattr(fw.os, 'replace', replace)
+        yield
+        return
+    source = tmp_path / 'mounted.service'
+    source.write_text(OLD_UNIT)
+    unit.write_text('')  # the mount point is a file
+    try:
+        mount = subprocess.run(['mount', '--bind', str(source), str(unit)], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    except OSError as exc:
+        pytest.skip('no mount command here: %s' % exc)
+    if mount.returncode:
+        pytest.skip('this process cannot bind-mount a file: %s' % mount.stderr.decode('utf-8', 'replace').strip())
+    try:
+        yield
+    finally:
+        subprocess.run(['umount', str(unit)], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+
+@pytest.mark.parametrize('really', [False, True], ids=['rename-gives-EBUSY', 'bind-mount'])
+def test_a_unit_mounted_on_its_own_stops_the_install_with_a_remedy_and_the_same_command_finishes_after_it(
+        tmp_path, capsys, monkeypatch, really):
     # a unit file bind-mounted alone into a container: rename(2) over it gives EBUSY. The config, written first, keeps the
-    # settings given (docs/limitations.md: such a unit is written by hand); the old unit is whole, nothing is beside it.
+    # settings given; the old unit is whole, nothing is beside it. The line names what to do by hand, and once the unit
+    # holds the text by hand, the same command goes on to the systemctl steps (1.75 as built wrote the unit every time, and
+    # so ended in the same error however the unit was made right).
+    monkeypatch.setattr(fw, 'resolve_executable', lambda: '/bin/sh')
     unit_dir = tmp_path / 'units'
     unit_dir.mkdir()
     unit = unit_dir / 'firewatcher.service'
-    unit.write_text(OLD_UNIT)
-    old = stamp(unit)
     conf = tmp_path / 'fw.conf'
     conf.write_text('[watch]\npatterns = ' + P + '\n')
-    real_replace = os.replace
-
-    def replace(src, dst):
-        if dst == str(unit):
-            raise OSError(errno.EBUSY, 'Device or resource busy', src, dst)
-        return real_replace(src, dst)
-
-    monkeypatch.setattr(fw.os, 'replace', replace)
-    systemctl = Systemctl(str(unit))
-    rc, _text = install_over(conf, ['--ntfy-url', 'https://ntfy.example/secret-topic'], unit_dir, systemctl=systemctl)
-    assert rc == 1 and systemctl.calls == [] and stamp(unit) == old and os.listdir(str(unit_dir)) == ['firewatcher.service']
-    assert 'secret-topic' in conf.read_text() and conf.stat().st_mode & 0o777 == 0o600
-    err = capsys.readouterr().err
-    assert err.count('\n') == 1 and err.startswith('cannot write unit %s: ' % unit) and 'Device or resource busy' in err
-    assert '; %s holds the settings: run the same command again' % conf in err and 'secret-topic' not in err
+    argv = ['--ntfy-url', 'https://ntfy.example/secret-topic']
+    with mounted_alone(monkeypatch, tmp_path, unit, really):
+        old = stamp(unit)
+        systemctl = Systemctl(str(unit))
+        rc, _text = install_over(conf, argv, unit_dir, systemctl=systemctl)
+        assert rc == 1 and systemctl.calls == [] and stamp(unit) == old and os.listdir(str(unit_dir)) == ['firewatcher.service']
+        assert 'secret-topic' in conf.read_text() and conf.stat().st_mode & 0o777 == 0o600
+        err = capsys.readouterr().err
+        assert err.count('\n') == 1 and err.startswith('cannot write unit %s: [Errno 16] Device or resource busy' % unit)
+        assert err.endswith('; %s holds the settings. A file mounted on its own cannot be replaced: put the text --print-unit '
+                            'prints (with the same flags) into it by hand, then run: systemctl daemon-reload, systemctl '
+                            'enable --now -- firewatcher.service, and systemctl restart -- firewatcher.service if it runs\n'
+                            % conf) and 'secret-topic' not in err
+        # by hand: the text --print-unit prints, put into the file where it is mounted
+        assert fw.main(['--print-unit', '--config', str(conf)] + argv) == 0
+        printed = capsys.readouterr().out
+        unit.write_text(printed)
+        config = aged_stamp(conf)
+        systemctl = Systemctl(str(unit))
+        rc, text = install_over(conf, argv, unit_dir, systemctl=systemctl)
+        assert rc == 0 and text == printed
+        assert systemctl.verbs() == ['daemon-reload', 'is-active', 'enable', 'restart'] and stamp(conf) == config
+        captured = capsys.readouterr()
+        assert captured.err == '' and 'Wrote %s' % unit not in captured.out and 'Enabled and restarted' in captured.out
 
 
 def test_a_unit_folder_that_cannot_be_made_leaves_the_new_config_and_the_same_command_finishes_the_install(tmp_path, capsys):
@@ -525,7 +580,7 @@ def test_a_unit_folder_that_cannot_be_made_leaves_the_new_config_and_the_same_co
     assert rc == 1
     err = capsys.readouterr().err
     assert err.startswith('cannot write unit %s: ' % (blocker / 'firewatcher.service')) and 'Traceback' not in err
-    config = stamp(fw.DEFAULT_CONFIG_PATH)
+    config = aged_stamp(fw.DEFAULT_CONFIG_PATH)
     assert b'capture_time = 45' in config[3] and config[2] & 0o777 == 0o600
     blocker.unlink()
     assert fw.install_service(parse_cli(argv), systemd_available=True, unit_dir=str(blocker), systemctl=ok_systemctl,
@@ -924,7 +979,7 @@ def test_a_note_given_goes_over_the_spelling_the_config_uses(tmp_path):
     assert service_settings(unit).llm_notes == '-noisy'
 
 
-def test_an_install_keeps_the_config_mode_and_owner_and_a_symlink(tmp_path, monkeypatch):
+def test_an_install_keeps_the_config_mode_and_owner_and_a_symlink(tmp_path):
     etc = tmp_path / 'etc'
     etc.mkdir()
     target = etc / 'real.conf'
@@ -932,18 +987,16 @@ def test_an_install_keeps_the_config_mode_and_owner_and_a_symlink(tmp_path, monk
     os.chmod(str(target), 0o640)
     link = etc / 'fw.conf'
     link.symlink_to(target)
-    owners = []
-    real_fchown = os.fchown
-    monkeypatch.setattr(fw.os, 'fchown', lambda fd, uid, gid: owners.append((uid, gid)) or real_fchown(fd, uid, gid))
+    before = os.stat(str(target))
     rc, _unit = install_over(link, ['-t', '5'], tmp_path / 'units')
     assert rc == 0
     assert os.path.islink(str(link)) and target.read_text() == '[watch]\npatterns = ' + P + '\ncapture_time = 5\n'
-    assert os.stat(str(target)).st_mode & 0o7777 == 0o640
-    assert owners == [(os.stat(str(target)).st_uid, os.stat(str(target)).st_gid)]
-    assert sorted(os.listdir(str(etc))) == ['fw.conf', 'real.conf']
+    after = os.stat(str(target))
+    assert after.st_mode & 0o7777 == 0o640 and (after.st_uid, after.st_gid) == (before.st_uid, before.st_gid)
+    assert after.st_ino != before.st_ino and sorted(os.listdir(str(etc))) == ['fw.conf', 'real.conf']
 
 
-def test_the_new_text_is_on_disk_before_it_replaces_the_config(tmp_path, monkeypatch):
+def test_the_new_text_is_on_disk_before_it_replaces_the_config_or_the_unit(tmp_path, monkeypatch):
     conf = tmp_path / 'fw.conf'
     conf.write_text('[watch]\npatterns = ' + P + '\n')
     events = []
@@ -1129,7 +1182,7 @@ def test_a_failed_step_after_the_config_was_rewritten_leaves_the_new_text_and_th
     after = b'# mine\r\n[watch]\r\npatterns = ' + P.encode() + b'\r\n\r\n[notify]\r\nntfy_url = https://ntfy.example/private-topic\r\n'
     assert conf.read_bytes() == after and os.stat(str(conf)).st_mode & 0o777 == 0o600
     assert os.listdir(str(tmp_path / 'etc')) == ['fw.conf']
-    config = stamp(conf)
+    config = aged_stamp(conf)
     assert fw.install_service(parse_cli(args), systemd_available=True, unit_dir=str(tmp_path / 'units'), systemctl=ok_systemctl,
                               executable='/bin/sh') == 0
     assert stamp(conf) == config
@@ -1321,23 +1374,29 @@ def test_a_config_with_no_secret_keeps_its_mode(tmp_path, capsys):
 
 def test_the_new_file_is_private_until_the_settings_are_in_it(tmp_path, monkeypatch):
     # the settings given can be the topic: the file beside the config is 0600 from its creation until it holds them
-    # all, and only then takes the mode the config is to have; the unit's file beside it is made the same way
+    # all, and only then takes the mode the config is to have (a chmod only where that differs from 0600); the unit's file
+    # beside it is made the same way
     conf = tmp_path / 'fw.conf'
     conf.write_text('[watch]\npatterns = ' + P + '\n')
     os.chmod(str(conf), 0o644)
-    seen = []
-    real_fchmod = os.fchmod
+    seen, renamed = [], []
+    real_fchmod, real_replace = os.fchmod, os.replace
     monkeypatch.setattr(fw.os, 'fchmod', lambda fd, mode: seen.append((os.fstat(fd).st_mode & 0o7777, os.fstat(fd).st_size, mode))
                         or real_fchmod(fd, mode))
+    monkeypatch.setattr(fw.os, 'replace', lambda src, dst: renamed.append((os.stat(src).st_mode & 0o7777, os.stat(src).st_size))
+                        or real_replace(src, dst))
     rc, unit = install_over(conf, ['--ntfy-url', 'https://ntfy.example/secret-topic'], tmp_path / 'units')
     assert rc == 0
-    assert seen == [(0o600, conf.stat().st_size, 0o600), (0o600, len(unit.encode('utf-8')), 0o644)]
+    # the config's file is 0600 already and takes no chmod; each file is renamed into place whole, at its mode
+    assert seen == [(0o600, len(unit.encode('utf-8')), 0o644)]
+    assert renamed == [(0o600, conf.stat().st_size), (0o644, len(unit.encode('utf-8')))]
     # a config that is not private to begin with and holds no secret gets its settings in a 0600 file too
     conf.write_text('[watch]\npatterns = ' + P + '\n')
     os.chmod(str(conf), 0o644)
     del seen[:]
     assert install_over(conf, ['-t', '9'], tmp_path / 'units')[0] == 0
-    assert seen[0] == (0o600, conf.stat().st_size, 0o644) and len(seen) == 2 and conf.stat().st_mode & 0o7777 == 0o644
+    # the unit holds its text already and is not written
+    assert seen == [(0o600, conf.stat().st_size, 0o644)] and conf.stat().st_mode & 0o7777 == 0o644
 
 
 @pytest.mark.parametrize('had_secret, text_changes', [(True, True), (True, False), (False, True)])
@@ -1359,10 +1418,33 @@ def test_a_failed_step_leaves_the_config_as_private_as_its_secret_needs(tmp_path
     assert (conf.read_bytes() == before) != text_changes and os.stat(str(conf)).st_mode & 0o7777 == 0o600
     assert [name for name in os.listdir(str(tmp_path)) if name.startswith('fw.conf')] == ['fw.conf']
     capsys.readouterr()
-    config = stamp(conf)
+    config = aged_stamp(conf)
     assert fw.install_service(parse_cli(argv), systemd_available=True, unit_dir=str(tmp_path / 'units'),
                               systemctl=ok_systemctl, executable='/bin/sh') == 0
     assert stamp(conf) == config and 'Took group' not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize('failing', ['daemon-reload', 'enable'])
+def test_a_topic_cleared_by_the_install_stays_cleared_after_a_failed_step(tmp_path, capsys, failing):
+    # `--ntfy-url ''` takes the old topic out of the config; a step that fails after it does not put it back (1.74 did), and
+    # the same command, run again, finds the config as it is
+    conf = tmp_path / 'fw.conf'
+    before = b'[watch]\npatterns = ' + P.encode() + b'\n[notify]\nntfy_url = https://ntfy.example/old-topic\n'
+    conf.write_bytes(before)
+    os.chmod(str(conf), 0o644)
+    argv = ['--install-service', '--config', str(conf), '--ntfy-url', '']
+    systemctl = Systemctl(str(tmp_path / 'units' / 'firewatcher.service'), lambda cmd: 4 if failing in cmd else 0)
+    assert fw.install_service(parse_cli(argv), systemd_available=True, unit_dir=str(tmp_path / 'units'), systemctl=systemctl,
+                              executable='/bin/sh') == 4
+    assert b'old-topic' not in conf.read_bytes() and conf.read_bytes() != before
+    # no secret is left in it, so it keeps its mode
+    assert os.stat(str(conf)).st_mode & 0o7777 == 0o644
+    assert 'old-topic' not in (tmp_path / 'units' / 'firewatcher.service').read_text()
+    capsys.readouterr()
+    config = aged_stamp(conf)
+    assert fw.install_service(parse_cli(argv), systemd_available=True, unit_dir=str(tmp_path / 'units'),
+                              systemctl=ok_systemctl, executable='/bin/sh') == 0
+    assert stamp(conf) == config and 'old-topic' not in ''.join(capsys.readouterr())
 
 
 def test_a_mode_taken_off_by_itself_is_a_chmod_so_a_config_mounted_alone_still_installs(tmp_path, capsys, monkeypatch):
@@ -2365,44 +2447,102 @@ def test_a_new_unit_is_0644_whatever_the_umask_and_one_that_was_there_keeps_its_
     finally:
         os.umask(umask)
     assert unit.stat().st_mode & 0o7777 == 0o644
+    # one with another text is replaced; the mode it had stays
+    text = unit.read_text()
     os.chmod(str(unit), 0o600)
+    unit.write_text(OLD_UNIT)
     inode = unit.stat().st_ino
     assert fw.install_service(parse_cli(argv), systemd_available=True, unit_dir=str(unit_dir), systemctl=ok_systemctl,
                               executable='/bin/sh') == 0
-    assert unit.stat().st_mode & 0o7777 == 0o600 and unit.stat().st_ino != inode
+    assert unit.read_text() == text and unit.stat().st_mode & 0o7777 == 0o600 and unit.stat().st_ino != inode
 
 
+def test_a_unit_that_cannot_be_read_is_replaced_not_taken_for_current(tmp_path):
+    # what it holds is not known, and a rename needs no read access to the file it replaces
+    unit_dir = tmp_path / 'system'
+    unit_dir.mkdir()
+    unit = unit_dir / 'firewatcher.service'
+    unit.write_text(OLD_UNIT)
+    os.chmod(str(unit), 0)
+    assert fw.install_service(parse_cli(['--install-service', '--no-enable', P]), systemd_available=True,
+                              unit_dir=str(unit_dir), systemctl=ok_systemctl, executable='/bin/sh') == 0
+    os.chmod(str(unit), 0o600)
+    assert unit.read_text() != OLD_UNIT and unit.read_text().startswith('[Unit]')
+
+
+@pytest.mark.parametrize('refused', ['chown', 'chmod'])
 @pytest.mark.parametrize('which', ['config', 'unit'])
-def test_an_owner_that_cannot_be_kept_stops_that_write_and_leaves_the_old_file_whole(tmp_path, capsys, monkeypatch, which):
-    # each new file takes the owner of the file it replaces before it takes its place: where that fails (a mount that
-    # refuses chown), the write stops there, the old file is whole, and nothing is left beside it
+def test_an_owner_or_mode_that_cannot_be_set_stops_that_write_and_leaves_the_old_file_whole(tmp_path, capsys, monkeypatch,
+                                                                                            which, refused):
+    # each new file takes the owner and mode of the file it replaces before it takes its place, where they differ from its
+    # own: where that is refused (a mount that refuses chown or chmod), the write stops there, the old file is whole, and
+    # nothing is left beside it
     unit_dir = tmp_path / 'units'
     unit_dir.mkdir()
     unit = unit_dir / 'firewatcher.service'
     unit.write_text(OLD_UNIT)
     conf = tmp_path / 'fw.conf'
     conf.write_text('[watch]\npatterns = ' + P + '\n')
+    # the new file is made 0600: only the file under test has another mode, so that only it needs the chmod
+    os.chmod(str(unit), 0o644)
+    os.chmod(str(conf), 0o644 if which == 'config' else 0o600)
     before = {'config': stamp(conf), 'unit': stamp(unit)}
-    owners = []
-    real_fchown = os.fchown
+    under_test = str(conf if which == 'config' else unit)
+    calls = []
+    real_stat = os.stat
 
-    def fchown(fd, uid, gid):
-        owners.append((uid, gid))
-        if (which == 'config') == (len(owners) == 1):  # the config is written first, then the unit
-            raise PermissionError(errno.EPERM, 'Operation not permitted')
-        return real_fchown(fd, uid, gid)
+    def stat(path, *args, **kwargs):
+        info = real_stat(path, *args, **kwargs)
+        if refused == 'chown' and str(path) == under_test:
+            # a file that belongs to someone else, so that the new one has to take its owner
+            fields = list(info)
+            fields[4] += 1
+            return os.stat_result(fields)
+        return info
 
-    monkeypatch.setattr(fw.os, 'fchown', fchown)
+    def refuse(fd, *args):
+        calls.append(args)
+        raise PermissionError(errno.EPERM, 'Operation not permitted')
+
     systemctl = Systemctl(str(unit))
-    rc, _text = install_over(conf, ['-t', '15'], unit_dir, systemctl=systemctl)
-    assert rc == 1 and systemctl.calls == []
-    owned = [(os.stat(str(path)).st_uid, os.stat(str(path)).st_gid) for path in (conf, unit)]
-    assert owners == owned[:1 if which == 'config' else 2]
+    with monkeypatch.context() as patched:
+        patched.setattr(fw.os, 'f' + refused, refuse)
+        patched.setattr(fw.os, 'stat', stat)
+        rc, _text = install_over(conf, ['-t', '15'], unit_dir, systemctl=systemctl)
+    assert rc == 1 and systemctl.calls == [] and len(calls) == 1
     err = capsys.readouterr().err
     assert err.count('\n') == 1 and 'cannot write %s ' % which in err and 'Operation not permitted' in err
     assert stamp(unit) == before['unit'] and (stamp(conf) == before['config']) == (which == 'config')
     assert os.listdir(str(unit_dir)) == ['firewatcher.service']
     assert [name for name in os.listdir(str(tmp_path)) if name.endswith('.install.tmp')] == []
+
+
+def test_a_file_that_has_the_owner_and_mode_its_new_one_is_made_with_needs_no_chown_or_chmod(tmp_path, monkeypatch):
+    # a mount that refuses a chown or a chmod (NFS with root_squash, CIFS) takes a file that has the owner and the mode
+    # already, and 1.74 wrote the unit in place with neither: 1.75 as first built stopped there with exit 1
+    unit_dir = tmp_path / 'units'
+    unit_dir.mkdir()
+    unit = unit_dir / 'firewatcher.service'
+    unit.write_text(OLD_UNIT)
+    conf = tmp_path / 'fw.conf'
+    conf.write_text('[watch]\npatterns = ' + P + '\n')
+    for path in (unit, conf):
+        os.chmod(str(path), 0o600)
+    calls = []
+
+    def refuse(fd, *args):
+        calls.append(args)
+        raise PermissionError(errno.EPERM, 'Operation not permitted')
+
+    monkeypatch.setattr(fw.os, 'fchown', refuse)
+    monkeypatch.setattr(fw.os, 'fchmod', refuse)
+    umask = os.umask(0o022)
+    try:
+        rc, text = install_over(conf, ['-t', '15'], unit_dir)
+    finally:
+        os.umask(umask)
+    assert rc == 0 and calls == [] and text != OLD_UNIT
+    assert conf.read_text() == '[watch]\npatterns = %s\ncapture_time = 15\n' % P
 
 
 @pytest.mark.parametrize('flag, key', [('-o', 'output_folder'), ('--fallback-folder', 'fallback_folder'),
@@ -2420,7 +2560,7 @@ def test_a_relative_path_given_to_the_install_is_written_absolute_from_its_folde
     assert getattr(fw.resolve_settings(parse_cli(['--config', str(conf)])), key) == str(here / 'sub' / 'x')
     # the output folder is made where the service writes, and nothing else is made
     assert (here / 'sub' / 'x').is_dir() == (flag == '-o') and os.listdir(str(here)) == (['sub'] if flag == '-o' else [])
-    config = stamp(conf)
+    config = aged_stamp(conf)
     assert install_over(conf, [flag, 'sub/x'], tmp_path / 'units')[0] == 0 and stamp(conf) == config
 
 
@@ -2437,6 +2577,20 @@ def test_a_relative_output_folder_the_config_holds_is_made_where_the_service_wri
     assert conf.read_text() == text + 'capture_time = 15\n'
 
 
+def test_an_empty_output_folder_flag_is_not_given_so_the_configs_relative_folder_is_made_where_the_service_writes(
+        tmp_path, monkeypatch):
+    # `-o ''` means the default, as the config's reader takes an empty value, so it leaves the config's folder as it is,
+    # which the service reads from /: made where it writes, not under the folder the install runs in
+    here = tmp_path / 'here'
+    here.mkdir()
+    monkeypatch.chdir(here)
+    conf = tmp_path / 'fw.conf'
+    text = '[watch]\npatterns = %s\noutput_folder = %s\n' % (P, os.path.relpath(str(tmp_path / 'out'), '/'))
+    conf.write_text(text)
+    rc, _unit = install_over(conf, ['-o', ''], tmp_path / 'units')
+    assert rc == 0 and (tmp_path / 'out').is_dir() and os.listdir(str(here)) == [] and conf.read_text() == text
+
+
 @pytest.mark.parametrize('no_enable', [[], ['--no-enable']])
 def test_a_pattern_file_given_with_a_trailing_slash_is_not_made_a_folder(tmp_path, capsys, no_enable):
     # 1.74 took `p.txt/` for a folder to make, and the install ended in a FileExistsError traceback; now it is the pattern
@@ -2449,6 +2603,9 @@ def test_a_pattern_file_given_with_a_trailing_slash_is_not_made_a_folder(tmp_pat
     assert captured.err == ("%sNo usable patterns in ['%s/']: the service would exit at start%s\n"
                             % ('Warning: ' if no_enable else '', P, ' until the files are there' if no_enable else ', so it is not installed'))
     assert rc == (0 if no_enable else 2) and os.path.exists(fw.DEFAULT_CONFIG_PATH) == bool(no_enable)
+    # the file is there, so the line says what is wrong with the path, not that it is missing
+    assert 'Pattern file %s/ is a file, not a folder: drop the trailing slash\n' % P in captured.out
+    assert 'not found' not in captured.out
 
 
 def test_an_output_folder_that_cannot_be_made_is_a_warning_and_the_install_goes_on(tmp_path, capsys):

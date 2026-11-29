@@ -663,7 +663,11 @@ def load_patterns(pattern_files):
 		if not pattern_file:  # an empty name is no file: the config's reader drops one, so it is not a missing file to report
 			continue
 		if not os.path.exists(pattern_file):
-			print(f"Pattern file not found: {pattern_file}")
+			if pattern_file.endswith(os.sep) and os.path.isfile(pattern_file.rstrip(os.sep)):
+				# a slash names a folder, which os.path.exists does not see a file as
+				print(f"Pattern file {pattern_file} is a file, not a folder: drop the trailing slash")
+			else:
+				print(f"Pattern file not found: {pattern_file}")
 			continue
 		try:
 			# UTF-8 whatever the locale, as the log lines are read, a byte-order mark at the start read past. Bytes that are not UTF-8 refuse the file.
@@ -1367,6 +1371,15 @@ def write_config_file(path, text):
 		raise
 
 
+def _file_holds(path, data):
+	"""Whether the file at path (through a link) holds exactly data; False where it cannot be read."""
+	try:
+		with open(path, 'rb') as fh:
+			return fh.read(len(data) + 1) == data
+	except OSError:
+		return False
+
+
 def _remove_if_there(path):
 	try:
 		os.remove(path)
@@ -1377,8 +1390,8 @@ def _remove_if_there(path):
 def replace_file(path, data, mode=None, new_mode=None):
 	"""Write data as the file at path (through a symlink, as its target): into a new file beside it, 0600 until the data
 	is in it, synced, then renamed over it, so a failure or a crash leaves the old text whole, or no file where there was
-	none. A file that is there keeps its owner and, unless mode is given, its mode; one that is not there is made with
-	new_mode (None: it must be there). The new file has one name, which a crash may leave behind: it is removed first, so
+	none. A file that is there keeps its owner and, unless mode is given, its mode (set only where the new file's differs);
+	one that is not there is made with new_mode (None: it must be there). The new file has one name, which a crash may leave behind: it is removed first, so
 	no copy of the settings stays. A file that cannot be renamed over because it is mounted on its own (a bind mount of
 	one file: EBUSY) is not written: the error goes to the caller, who says so."""
 	target = os.path.realpath(path)
@@ -1395,12 +1408,17 @@ def replace_file(path, data, mode=None, new_mode=None):
 	fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
 	try:
 		with os.fdopen(fd, 'wb') as fh:
-			if old is not None:
+			made = os.fstat(fh.fileno())
+			# Owner and mode are set only where the new file differs from the old one: a mount that refuses a chown or a
+			# chmod (NFS with root_squash, CIFS) takes the owner and mode the file already has, and 1.74 wrote in place
+			# without either.
+			if old is not None and (made.st_uid, made.st_gid) != (old.st_uid, old.st_gid):
 				# chown first: it can clear the mode's set-id bits
 				os.fchown(fh.fileno(), old.st_uid, old.st_gid)
 			fh.write(data)
 			fh.flush()
-			os.fchmod(fh.fileno(), mode)
+			if stat.S_IMODE(os.fstat(fh.fileno()).st_mode) != mode:
+				os.fchmod(fh.fileno(), mode)
 			_fsync_fd(fh.fileno())
 		os.replace(temp, target)
 	except BaseException:
@@ -1582,7 +1600,8 @@ def _prepare_unit_settings(args, raw=None):
 	flagged = getattr(raw, 'always_notify', None) is not None
 	resolved.always_notify = [_service_path(path, flagged) for path in resolved.always_notify]
 	for attr in ('output_folder', 'fallback_folder', 'position_file', 'log_file'):
-		setattr(resolved, attr, _service_path(getattr(resolved, attr), getattr(raw, attr, None) is not None))
+		# an empty flag (-o '') is not given: it means the default, and the path then is the config's
+		setattr(resolved, attr, _service_path(getattr(resolved, attr), bool(getattr(raw, attr, None))))
 	return resolved, raw
 
 
@@ -3124,14 +3143,24 @@ def install_service(args, systemd_available=None, unit_dir=None, systemctl=None,
 		return 1
 	name = shlex.quote(unit_name)
 	existed = os.path.isfile(unit_path)
+	unit_bytes = unit_text.encode('utf-8')
 	try:
 		os.makedirs(unit_dir, exist_ok=True)
-		replace_file(unit_path, unit_text.encode('utf-8'), new_mode=0o644)
+		# As the config is: a unit that holds this text already is not written. A unit file mounted on its own cannot be
+		# renamed over (EBUSY), so the text put in it by hand is what lets the same command go on to the systemctl steps.
+		if not (existed and _file_holds(unit_path, unit_bytes)):
+			replace_file(unit_path, unit_bytes, new_mode=0o644)
+			print(f"Wrote {unit_path}")
 	except OSError as exc:
-		print(f"cannot write unit {unit_path}: {exc}; {config_path} holds the settings: run the same command again once "
-			  f"the unit can be written", file=sys.stderr)
+		if exc.errno == errno.EBUSY:
+			# the line the generic ending below would give is one that a rerun can never meet here
+			remedy = (f"{config_path} holds the settings. A file mounted on its own cannot be replaced: put the text "
+					  f"--print-unit prints (with the same flags) into it by hand, then run: systemctl daemon-reload, "
+					  f"systemctl enable --now -- {name}, and systemctl restart -- {name} if it runs")
+		else:
+			remedy = f"{config_path} holds the settings: run the same command again once the unit can be written"
+		print(f"cannot write unit {unit_path}: {exc}; {remedy}", file=sys.stderr)
 		return 1
-	print(f"Wrote {unit_path}")
 	written = f"{config_path} and {unit_path} are written"
 
 	def step(*cmd):
