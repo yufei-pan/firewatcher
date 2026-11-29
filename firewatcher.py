@@ -24,6 +24,7 @@ import unicodedata
 import configparser
 import queue
 import signal
+import shlex
 import socket
 import stat
 import syslog
@@ -829,14 +830,16 @@ def _coerce_float(value, key):
 	try:
 		return float(str(value).strip().rstrip('%'))
 	except (TypeError, ValueError):
-		raise ConfigError('invalid number for %s' % key)
+		pass  # raised below, outside the handler: the ValueError's text holds the value, which can be a secret
+	raise ConfigError('invalid number for %s' % key)
 
 
 def _coerce_int(value, key):
 	try:
 		return int(str(value).strip())
 	except (TypeError, ValueError):
-		raise ConfigError('invalid integer for %s' % key)
+		pass  # raised below, outside the handler: the ValueError's text holds the value, which can be a secret
+	raise ConfigError('invalid integer for %s' % key)
 
 
 # Every setting the config file holds, as (section, key, Settings attribute, kind), in the order a new config lists
@@ -906,10 +909,14 @@ def _read_config_file(path):
 def _config_values(text, path):
 	"""{Settings attribute: value} for each setting a config file's text sets, by ConfigParser's rules."""
 	parser = _ConfigParser(interpolation=None)
+	broken = None
 	try:
 		parser.read_string(text, source=path)
 	except configparser.Error as exc:
-		raise ConfigError('cannot read config %s: %s' % (path, _config_error_summary(exc)))
+		broken = _config_error_summary(exc)
+	if broken is not None:
+		# raised outside the handler, so the error that quotes the offending line is not chained to ours
+		raise ConfigError('cannot read config %s: %s' % (path, broken))
 	values = {}
 
 	def take(section, key, dest, kind):
@@ -1029,7 +1036,8 @@ def resolve_settings(args, environ=None):
 
 
 def _mount_paths(paths):
-	"""The --requires-mounts-for paths for the unit, with empty ones dropped.
+	"""The --requires-mounts-for paths for the unit, each with a space at either end stripped (as every other path is) and
+	empty ones dropped.
 
 	systemd ignores a relative or unnormalized path in RequiresMountsFor= with a warning, so each path is
 	made absolute and normalized as text ('.', '..', '//' and a trailing '/'). The file system is not
@@ -1040,6 +1048,7 @@ def _mount_paths(paths):
 	before anything is installed."""
 	result = []
 	for path in paths or []:
+		path = path.strip()
 		if not path:
 			continue
 		try:
@@ -1365,7 +1374,7 @@ def replace_config_file(path, data, mode=None):
 	mode is given, its mode: into a new file beside it, 0600 until the data is in it, synced, then renamed over it, so a
 	failure or a crash leaves the old text whole. The new file has one name, which a crash may leave behind: it is
 	removed first, so no copy of the settings stays. A file that cannot be renamed over because it is mounted on its own
-	(a bind mount of one file) is written in place."""
+	(a bind mount of one file: EBUSY) is not written: the error goes to the caller, who says so."""
 	target = os.path.realpath(path)
 	old = os.stat(target)
 	mode = stat.S_IMODE(old.st_mode) if mode is None else mode
@@ -1380,40 +1389,13 @@ def replace_config_file(path, data, mode=None):
 			fh.flush()
 			os.fchmod(fh.fileno(), mode)
 			_fsync_fd(fh.fileno())
-		try:
-			os.replace(temp, target)
-		except OSError as exc:
-			if exc.errno != errno.EBUSY:
-				raise
-			_write_in_place(target, data, stat.S_IMODE(old.st_mode), mode)
-			os.remove(temp)
+		os.replace(temp, target)
 	except BaseException:
 		try:
 			os.remove(temp)
 		except OSError:
 			pass
 		raise
-
-
-def _write_in_place(target, data, old_mode, mode):
-	"""data over the file at target, which keeps its inode, owner and links; mode is never wider than before while the
-	bytes go in. A write that fails puts the old bytes back as far as it can."""
-	with open(target, 'rb') as fh:
-		before = fh.read()
-	os.chmod(target, old_mode & mode)
-	try:
-		with open(target, 'wb') as fh:
-			fh.write(data)
-			fh.flush()
-			_fsync_fd(fh.fileno())
-	except BaseException:
-		try:
-			with open(target, 'wb') as fh:
-				fh.write(before)
-		except OSError:
-			pass
-		raise
-	os.chmod(target, mode)
 
 
 _KIND = dict((attr, kind) for _section, _key, attr, kind in _CONFIG_KEYS)
@@ -2972,9 +2954,9 @@ def _seed_example_patterns(pattern_paths):
 
 def _render_install(args, raw=None, executable=None):
 	"""(settings, parsed command line, unit file name, unit text, config text, the config's bytes before, whether the
-	config holds a secret), after every check the install runs; ConfigError or ValueError when one refuses. The config
-	text is what the install writes to the config, None when it leaves the file as it is; the bytes before are None when
-	there is no config yet.
+	config holds a secret after the install, whether it did before), after every check the install runs; ConfigError or
+	ValueError when one refuses. The config text is what the install writes to the config, None when it leaves the file
+	as it is; the bytes before are None when there is no config yet.
 	--print-unit and --install-service both call it, so a print shows what the install would write, or its refusal."""
 	resolved, raw = _prepare_unit_settings(args, raw=raw)
 	unit_name = unit_filename(resolved.unit_name)
@@ -2989,11 +2971,11 @@ def _render_install(args, raw=None, executable=None):
 		old = _config_values(text, path)
 		changes = dict((attr, value) for attr, value in given.items() if old.get(attr) != _as_read(_KIND[attr], value))
 		if not changes:
-			return resolved, raw, unit_name, unit_text, None, old_config, _holds_secret(old)
+			return resolved, raw, unit_name, unit_text, None, old_config, _holds_secret(old), _holds_secret(old)
 		config_text = _set_in_config(text, changes)
 		expected = dict(old)
 	else:
-		old_config, changes = None, given
+		old, old_config, changes = {}, None, given
 		config_text = _strict_utf8(render_config_text(resolved))
 		if not resolved.ntfy_url:
 			changes.pop('ntfy_url', None)  # a new config gets a topic of its own for an empty one
@@ -3003,7 +2985,7 @@ def _render_install(args, raw=None, executable=None):
 	if old_config and old_config.count(b'\r\n') == old_config.count(b'\n') > 0:
 		# every line of the file ends with CRLF, so the lines written do too (the reader takes both)
 		config_text = config_text.replace('\n', '\r\n')
-	return resolved, raw, unit_name, unit_text, config_text, old_config, _holds_secret(read)
+	return resolved, raw, unit_name, unit_text, config_text, old_config, _holds_secret(read), _holds_secret(old)
 
 
 def install_service(args, systemd_available=None, unit_dir=None, systemctl=None, executable=None, raw=None):
@@ -3016,7 +2998,7 @@ def install_service(args, systemd_available=None, unit_dir=None, systemctl=None,
 		unit_dir = SYSTEMD_UNIT_DIR
 	# Everything is checked and rendered before anything is written, so a refused install leaves nothing behind.
 	try:
-		resolved, raw, unit_name, unit_text, config_text, old_config, has_secret = _render_install(
+		resolved, raw, unit_name, unit_text, config_text, old_config, has_secret, had_secret = _render_install(
 			args, raw=raw, executable=executable)
 	except (ConfigError, ValueError) as exc:
 		print(str(exc), file=sys.stderr)
@@ -3028,22 +3010,32 @@ def install_service(args, systemd_available=None, unit_dir=None, systemctl=None,
 	# The output folder and the example patterns stay: they hold nothing that changes what the next install does.
 	created = []
 	changed_config = False
-	old_mode = new_mode = None
+	old_mode = back_mode = new_mode = None
 	try:
 		if old_config is None:
 			write_config_file(config_path, config_text)
 			created.append(config_path)
 		else:
 			old_mode = stat.S_IMODE(os.stat(config_path).st_mode)
+			# a put-back never makes a secret readable again, so a config that held one goes back as private as it is now
+			back_mode = old_mode & ~0o077 if had_secret else old_mode
 			if has_secret and old_mode & 0o077:
 				# a secret is not left where group or other can read it: the new file is made so, not changed after
 				new_mode = old_mode & ~0o077
 			if config_text is not None:
 				replace_config_file(config_path, config_text.encode('utf-8'), mode=new_mode)
+				changed_config = True
 				print(f"Wrote the settings given into {config_path}")
 			elif new_mode is not None:
-				os.chmod(config_path, new_mode)
-			changed_config = config_text is not None or new_mode is not None
+				try:
+					os.chmod(config_path, new_mode)
+				except OSError as exc:
+					# no settings are waiting to be written, and the install is no worse than 1.73 for it: go on
+					print(f"cannot take group and other access off {config_path}: {exc.strerror or exc}; "
+						  f"chmod go-rwx {shlex.quote(config_path)}", file=sys.stderr)
+					new_mode = None
+				else:
+					changed_config = True
 			if new_mode is not None:
 				print(f"Took group and other access off {config_path} (mode {old_mode:04o}, now {new_mode:04o}): it holds a secret")
 	except OSError as exc:
@@ -3058,7 +3050,8 @@ def install_service(args, systemd_available=None, unit_dir=None, systemctl=None,
 	was_enabled = False
 	loaded = False
 
-	def failed(message, returncode, enabled=False):
+	def failed(message, returncode, enabled=False, stopped=False):
+		"""stopped: the unit was running and the restart that failed stopped it."""
 		print(message, file=sys.stderr)
 		# What this run did is undone, so the same command, run again, starts where this one did: what it created is
 		# removed, and the config and unit it changed are put back. What was there before this run stays as it was.
@@ -3077,11 +3070,12 @@ def install_service(args, systemd_available=None, unit_dir=None, systemctl=None,
 				print(f"Removed {path}, which this install created", file=sys.stderr)
 		if changed_config:
 			try:
-				replace_config_file(config_path, old_config, mode=old_mode)
+				replace_config_file(config_path, old_config, mode=back_mode)
 			except OSError as exc:
 				print(f"cannot put back {config_path}: {exc}", file=sys.stderr)
 			else:
-				print(f"Put back {config_path} as it was", file=sys.stderr)
+				print(f"Put back {config_path} as it was" + ('' if back_mode == old_mode else
+					  ", with group and other access off: it holds a secret"), file=sys.stderr)
 		if old_unit is not None:
 			try:
 				with open(unit_path, 'wb') as fh:
@@ -3093,6 +3087,14 @@ def install_service(args, systemd_available=None, unit_dir=None, systemctl=None,
 		if loaded:
 			# else a restart would start the new text systemd loaded, which names a config that is gone
 			_run_systemctl(systemctl, 'daemon-reload')
+		if stopped:
+			# a restart is a stop and a start: the service this run found running is stopped now, as the old files are back
+			start = _run_systemctl(systemctl, 'start', '--', unit_name)
+			if getattr(start, 'returncode', 0):
+				print(f"{unit_name} is stopped (systemctl start exited {start.returncode}): start it with: systemctl start -- {unit_name}",
+					  file=sys.stderr)
+			else:
+				print(f"Started {unit_name} again, with the files that were there", file=sys.stderr)
 		return returncode
 
 	try:
@@ -3130,7 +3132,7 @@ def install_service(args, systemd_available=None, unit_dir=None, systemctl=None,
 		# it started with: the topic of a 1.73 unit stays in its process list until it restarts
 		restart = _run_systemctl(systemctl, 'restart', '--', unit_name)
 		if getattr(restart, 'returncode', 0):
-			return failed(f"systemctl restart failed (exit {restart.returncode})", restart.returncode, enabled=True)
+			return failed(f"systemctl restart failed (exit {restart.returncode})", restart.returncode, enabled=True, stopped=True)
 		print(f"Enabled and restarted {unit_name}, which was running")
 		return 0
 	print(f"Enabled and started {unit_name}")

@@ -83,7 +83,7 @@ def test_env_overrides_secrets_and_percent_roundtrips(tmp_path):
 
 
 @pytest.mark.parametrize('hostname, topic_host', [
-    ('ksxx', 'ksxx'),
+    ('testhost', 'testhost'),
     ('node.example/\u03c0', 'node-example'),
     ('n' * 80, 'n' * 39),
     ('...///', 'localhost'),
@@ -396,13 +396,17 @@ def test_startup_rejects_out_of_range_settings(tmp_path, text, message):
     with pytest.raises(fw.ConfigError, match=re.escape(message)) as exc:
         fw.resolve_settings(parse_cli(['--config', str(conf), 'p.txt']), environ={})
     assert 'secret-topic' not in str(exc.value)
+    # nor in an error it was raised from or while handling, which a traceback or a log of the chain would show
+    error, chain = exc.value, []
+    while error is not None:
+        chain.append(str(error))
+        error = error.__cause__ or error.__context__
+    assert not [line for line in chain if 'secret-topic' in line]
 
 
 def test_main_does_not_print_the_ntfy_topic(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(fw.syslog, 'openlog', lambda *args, **kwargs: None)
     monkeypatch.setattr(fw.syslog, 'syslog', lambda *args, **kwargs: None)
-    # the start-up lines are what is checked: a run that follows the log, as one without --filter_only does, never ends
-    monkeypatch.setattr(fw, 'capture_messages', lambda *args, **kwargs: None)
     src = tmp_path / 'src.log'
     src.write_text('quiet\n')
     pat = tmp_path / 'p.txt'

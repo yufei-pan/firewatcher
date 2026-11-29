@@ -3,6 +3,7 @@ import os
 import select
 import shlex
 import signal
+import subprocess
 import sys
 import threading
 import types
@@ -31,6 +32,8 @@ def isolated_firewatcher_config(tmp_path, monkeypatch):
     # no journald unless a test says so, whatever runs on the machine running the tests
     monkeypatch.setattr(fw, 'JOURNALD_SOCKET', str(tmp_path / 'journald.socket'))
     monkeypatch.setattr(fw, 'JOURNAL_DIRS', (str(tmp_path / 'journal'),))
+    # an install that leaves its unit_dir out writes here, not into /etc/systemd/system
+    monkeypatch.setattr(fw, 'SYSTEMD_UNIT_DIR', str(tmp_path / 'system'))
     monkeypatch.delenv(fw.LLM_API_KEY_ENV, raising=False)
     monkeypatch.delenv(fw.NTFY_TOKEN_ENV, raising=False)
     monkeypatch.delenv(fw.EVENTS_TOKEN_ENV, raising=False)
@@ -40,20 +43,46 @@ def isolated_firewatcher_config(tmp_path, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
-def a_watcher_that_does_not_end_is_stopped(monkeypatch):
-    """A test that runs fw.main for real ends it with the stop signal after 20 s: the slowest run takes about 3 s. A watcher
-    that follows its log because a flag that ends the run (--filter_only) was not applied would otherwise run until the
-    job's own limit."""
+def the_real_systemctl_is_never_run(monkeypatch):
+    """A test that installs without a systemctl of its own, and has not replaced subprocess.run either, fails instead of
+    running the host's systemctl."""
+    real_run, real_run_systemctl = subprocess.run, fw._run_systemctl
+
+    def guarded(systemctl, *cmd):
+        assert systemctl is not None or fw.subprocess.run is not real_run, \
+            'this test would run the real systemctl: pass systemctl= or replace subprocess.run'
+        return real_run_systemctl(systemctl, *cmd)
+
+    monkeypatch.setattr(fw, '_run_systemctl', guarded)
+
+
+@pytest.fixture(autouse=True)
+def a_run_that_does_not_end_fails_its_test(monkeypatch):
+    """A test that runs fw.main for real has 20 s: the slowest run takes about 3 s. A watcher that follows its log because a
+    flag that ends the run (--filter_only) was not applied, or an install that hangs, would otherwise run until the job's
+    own limit. The alarm raises in the test's own thread (SIGTERM would be a graceful stop, which main returns from with 0,
+    or, outside a watch run, kill pytest), and a main that returns after it fired fails the test too."""
     real_main = fw.main
 
     def bounded_main(argv=None):
-        timer = threading.Timer(20, os.kill, (os.getpid(), signal.SIGTERM))
-        timer.daemon = True
-        timer.start()
-        try:
+        if threading.current_thread() is not threading.main_thread():
             return real_main(argv)
+        fired = []
+
+        def alarm(signum, frame):
+            fired.append(True)
+            pytest.fail('fw.main did not end in 20 s', pytrace=False)
+
+        before = signal.signal(signal.SIGALRM, alarm)
+        signal.setitimer(signal.ITIMER_REAL, 20)
+        try:
+            result = real_main(argv)
         finally:
-            timer.cancel()
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            signal.signal(signal.SIGALRM, before)
+        if fired:
+            pytest.fail('fw.main did not end in 20 s', pytrace=False)
+        return result
 
     monkeypatch.setattr(fw, 'main', bounded_main)
 
@@ -91,13 +120,13 @@ def service_settings(unit):
 
 
 def install_over(conf, argv, unit_dir, systemctl=None):
-    """Install with argv (no enable) over the config file conf; (exit status, unit text or None)."""
+    """Install with argv (no enable) over the config file conf; (exit status, the unit file's text as it is after the call,
+    None when there is no unit file). A test of a refused or failed install compares it with the text before the call."""
     args = parse_cli(['--install-service', '--no-enable', '--config', str(conf)] + list(argv))
     rc = fw.install_service(args, systemd_available=True, unit_dir=str(unit_dir), systemctl=systemctl or ok_systemctl,
                             executable='/bin/fw')
     unit = os.path.join(str(unit_dir), 'firewatcher.service')
-    # a refused or failed install has no unit to show: one on disk is an earlier install's
-    return rc, (open(unit, encoding='utf-8').read() if rc == 0 and os.path.exists(unit) else None)
+    return rc, (open(unit, encoding='utf-8').read() if os.path.exists(unit) else None)
 
 
 def systemctl_recorder(calls, returncode=0):
