@@ -3051,6 +3051,15 @@ def install_service(args, systemd_available=None, unit_dir=None, systemctl=None,
 		if stops('cannot install: ' + problem, 'Warning: ' + problem + ': the service cannot start until it can be run'):
 			return 2
 	config_path = resolved.config_path
+	unit_path = os.path.join(unit_dir, unit_name)
+	unit_target = os.path.realpath(unit_path)
+	if os.path.exists(unit_target) and not os.path.isfile(unit_target):
+		# The unit is written in place, so what is there takes the text, and a failed step then removes it as a file this run
+		# made: /dev/null itself for a masked unit (systemctl mask links the unit to it, and a masked unit cannot be enabled).
+		# A link that leads nowhere is not this: it is written through.
+		print(f"cannot install: {unit_path} is " + (f"masked (a link to {os.devnull}): systemctl unmask -- {shlex.quote(unit_name)}"
+			  if unit_target == os.devnull else f"not a file ({unit_target})"), file=sys.stderr)
+		return 2
 	_seed_example_patterns(resolved.pattern_file)
 	try:
 		_startup_pattern_sets(resolved)
@@ -3095,7 +3104,6 @@ def install_service(args, systemd_available=None, unit_dir=None, systemctl=None,
 			  + ('' if old_config is None else '; set the settings in it by hand and install without them'), file=sys.stderr)
 		return 1
 
-	unit_path = os.path.join(unit_dir, unit_name)
 	# What a failed step puts back or takes away: the unit this run replaced (its text), whether that unit was enabled
 	# before this run enabled it, and whether systemd has loaded the new text.
 	old_unit = None

@@ -2328,6 +2328,78 @@ def test_print_unit_refuses_what_the_install_refuses(tmp_path, capsys):
     assert fw.main(['--print-unit', '--config', str(conf), '--unit-name', 'good', str(pat)]) == 0
 
 
+def refused_with_nothing_written(tmp_path, argv, unit_dir, capsys):
+    """The install of argv over unit_dir is exit 2 with one line on stderr, which is returned; no systemctl ran, and the
+    folders it would make (the default pattern folder, which it would seed, and -o) are not there."""
+    unit = unit_dir / 'firewatcher.service'
+    systemctl = Systemctl(str(unit))
+    args = parse_cli(['--install-service', '-o', str(tmp_path / 'out')] + argv)
+    assert fw.install_service(args, systemd_available=True, unit_dir=str(unit_dir), systemctl=systemctl, executable='/bin/sh') == 2
+    err = capsys.readouterr().err
+    assert len(err.splitlines()) == 1 and 'Traceback' not in err, err
+    assert systemctl.calls == [] and not os.path.exists(fw.DEFAULT_CONFIG_PATH) and not (tmp_path / 'out').exists()
+    assert not os.path.exists(fw.DEFAULT_PATTERNS_DIR)
+    assert os.listdir(str(unit_dir)) == ['firewatcher.service']
+    return err
+
+
+@pytest.mark.parametrize('no_enable', [[], ['--no-enable']])
+def test_a_masked_unit_is_refused_before_anything_is_written_and_dev_null_stays(tmp_path, monkeypatch, capsys, no_enable):
+    # `systemctl mask` makes the unit file a link to /dev/null, which cannot be enabled. 1.70 to 1.73 wrote the unit into it,
+    # and the undo of the failed enable then removed /dev/null as a file the install had created. As root a device made in
+    # tmp_path stands for /dev/null (named by os.devnull, which the install compares with), so a slip here never removes
+    # the machine's own; as any other user the real one is used, which that user could not remove either.
+    null = os.devnull
+    if os.geteuid() == 0:
+        null = str(tmp_path / 'null')
+        try:
+            os.mknod(null, 0o666 | stat.S_IFCHR, os.makedev(1, 3))
+        except OSError as exc:
+            pytest.skip('this container cannot make a device: %s' % exc)
+        monkeypatch.setattr(os, 'devnull', null)
+    unit_dir = tmp_path / 'system'
+    unit_dir.mkdir()
+    (unit_dir / 'firewatcher.service').symlink_to(null)
+    err = refused_with_nothing_written(tmp_path, no_enable, unit_dir, capsys)
+    assert err == 'cannot install: %s is masked (a link to %s): systemctl unmask -- firewatcher.service\n' % (
+        unit_dir / 'firewatcher.service', null)
+    assert os.readlink(str(unit_dir / 'firewatcher.service')) == null and stat.S_ISCHR(os.stat(null).st_mode)
+
+
+@pytest.mark.parametrize('link', [False, True])
+@pytest.mark.parametrize('no_enable', [[], ['--no-enable']])
+def test_a_unit_path_that_is_a_folder_is_refused_before_anything_is_written(tmp_path, capsys, link, no_enable):
+    # exit 1 after the config was written, in 1.70 to 1.73 and in 1.74's first builds
+    unit_dir = tmp_path / 'system'
+    unit_dir.mkdir()
+    folder = unit_dir / 'firewatcher.service'
+    if link:
+        elsewhere = tmp_path / 'elsewhere'
+        elsewhere.mkdir()
+        folder.symlink_to(elsewhere)
+    else:
+        folder.mkdir()
+    err = refused_with_nothing_written(tmp_path, no_enable, unit_dir, capsys)
+    assert err.startswith('cannot install: %s is not a file (' % folder) and 'unmask' not in err
+    assert os.path.islink(str(folder)) == link and folder.is_dir() and os.listdir(str(folder)) == []
+
+
+def test_a_link_to_a_file_at_the_unit_path_is_written_through_and_stays_a_link(tmp_path, capsys):
+    # what the refusal of a unit path that is no file must not take: `systemctl link` and `ln -s` leave one like this
+    unit_dir = tmp_path / 'system'
+    unit_dir.mkdir()
+    target = tmp_path / 'elsewhere.service'
+    target.write_text(OLD_UNIT)
+    link = unit_dir / 'firewatcher.service'
+    link.symlink_to(target)
+    args = parse_cli(['--install-service', '--no-enable', '-o', str(tmp_path / 'out'), P])
+    assert fw.install_service(args, systemd_available=True, unit_dir=str(unit_dir), systemctl=ok_systemctl,
+                              executable='/bin/sh') == 0
+    assert os.path.islink(str(link)) and os.readlink(str(link)) == str(target)
+    assert exec_start_words(target.read_text()) == ['/bin/sh', '--config', fw.DEFAULT_CONFIG_PATH]
+    assert 'cannot install' not in capsys.readouterr().err
+
+
 def test_a_failed_install_through_a_dangling_link_removes_what_it_wrote_there(tmp_path, capsys):
     unit_dir = tmp_path / 'system'
     unit_dir.mkdir()
