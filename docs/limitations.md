@@ -87,4 +87,5 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   systemd then loads what is there; renamed into place, the old unit stays whole until the new one is complete.
 - Revisit when: an operator installs onto a read-only config, or into a unit file mounted on its own.
 - Approved: chief's decision C285, 2026-11-29: "(a) known limitation"; the unit file mounted on its own was added to this
-  entry under the same decision ("1.75's unit file mounted on its own widens the same entry under C285").
+  entry under the same decision ("When 1.75 widens it by a unit file mounted on its own, that is the same entry widened
+  under C285; no new question").
