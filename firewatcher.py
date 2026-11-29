@@ -1390,10 +1390,11 @@ def _remove_if_there(path):
 def replace_file(path, data, mode=None, new_mode=None):
 	"""Write data as the file at path (through a symlink, as its target): into a new file beside it, 0600 until the data
 	is in it, synced, then renamed over it, so a failure or a crash leaves the old text whole, or no file where there was
-	none. A file that is there keeps its owner and, unless mode is given, its mode (set only where the new file's differs);
-	one that is not there is made with new_mode (None: it must be there). The new file has one name, which a crash may leave behind: it is removed first, so
-	no copy of the settings stays. A file that cannot be renamed over because it is mounted on its own (a bind mount of
-	one file: EBUSY) is not written: the error goes to the caller, who says so."""
+	none. A file that is there keeps its owner and, unless mode is given, its mode, each set on the new file only where it
+	differs from what the new file was made with; one that is not there is made with new_mode (None: it must be there).
+	The new file has one name, which a crash may leave behind: it is removed first, so no copy of the settings stays. A
+	file that cannot be renamed over because it is mounted on its own (a bind mount of one file: EBUSY) is not written:
+	the error goes to the caller, who says so."""
 	target = os.path.realpath(path)
 	try:
 		old = os.stat(target)
@@ -3144,16 +3145,17 @@ def install_service(args, systemd_available=None, unit_dir=None, systemctl=None,
 	name = shlex.quote(unit_name)
 	existed = os.path.isfile(unit_path)
 	unit_bytes = unit_text.encode('utf-8')
+	wrote = False
 	try:
 		os.makedirs(unit_dir, exist_ok=True)
 		# As the config is: a unit that holds this text already is not written. A unit file mounted on its own cannot be
 		# renamed over (EBUSY), so the text put in it by hand is what lets the same command go on to the systemctl steps.
 		if not (existed and _file_holds(unit_path, unit_bytes)):
 			replace_file(unit_path, unit_bytes, new_mode=0o644)
-			print(f"Wrote {unit_path}")
+			wrote = True
 	except OSError as exc:
 		if exc.errno == errno.EBUSY:
-			# the line the generic ending below would give is one that a rerun can never meet here
+			# the other ending's "run the same command again" is one that a rerun never meets here: the unit stays as it is
 			remedy = (f"{config_path} holds the settings. A file mounted on its own cannot be replaced: put the text "
 					  f"--print-unit prints (with the same flags) into it by hand, then run: systemctl daemon-reload, "
 					  f"systemctl enable --now -- {name}, and systemctl restart -- {name} if it runs")
@@ -3161,6 +3163,8 @@ def install_service(args, systemd_available=None, unit_dir=None, systemctl=None,
 			remedy = f"{config_path} holds the settings: run the same command again once the unit can be written"
 		print(f"cannot write unit {unit_path}: {exc}; {remedy}", file=sys.stderr)
 		return 1
+	if wrote:
+		print(f"Wrote {unit_path}")
 	written = f"{config_path} and {unit_path} are written"
 
 	def step(*cmd):
