@@ -2916,9 +2916,10 @@ _CONFIG_ONLY_EXEC_START = re.compile(r'ExecStart=%s --config %s\Z' % (_UNIT_WORD
 
 def _names_only_config(unit):
 	"""Whether a unit file's bytes run the program with nothing but --config PATH, as 1.74 and later write it, by this
-	rule only: one line starts with ExecStart (ExecStartPre= and the like count), and it is that ExecStart=. A unit 1.73
-	or earlier wrote over a config holds the setting flags given (the ntfy URL among them) on its ExecStart, so it is
-	not one; nor is one in any other form, or that is not UTF-8."""
+	rule only: one line starts with ExecStart (ExecStartPre= and the like count), and it is ExecStart= with the program,
+	--config and the path, each word as _quote_unit_arg writes it. A unit 1.73 or earlier wrote over a config holds the
+	setting flags given (the ntfy URL among them) on its ExecStart, so it is not one; nor is one in any other form, or
+	that is not UTF-8."""
 	try:
 		lines = unit.decode('utf-8').split('\n')
 	except UnicodeDecodeError:
