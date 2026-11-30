@@ -619,11 +619,15 @@ def test_a_unit_whose_exec_start_names_only_the_config_is_one_to_put_back(text):
     'ExecStart=\nExecStart=/usr/bin/firewatcher --config /etc/fw.conf',
     'ExecStartPre=/usr/bin/firewatcher --ntfy-url https://ntfy.example/topic\n'
     'ExecStart=/usr/bin/firewatcher --config /etc/fw.conf',
+    # systemd runs the last: an empty ExecStart= empties the list before it
+    'ExecStart=/usr/bin/firewatcher --config /etc/fw.conf\nExecStart=\nExecStart=/usr/bin/firewatcher -t 60 /etc/p.d',
+    'ExecStart=/usr/bin/firewatcher --config /etc/fw.conf\nExecStartPost=/usr/bin/firewatcher -t 60 /etc/p.d',
     '[Service]\nType=simple\n',
     '',
 ], ids=['1.73', 'a-flag-after', 'the-topic-after', 'a-flag-before', 'no-config', 'config-equals', 'trailing-space',
         'two-spaces', 'indented', 'spaced-equals', 'windows-line-ends', 'continued', 'continued-in-a-word', 'quoted-flags',
-        'open-quote', 'single-quotes', 'two-exec-starts', 'exec-start-pre', 'no-exec-start', 'empty'])
+        'open-quote', 'single-quotes', 'two-exec-starts', 'exec-start-pre', 'emptied-and-set-again', 'exec-start-post',
+        'no-exec-start', 'empty'])
 def test_a_unit_whose_exec_start_names_more_than_the_config_is_not(text):
     assert not fw._names_only_config(text.encode('utf-8'))
 
