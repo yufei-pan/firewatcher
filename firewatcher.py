@@ -31,7 +31,7 @@ import syslog
 import threading
 import zlib
 
-version = '1.74'
+version = '1.75'
 __version__ = version
 
 DEFAULT_OUTPUT_FOLDER = '/var/log/captured_messages/'
@@ -663,7 +663,11 @@ def load_patterns(pattern_files):
 		if not pattern_file:  # an empty name is no file: the config's reader drops one, so it is not a missing file to report
 			continue
 		if not os.path.exists(pattern_file):
-			print(f"Pattern file not found: {pattern_file}")
+			if os.path.isfile(pattern_file.rstrip(os.sep)):
+				# a slash names a folder, which os.path.exists does not see a file as
+				print(f"Pattern file {pattern_file} is a file, not a folder: drop the trailing slash")
+			else:
+				print(f"Pattern file not found: {pattern_file}")
 			continue
 		try:
 			# UTF-8 whatever the locale, as the log lines are read, a byte-order mark at the start read past. Bytes that are not UTF-8 refuse the file.
@@ -1367,6 +1371,15 @@ def write_config_file(path, text):
 		raise
 
 
+def _file_bytes(path):
+	"""The bytes the file at path (through a link) holds; None where it cannot be read."""
+	try:
+		with open(path, 'rb') as fh:
+			return fh.read()
+	except OSError:
+		return None
+
+
 def _remove_if_there(path):
 	try:
 		os.remove(path)
@@ -1374,25 +1387,39 @@ def _remove_if_there(path):
 		pass
 
 
-def replace_config_file(path, data, mode=None):
-	"""Write data over the config file at path (through a symlink, over its target), keeping the file's owner and, unless
-	mode is given, its mode: into a new file beside it, 0600 until the data is in it, synced, then renamed over it, so a
-	failure or a crash leaves the old text whole. The new file has one name, which a crash may leave behind: it is
-	removed first, so no copy of the settings stays. A file that cannot be renamed over because it is mounted on its own
-	(a bind mount of one file: EBUSY) is not written: the error goes to the caller, who says so."""
+def replace_file(path, data, mode=None, new_mode=None):
+	"""Write data as the file at path (through a symlink, as its target): into a new file beside it, 0600 until the data
+	is in it, synced, then renamed over it, so a failure or a crash leaves the old text whole, or no file where there was
+	none. A file that is there keeps its owner and, unless mode is given, its mode, each set on the new file only where it
+	differs from what the new file was made with; one that is not there is made with new_mode (None: it must be there).
+	The new file has one name, which a crash may leave behind: it is removed first, so no copy of the settings stays. A
+	file that cannot be renamed over because it is mounted on its own (a bind mount of one file: EBUSY) is not written:
+	the error goes to the caller, who says so."""
 	target = os.path.realpath(path)
-	old = os.stat(target)
-	mode = stat.S_IMODE(old.st_mode) if mode is None else mode
+	try:
+		old = os.stat(target)
+	except FileNotFoundError:
+		if new_mode is None:
+			raise
+		old = None
+	if mode is None:
+		mode = new_mode if old is None else stat.S_IMODE(old.st_mode)
 	temp = target + '.install.tmp'
 	_remove_if_there(temp)
 	fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
 	try:
 		with os.fdopen(fd, 'wb') as fh:
-			# chown first: it can clear the mode's set-id bits
-			os.fchown(fh.fileno(), old.st_uid, old.st_gid)
+			made = os.fstat(fh.fileno())
+			# Owner and mode are set only where the new file differs from the old one: a mount that refuses a chown or a
+			# chmod (NFS with root_squash, CIFS) takes the owner and mode the file already has. 1.74 wrote the unit in
+			# place with neither, and set both on every config it renamed over.
+			if old is not None and (made.st_uid, made.st_gid) != (old.st_uid, old.st_gid):
+				# chown first: it can clear the mode's set-id bits
+				os.fchown(fh.fileno(), old.st_uid, old.st_gid)
 			fh.write(data)
 			fh.flush()
-			os.fchmod(fh.fileno(), mode)
+			if stat.S_IMODE(os.fstat(fh.fileno()).st_mode) != mode:
+				os.fchmod(fh.fileno(), mode)
 			_fsync_fd(fh.fileno())
 		os.replace(temp, target)
 	except BaseException:
@@ -1559,9 +1586,10 @@ def _service_path(path, flagged):
 def _prepare_unit_settings(args, raw=None):
 	"""(settings, parsed command line) for a unit, which watches DEFAULT_PATTERNS_DIR when no pattern is given.
 
-	The pattern and --always-notify paths are made as the service reads them: systemd starts it in /, so one the config
-	holds is read under /, and one given as a flag is made absolute from the working directory, as --config and
-	--requires-mounts-for are, so the config an install writes names the file the install looked at."""
+	The paths (the pattern and --always-notify ones, the output and fallback folders, the position and log files) are
+	made as the service reads them: systemd starts it in /, so one the config holds is read under /, and one given as a
+	flag is made absolute from the working directory, as --config and --requires-mounts-for are, so the config an install
+	writes names what the install looked at and made."""
 	if getattr(args, '_resolved', False):
 		resolved, raw = args, args.raw if raw is None else raw
 	else:
@@ -1572,6 +1600,9 @@ def _prepare_unit_settings(args, raw=None):
 	resolved.pattern_file = [_service_path(path, flagged) for path in resolved.pattern_file]
 	flagged = getattr(raw, 'always_notify', None) is not None
 	resolved.always_notify = [_service_path(path, flagged) for path in resolved.always_notify]
+	for attr in ('output_folder', 'fallback_folder', 'position_file', 'log_file'):
+		# an empty flag (-o '') is not given: it means the default, and the path then is the config's
+		setattr(resolved, attr, _service_path(getattr(resolved, attr), bool(getattr(raw, attr, None))))
 	return resolved, raw
 
 
@@ -2877,6 +2908,26 @@ def _quote_unit_arg(value, program=False):
 	return '"' + value + '"'
 
 
+# ExecStart= with a program and --config PATH and nothing else, each word as _quote_unit_arg writes it: bare (no
+# whitespace, quote or backslash) or in double quotes, with a backslash before each escaped character
+_UNIT_WORD = r'(?:[^\s"\'\\]+|"(?:[^"\\\r]|\\.)*")'
+_CONFIG_ONLY_EXEC_START = re.compile(r'ExecStart=%s --config %s\Z' % (_UNIT_WORD, _UNIT_WORD))
+
+
+def _names_only_config(unit):
+	"""Whether a unit file's bytes run the program with nothing but --config PATH, as 1.74 and later write it, by this
+	rule only: one line starts with ExecStart (ExecStartPre= and the like count), and it is ExecStart= with the program,
+	--config and the path, each word as _quote_unit_arg writes it. A unit 1.73 or earlier wrote over a config holds the
+	setting flags given (the ntfy URL among them) on its ExecStart, so it is not one; nor is one in any other form, or
+	that is not UTF-8."""
+	try:
+		lines = unit.decode('utf-8').split('\n')
+	except UnicodeDecodeError:
+		return False
+	starts = [line for line in lines if line.lstrip().startswith('ExecStart')]
+	return len(starts) == 1 and _CONFIG_ONLY_EXEC_START.match(starts[0]) is not None
+
+
 
 def _quote_unit_path(path):
 	"""A path for RequiresMountsFor=, a space-separated list in which systemd expands % specifiers. A path
@@ -2953,7 +3004,8 @@ def _run_systemctl(systemctl, *cmd):
 
 
 def _looks_like_pattern_dir(path):
-	if os.path.isfile(path):
+	# without its trailing slash: isfile does not see a file under one, and the folder made there would fail
+	if os.path.isfile(path.rstrip(os.sep)):
 		return False
 	if os.path.isdir(path):
 		return True
@@ -2984,8 +3036,8 @@ def _seed_example_patterns(pattern_paths):
 
 def _render_install(args, raw=None, executable=None):
 	"""(settings, parsed command line, unit file name, unit text, config text, the config's bytes before, whether the
-	config holds a secret after the install, whether it did before), after every check the install runs; ConfigError or
-	ValueError when one refuses. The config text is what the install writes to the config, None when it leaves the file
+	config holds a secret after the install), after every check the install runs; ConfigError or ValueError when one
+	refuses. The config text is what the install writes to the config, None when it leaves the file
 	as it is; the bytes before are None when there is no config yet.
 	--print-unit and --install-service both call it, so a print shows what the install would write, or its refusal on the
 	config's rules; the pattern and executable checks are the install's own, and a print runs neither."""
@@ -3002,7 +3054,7 @@ def _render_install(args, raw=None, executable=None):
 		old = _config_values(text, path)
 		changes = dict((attr, value) for attr, value in given.items() if old.get(attr) != _as_read(_KIND[attr], value))
 		if not changes:
-			return resolved, raw, unit_name, unit_text, None, old_config, _holds_secret(old), _holds_secret(old)
+			return resolved, raw, unit_name, unit_text, None, old_config, _holds_secret(old)
 		config_text = _set_in_config(text, changes)
 		expected = dict(old)
 	else:
@@ -3016,7 +3068,7 @@ def _render_install(args, raw=None, executable=None):
 	if old_config and old_config.count(b'\r\n') == old_config.count(b'\n') > 0:
 		# every line of the file ends with CRLF, so the lines written do too (the reader takes both)
 		config_text = config_text.replace('\n', '\r\n')
-	return resolved, raw, unit_name, unit_text, config_text, old_config, _holds_secret(read), _holds_secret(old)
+	return resolved, raw, unit_name, unit_text, config_text, old_config, _holds_secret(read)
 
 
 def install_service(args, systemd_available=None, unit_dir=None, systemctl=None, executable=None, raw=None):
@@ -3032,7 +3084,7 @@ def install_service(args, systemd_available=None, unit_dir=None, systemctl=None,
 	# load, so a refusal does not follow them.
 	executable = executable or resolve_executable()
 	try:
-		resolved, raw, unit_name, unit_text, config_text, old_config, has_secret, had_secret = _render_install(
+		resolved, raw, unit_name, unit_text, config_text, old_config, has_secret = _render_install(
 			args, raw=raw, executable=executable)
 	except (ConfigError, ValueError) as exc:
 		print(str(exc), file=sys.stderr)
@@ -3056,10 +3108,10 @@ def install_service(args, systemd_available=None, unit_dir=None, systemctl=None,
 	unit_target = os.path.realpath(unit_path)
 	masked = unit_target == os.devnull
 	if masked or (os.path.exists(unit_target) and not os.path.isfile(unit_target)):
-		# The unit is written in place, so what is there takes the text, and a failed step then removes it as a file this run
-		# made: /dev/null itself for a masked unit (systemctl mask links the unit to it, and a masked unit cannot be enabled).
-		# A masked unit is refused whether or not /dev/null is there: where an earlier version removed it, the write would
-		# make a regular file at /dev/null. Any other link that leads nowhere is not this: it is written through.
+		# The unit is renamed over what is there: /dev/null itself for a masked unit (systemctl mask links the unit to it,
+		# and a masked unit cannot be enabled). A masked unit is refused whether or not /dev/null is there: where 1.70 to
+		# 1.73 removed it, the write would make a regular file at /dev/null. Any other link that leads nowhere is not this:
+		# it is written through.
 		if masked:
 			problem = f"masked (a link to {os.devnull}): systemctl unmask -- {shlex.quote(unit_name)}"
 			if not os.path.exists(os.devnull):
@@ -3076,26 +3128,26 @@ def install_service(args, systemd_available=None, unit_dir=None, systemctl=None,
 		problem = f"{exc} in {resolved.pattern_file}: the service would exit at start"
 		if stops(problem + ', so it is not installed', 'Warning: ' + problem + ' until the files are there'):
 			return 2
-	os.makedirs(resolved.output_folder, exist_ok=True)
-	# The config and unit this run creates, removed again if a later step fails, and the config it changes, put back.
-	# The output folder and the example patterns stay: they hold nothing that changes what the next install does.
-	created = []
-	changed_config = False
-	old_mode = back_mode = new_mode = None
+	try:
+		os.makedirs(resolved.output_folder, exist_ok=True)
+	except OSError as exc:
+		# a capture makes it too, and goes on in the fallback folder where it cannot: no reason to stop the install
+		print(f"Warning: cannot make the output folder {resolved.output_folder}: {exc.strerror or exc}; each capture tries "
+			  f"again", file=sys.stderr)
+	# Each file is written whole (a new config by an exclusive create, the others by a rename) and is valid by itself (the
+	# config was read back, the unit names only the config), and the same command, run again, writes the same two files
+	# and runs the same steps: so a step that fails leaves what is written, and its line says what is there and what to
+	# run. The one file put back is the old unit of a service that was running, where it names only the config, after
+	# enable --now, or a restart and its start, failed over it (put_back below).
 	try:
 		if old_config is None:
 			write_config_file(config_path, config_text)
-			created.append(config_path)
 		else:
 			old_mode = stat.S_IMODE(os.stat(config_path).st_mode)
-			# a put-back never makes a secret readable again, so a config that held one goes back as private as it is now
-			back_mode = old_mode & ~0o077 if had_secret else old_mode
-			if has_secret and old_mode & 0o077:
-				# a secret is not left where group or other can read it: the new file is made so, not changed after
-				new_mode = old_mode & ~0o077
+			# a secret is not left where group or other can read it: the new file is made so, not changed after
+			new_mode = old_mode & ~0o077 if has_secret and old_mode & 0o077 else None
 			if config_text is not None:
-				replace_config_file(config_path, config_text.encode('utf-8'), mode=new_mode)
-				changed_config = True
+				replace_file(config_path, config_text.encode('utf-8'), mode=new_mode)
 				print(f"Wrote the settings given into {config_path}")
 			elif new_mode is not None:
 				try:
@@ -3111,100 +3163,116 @@ def install_service(args, systemd_available=None, unit_dir=None, systemctl=None,
 		print(f'cannot write config {config_path}: {exc}'
 			  + ('' if old_config is None else '; set the settings in it by hand and install without them'), file=sys.stderr)
 		return 1
-
-	# What a failed step puts back or takes away: the unit this run replaced (its text), whether that unit was enabled
-	# before this run enabled it, and whether systemd has loaded the new text.
-	old_unit = None
-	was_enabled = False
-	loaded = False
-
-	def failed(message, returncode, enabled=False, stopped=False):
-		"""stopped: the unit was running and the restart that failed stopped it."""
-		print(message, file=sys.stderr)
-		# What this run did is undone, so the same command, run again, starts where this one did: what it created is
-		# removed, and the config and unit it changed are put back. What was there before this run stays as it was.
-		if enabled and not was_enabled:
-			# enable --now can fail at the start after it enabled the unit. Before the files go: systemd 219 refuses
-			# to disable a unit whose file is gone.
-			disable = _run_systemctl(systemctl, 'disable', '--', unit_name)
-			if getattr(disable, 'returncode', 0):
-				print(f"systemctl disable failed (exit {disable.returncode})", file=sys.stderr)
-		for path in created:
-			try:
-				os.remove(path)
-			except OSError as exc:
-				print(f"cannot remove {path}: {exc}", file=sys.stderr)
-			else:
-				print(f"Removed {path}, which this install created", file=sys.stderr)
-		if changed_config:
-			try:
-				replace_config_file(config_path, old_config, mode=back_mode)
-			except OSError as exc:
-				print(f"cannot put back {config_path}: {exc}", file=sys.stderr)
-			else:
-				print(f"Put back {config_path} as it was" + ('' if back_mode == old_mode else
-					  ", with group and other access off: it holds a secret"), file=sys.stderr)
-		if old_unit is not None:
-			try:
-				with open(unit_path, 'wb') as fh:
-					fh.write(old_unit)
-			except OSError as exc:
-				print(f"cannot put back {unit_path}: {exc}", file=sys.stderr)
-			else:
-				print(f"Put back {unit_path} as it was", file=sys.stderr)
-		if loaded:
-			# else a restart would start the new text systemd loaded, which names a config that is gone
-			_run_systemctl(systemctl, 'daemon-reload')
-		if stopped:
-			# a restart is a stop and a start: the service this run found running is stopped now, as the old files are back
-			start = _run_systemctl(systemctl, 'start', '--', unit_name)
-			if getattr(start, 'returncode', 0):
-				# reset-failed first: systemd refuses a start for a few seconds after too many (its start limit)
-				print(f"{unit_name} is stopped (systemctl start exited {start.returncode}): start it with: "
-					  f"systemctl reset-failed -- {unit_name}, then systemctl start -- {unit_name}", file=sys.stderr)
-			else:
-				print(f"Started {unit_name} again, with the files that were there", file=sys.stderr)
-		return returncode
-
+	name = shlex.quote(unit_name)
+	existed = os.path.isfile(unit_path)
+	unit_bytes = unit_text.encode('utf-8')
+	# read once, before it is replaced: whether it holds the text already, and what a failed step puts back. None where it
+	# cannot be read: a rename needs no read access to the file it replaces, so it is replaced, and not put back.
+	old_unit = _file_bytes(unit_path) if existed else None
+	wrote = False
 	try:
 		os.makedirs(unit_dir, exist_ok=True)
-		existed = os.path.isfile(unit_path)
-		if existed:
-			with open(unit_path, 'rb') as fh:
-				old_unit = fh.read()
-		with open(unit_path, 'w', encoding='utf-8') as fh:
-			if not existed:
-				# A dangling link is written through: the file this run created is its target, and the link stays.
-				created.append(os.path.realpath(unit_path) if os.path.islink(unit_path) else unit_path)
-			fh.write(unit_text)
+		# As the config is: a unit that holds this text already is not written. A unit file mounted on its own cannot be
+		# renamed over (EBUSY), so the text put in it by hand is what lets the same command go on to the systemctl steps.
+		if old_unit != unit_bytes:
+			replace_file(unit_path, unit_bytes, new_mode=0o644)
+			wrote = True
 	except OSError as exc:
-		return failed('cannot write unit %s: %s' % (unit_path, exc), 1)
-	print(f"Wrote {unit_path}")
-	reload = _run_systemctl(systemctl, 'daemon-reload')
-	if getattr(reload, 'returncode', 0):
-		return failed(f"systemctl daemon-reload failed (exit {reload.returncode})", reload.returncode)
-	loaded = True
+		if exc.errno == errno.EBUSY:
+			# a rerun meets the same EBUSY until the unit holds the text, so the text goes in by hand first: the rerun then
+			# writes no unit and goes on to the systemctl steps, as --no-enable and a running service decide them
+			remedy = (f"{config_path} holds the settings. A file mounted on its own cannot be replaced: put the text "
+					  f"--print-unit prints (with the same flags) into it by hand, then run the same command again")
+		else:
+			remedy = f"{config_path} holds the settings: run the same command again once the unit can be written"
+		print(f"cannot write unit {unit_path}: {exc}; {remedy}", file=sys.stderr)
+		return 1
+	if wrote:
+		print(f"Wrote {unit_path}")
+	written = f"{config_path} and {unit_path} are written"
+
+	def step(*cmd):
+		"""The exit status of a systemctl step, 0 when it worked."""
+		return getattr(_run_systemctl(systemctl, *cmd), 'returncode', 0) or 0
+
+	def put_back():
+		"""After enable --now, or a restart and its start, failed over a service that was running: the unit this run replaced,
+		back by the same rename and reloaded, where it names only the config. A crash then starts the service with that
+		unit, as 1.74 brought it back, and with what its own config path holds (another path's settings where this install
+		changed --config, as 1.74 did), without the unit settings this run added (a RequiresMountsFor=) until the same
+		command is run again. A service that was not running gains nothing from it: enable made the link, and a boot would
+		start the old unit with the new config and without those settings. A unit with settings on its ExecStart, as 1.73 and
+		earlier wrote it, is not put back: they would be readable by every local user again. (the failure line's words for
+		the files, whether the old unit is back, whether systemd loaded it)"""
+		if not (wrote and existed and was_active):
+			return written, False, False
+		if old_unit is None or not _names_only_config(old_unit):
+			why = 'it cannot be read' if old_unit is None else 'its ExecStart is not the form 1.74 and 1.75 write'
+			return f"{written} (the old unit is not put back: {why})", False, False
+		try:
+			replace_file(unit_path, old_unit)
+		except OSError as exc:
+			return f"{written} (the old unit cannot be put back: {exc})", False, False
+		back = (f"{config_path} is written, {unit_path} is put back as it was (its ExecStart names only --config, so it runs "
+				f"with the new config and without this run's unit settings)")
+		reload = step('daemon-reload')
+		if reload:
+			return f"{back} but not loaded (systemctl daemon-reload exited {reload})", True, False
+		return back, True, True
+
+	status = step('daemon-reload')
+	if status:
+		print(f"systemctl daemon-reload failed (exit {status}): {written}, and systemd has not loaded the unit: run the "
+			  f"same command again when systemctl daemon-reload works", file=sys.stderr)
+		return status
 	if resolved.no_enable:
 		if existed:
-			print(f"A running {unit_name} keeps its old settings until it restarts: systemctl restart -- {unit_name}")
+			print(f"A running {unit_name} keeps its old settings until it restarts: systemctl restart -- {name}")
 		return 0
-	was_active = False
-	if existed:
-		was_enabled = getattr(_run_systemctl(systemctl, 'is-enabled', '--quiet', '--', unit_name), 'returncode', 0) == 0
-		was_active = getattr(_run_systemctl(systemctl, 'is-active', '--quiet', '--', unit_name), 'returncode', 0) == 0
+	was_active = existed and step('is-active', '--quiet', '--', unit_name) == 0
 	# '--': a name starting with '-' is a name, not an option.
-	enable = _run_systemctl(systemctl, 'enable', '--now', '--', unit_name)
-	if getattr(enable, 'returncode', 0):
-		return failed(f"systemctl enable --now failed (exit {enable.returncode})", enable.returncode, enabled=True)
-	if was_active:
-		# enable --now starts a unit that is stopped and leaves a running one alone, with the command line and settings
-		# it started with: the topic of a 1.73 unit stays in its process list until it restarts
-		restart = _run_systemctl(systemctl, 'restart', '--', unit_name)
-		if getattr(restart, 'returncode', 0):
-			return failed(f"systemctl restart failed (exit {restart.returncode})", restart.returncode, enabled=True, stopped=True)
+	status = step('enable', '--now', '--', unit_name)
+	if status:
+		# a start that fails for a unit that runs (a mount the new unit needs that cannot be made) leaves its process alone
+		state = f"{unit_name} still runs with the settings it started with" if was_active else f"{unit_name} is not started"
+		files, back, _loaded = put_back()
+		# systemctl enable --now would run the unit that is there: the new one only where it was not put back
+		print(f"systemctl enable --now failed (exit {status}): {files}, and {state}. When what stopped it is fixed, run "
+			  f"the same command again" + ('' if back else f", or: systemctl enable --now -- {name}"
+			  + (f" && systemctl restart -- {name}" if was_active else '')), file=sys.stderr)
+		return status
+	if not was_active:
+		print(f"Enabled and started {unit_name}")
+		return 0
+	# enable --now starts a unit that is stopped and leaves a running one alone, with the command line and settings it
+	# started with: the topic of a 1.73 unit stays in its process list until it restarts
+	status = step('restart', '--', unit_name)
+	if not status:
 		print(f"Enabled and restarted {unit_name}, which was running")
 		return 0
-	print(f"Enabled and started {unit_name}")
+	# a restart is a stop and a start: the service this run found running is stopped now, and a start may still work
+	start = step('start', '--', unit_name)
+	if start:
+		files, back, loaded = put_back()
+		if loaded:
+			# the unit it ran with before this run
+			again = step('start', '--', unit_name)
+			if not again:
+				print(f"systemctl restart failed (exit {status}), and so did systemctl start (exit {start}): {files}, and "
+					  f"{unit_name} is started again with it. When what stopped it is fixed, run the same command again",
+					  file=sys.stderr)
+				return status
+			start = f"{start}, then {again} with the old unit"
+		# reset-failed first: systemd refuses a start for a few seconds after too many (its start limit); a daemon-reload
+		# before it where the old unit is back but not loaded, as systemd starts the unit it has loaded
+		reload = 'systemctl daemon-reload, then ' if back and not loaded else ''
+		rerun = '; when what stopped it is fixed, run the same command again' if back else ''
+		print(f"systemctl restart failed (exit {status}), and {unit_name} is stopped (systemctl start exited {start}): "
+			  f"{files}; start it with: {reload}systemctl reset-failed -- {name}, then systemctl start -- {name}{rerun}",
+			  file=sys.stderr)
+		return status
+	print(f"systemctl restart failed (exit {status}); started {unit_name} again with systemctl start, with the new "
+		  f"settings", file=sys.stderr)
 	return 0
 
 
@@ -3248,7 +3316,7 @@ def build_parser():
 	parser.add_argument('pattern_file', type=str, nargs='*', help='Pattern files or directories. Files ending with .regex load regex patterns. '
 					 'Other files load fnmatch (bash like) patterns with * wildcards added at both ends. '
 					 'A directory (such as /etc/firewatcher/patterns.d) loads every non-hidden pattern file inside it. '
-					 'Optional for --install-service / --print-unit (defaults to /etc/firewatcher/patterns.d) and --uninstall-service. --install-service writes a relative path absolute, from the folder it runs in.')
+					 'Optional for --install-service / --print-unit (defaults to /etc/firewatcher/patterns.d) and --uninstall-service.')
 	parser.add_argument('--log-file', type=str, help='Path to the log file to monitor. Default: the journal (journalctl) when journald runs, else /var/log/syslog, else /var/log/messages.')
 	# Never implemented; still accepted so existing units that pass it keep starting.
 	parser.add_argument('--workers', type=int, default=1, help=argparse.SUPPRESS)
@@ -3271,7 +3339,7 @@ def build_parser():
 	parser.add_argument('--resume-max', type=int, default=None, metavar='SEC', help='At start, the most seconds of journal read back from the saved position: lines logged while firewatcher was stopped, and --capture-time of context before them. 0: none. Default: %d.' % DEFAULT_RESUME_MAX)
 	parser.add_argument('--delete-after-months', type=int, default=None, help='Delete logs after this many months. (will only delete files in YYYY-MM format) Default: 0 (never by age; the free-space floor can still delete the oldest months).')
 	svc = parser.add_mutually_exclusive_group()
-	svc.add_argument('--install-service', action='store_true', help='Install and enable a systemd unit for this command line: the settings given go into the config file, which the unit names, and a unit that was running is restarted. Warns and exits if systemd is not available.')
+	svc.add_argument('--install-service', action='store_true', help='Install and enable a systemd unit for this command line: the settings given go into the config file, which the unit names, a relative path among them written absolute from the folder the install runs in, and a unit that was running is restarted. Warns and exits if systemd is not available.')
 	svc.add_argument('--print-unit', action='store_true', help='Print the systemd unit that --install-service would write, then exit. Works without systemd. It runs the config checks, not the install\'s pattern and executable checks.')
 	svc.add_argument('--uninstall-service', action='store_true', help='Disable and remove the systemd unit. Warns and exits if systemd is not available.')
 	parser.add_argument('--unit-name', type=str, default=DEFAULT_UNIT_NAME, help='systemd unit name (default: firewatcher).')

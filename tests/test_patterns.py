@@ -100,6 +100,17 @@ def test_load_patterns_skips_missing_file(tmp_path, capsys):
     assert 'Pattern file not found' in capsys.readouterr().out
 
 
+def test_load_patterns_says_a_trailing_slash_is_the_fault_for_a_file_that_is_there(tmp_path, capsys):
+    # a slash names a folder: os.path.exists does not see a file behind one, and "not found" is wrong for a file that is there
+    plain = tmp_path / 'p.txt'
+    plain.write_text('HIT\n')
+    assert fw.load_patterns([str(plain) + '/']) == {}
+    assert capsys.readouterr().out == 'Pattern file %s/ is a file, not a folder: drop the trailing slash\n' % plain
+    # a path with a slash that is not there is missing
+    assert fw.load_patterns([str(tmp_path / 'nope.txt') + '/']) == {}
+    assert capsys.readouterr().out == 'Pattern file not found: %s/\n' % (tmp_path / 'nope.txt')
+
+
 def test_load_patterns_skips_invalid_regex(tmp_path, capsys):
     f = tmp_path / 'p.regex'
     f.write_text('(\nvalid_pattern\n')
