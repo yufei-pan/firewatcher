@@ -1371,13 +1371,13 @@ def write_config_file(path, text):
 		raise
 
 
-def _file_holds(path, data):
-	"""Whether the file at path (through a link) holds exactly data; False where it cannot be read."""
+def _file_bytes(path):
+	"""The bytes the file at path (through a link) holds; None where it cannot be read."""
 	try:
 		with open(path, 'rb') as fh:
-			return fh.read(len(data) + 1) == data
+			return fh.read()
 	except OSError:
-		return False
+		return None
 
 
 def _remove_if_there(path):
@@ -2908,6 +2908,25 @@ def _quote_unit_arg(value, program=False):
 	return '"' + value + '"'
 
 
+# ExecStart= with a program and --config PATH and nothing else, each word as _quote_unit_arg writes it: bare (no
+# whitespace, quote or backslash) or in double quotes, with a backslash before each escaped character
+_UNIT_WORD = r'(?:[^\s"\'\\]+|"(?:[^"\\\r]|\\.)*")'
+_CONFIG_ONLY_EXEC_START = re.compile(r'ExecStart=%s --config %s\Z' % (_UNIT_WORD, _UNIT_WORD))
+
+
+def _names_only_config(unit):
+	"""Whether a unit file's bytes run the program with nothing but --config PATH, as 1.74 and later write it, by this
+	rule only: one line starts with ExecStart (ExecStartPre= and the like count), and it is that ExecStart=. A unit 1.73
+	or earlier wrote over a config holds the setting flags given (the ntfy URL among them) on its ExecStart, so it is
+	not one; nor is one in any other form, or that is not UTF-8."""
+	try:
+		lines = unit.decode('utf-8').split('\n')
+	except UnicodeDecodeError:
+		return False
+	starts = [line for line in lines if line.lstrip().startswith('ExecStart')]
+	return len(starts) == 1 and _CONFIG_ONLY_EXEC_START.match(starts[0]) is not None
+
+
 
 def _quote_unit_path(path):
 	"""A path for RequiresMountsFor=, a space-separated list in which systemd expands % specifiers. A path
@@ -3114,10 +3133,11 @@ def install_service(args, systemd_available=None, unit_dir=None, systemctl=None,
 		# a capture makes it too, and goes on in the fallback folder where it cannot: no reason to stop the install
 		print(f"Warning: cannot make the output folder {resolved.output_folder}: {exc.strerror or exc}; each capture tries "
 			  f"again", file=sys.stderr)
-	# Nothing below is undone. Each file is written whole (a new config by an exclusive create, the others by a rename) and
-	# is valid by itself (the config was read back, the unit names only the config), and the same command, run again,
-	# writes the same two files and runs the same steps: so a step that fails leaves what is written, and its line says
-	# what is there and what to run.
+	# Each file is written whole (a new config by an exclusive create, the others by a rename) and is valid by itself (the
+	# config was read back, the unit names only the config), and the same command, run again, writes the same two files
+	# and runs the same steps: so a step that fails leaves what is written, and its line says what is there and what to
+	# run. The one file put back is an old unit that names only the config, after enable --now, or a restart and its
+	# start, failed over it (put_back below).
 	try:
 		if old_config is None:
 			write_config_file(config_path, config_text)
@@ -3145,12 +3165,15 @@ def install_service(args, systemd_available=None, unit_dir=None, systemctl=None,
 	name = shlex.quote(unit_name)
 	existed = os.path.isfile(unit_path)
 	unit_bytes = unit_text.encode('utf-8')
+	# read once, before it is replaced: whether it holds the text already, and what a failed step puts back. None where it
+	# cannot be read: a rename needs no read access to the file it replaces, so it is replaced, and not put back.
+	old_unit = _file_bytes(unit_path) if existed else None
 	wrote = False
 	try:
 		os.makedirs(unit_dir, exist_ok=True)
 		# As the config is: a unit that holds this text already is not written. A unit file mounted on its own cannot be
 		# renamed over (EBUSY), so the text put in it by hand is what lets the same command go on to the systemctl steps.
-		if not (existed and _file_holds(unit_path, unit_bytes)):
+		if old_unit != unit_bytes:
 			replace_file(unit_path, unit_bytes, new_mode=0o644)
 			wrote = True
 	except OSError as exc:
@@ -3171,6 +3194,27 @@ def install_service(args, systemd_available=None, unit_dir=None, systemctl=None,
 		"""The exit status of a systemctl step, 0 when it worked."""
 		return getattr(_run_systemctl(systemctl, *cmd), 'returncode', 0) or 0
 
+	def put_back():
+		"""After enable --now, or a restart and its start, failed: the unit this run replaced, back by the same rename and
+		reloaded, where it names only the config. A crash or a boot then starts the service with that unit, as 1.74 brought
+		it back, and with what its config holds now: the new settings, where it names this config. A unit of 1.73 or
+		earlier stays replaced: its ExecStart holds the settings it was given, the ntfy URL among them, where any local
+		user reads them. (the failure line's words for the files, whether the old unit is back, whether systemd loaded it)"""
+		if not (wrote and existed):
+			return written, False, False
+		if old_unit is None or not _names_only_config(old_unit):
+			why = 'it cannot be read' if old_unit is None else 'its ExecStart names more than --config'
+			return f"{written} (the old unit is not put back: {why})", False, False
+		try:
+			replace_file(unit_path, old_unit)
+		except OSError as exc:
+			return f"{written} (the old unit cannot be put back: {exc})", False, False
+		back = f"{config_path} is written, {unit_path} is put back as it was (its ExecStart names only --config)"
+		reload = step('daemon-reload')
+		if reload:
+			return f"{back} but not loaded (systemctl daemon-reload exited {reload})", True, False
+		return back, True, True
+
 	status = step('daemon-reload')
 	if status:
 		print(f"systemctl daemon-reload failed (exit {status}): {written}, and systemd has not loaded the unit: run the "
@@ -3186,9 +3230,11 @@ def install_service(args, systemd_available=None, unit_dir=None, systemctl=None,
 	if status:
 		# a start that fails for a unit that runs (a mount the new unit needs that cannot be made) leaves its process alone
 		state = f"{unit_name} still runs with the settings it started with" if was_active else f"{unit_name} is not started"
-		print(f"systemctl enable --now failed (exit {status}): {written}, and {state}. When what stopped it is fixed, run "
-			  f"the same command again, or: systemctl enable --now -- {name}"
-			  + (f" && systemctl restart -- {name}" if was_active else ''), file=sys.stderr)
+		files, back, _loaded = put_back()
+		# systemctl enable --now would run the unit that is there: the new one only where it was not put back
+		print(f"systemctl enable --now failed (exit {status}): {files}, and {state}. When what stopped it is fixed, run "
+			  f"the same command again" + ('' if back else f", or: systemctl enable --now -- {name}"
+			  + (f" && systemctl restart -- {name}" if was_active else '')), file=sys.stderr)
 		return status
 	if not was_active:
 		print(f"Enabled and started {unit_name}")
@@ -3202,9 +3248,22 @@ def install_service(args, systemd_available=None, unit_dir=None, systemctl=None,
 	# a restart is a stop and a start: the service this run found running is stopped now, and a start may still work
 	start = step('start', '--', unit_name)
 	if start:
-		# reset-failed first: systemd refuses a start for a few seconds after too many (its start limit)
+		files, back, loaded = put_back()
+		if loaded:
+			# the unit it ran with before this run
+			again = step('start', '--', unit_name)
+			if not again:
+				print(f"systemctl restart failed (exit {status}), and so did systemctl start (exit {start}): {files}, and "
+					  f"{unit_name} is started again with it. When what stopped it is fixed, run the same command again",
+					  file=sys.stderr)
+				return status
+			start = f"{start}, then {again} with the old unit"
+		# reset-failed first: systemd refuses a start for a few seconds after too many (its start limit); a daemon-reload
+		# before it where the old unit is back but not loaded, as systemd starts the unit it has loaded
+		reload = 'systemctl daemon-reload, then ' if back and not loaded else ''
 		print(f"systemctl restart failed (exit {status}), and {unit_name} is stopped (systemctl start exited {start}): "
-			  f"{written}; start it with: systemctl reset-failed -- {name}, then systemctl start -- {name}", file=sys.stderr)
+			  f"{files}; start it with: {reload}systemctl reset-failed -- {name}, then systemctl start -- {name}",
+			  file=sys.stderr)
 		return status
 	print(f"systemctl restart failed (exit {status}); started {unit_name} again with systemctl start, with the new "
 		  f"settings", file=sys.stderr)

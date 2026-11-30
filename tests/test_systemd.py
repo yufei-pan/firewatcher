@@ -303,7 +303,8 @@ OLD_UNIT = '[Service]\nExecStart=/bin/sh -t 60 --ntfy-url https://ntfy.example/o
 def test_a_failed_enable_over_a_unit_leaves_the_new_files_and_says_whether_the_old_service_runs(tmp_path, capsys, running):
     # enable --now starts a unit that is stopped and leaves a running one alone, so a failure there (a mount the new unit
     # needs that cannot be made) leaves its process running with the settings it started with. 1.74 put the old unit and
-    # config back.
+    # config back; 1.75 puts back only a unit that names nothing but the config, and this one, as 1.73 and earlier wrote
+    # it over a config, has the settings on its ExecStart, where any local user reads them.
     unit_dir = tmp_path / 'system'
     unit_dir.mkdir()
     unit = unit_dir / 'firewatcher.service'
@@ -319,10 +320,12 @@ def test_a_failed_enable_over_a_unit_leaves_the_new_files_and_says_whether_the_o
     with open(fw.DEFAULT_CONFIG_PATH) as config:
         assert config.read() == '[watch]\npatterns = %s\ncapture_time = 15\n' % P
     err = capsys.readouterr().err
-    assert ('firewatcher.service still runs with the settings it started with' in err) == running
-    assert ('firewatcher.service is not started' in err) != running
-    assert err.endswith('When what stopped it is fixed, run the same command again, or: systemctl enable --now -- '
-                        'firewatcher.service' + (' && systemctl restart -- firewatcher.service' if running else '') + '\n')
+    assert err == ('systemctl enable --now failed (exit 3): %s and %s are written (the old unit is not put back: its '
+                   'ExecStart names more than --config), and firewatcher.service %s. When what stopped it is fixed, run the '
+                   'same command again, or: systemctl enable --now -- firewatcher.service%s\n'
+                   % (fw.DEFAULT_CONFIG_PATH, unit, 'still runs with the settings it started with' if running else
+                      'is not started', ' && systemctl restart -- firewatcher.service' if running else ''))
+    assert 'ntfy.example' not in unit.read_text()
 
 
 def test_a_failed_daemon_reload_over_a_unit_leaves_the_new_files_and_stops_nothing(tmp_path, capsys):
@@ -393,6 +396,7 @@ def test_a_failed_restart_starts_the_service_again_with_the_new_files(tmp_path, 
 
 
 def test_a_restart_that_fails_and_a_start_that_fails_too_says_the_service_is_stopped(tmp_path, capsys):
+    # the old unit, as 1.73 and earlier wrote it over a config, has the settings on its ExecStart: it is not put back
     unit_dir = tmp_path / 'system'
     unit_dir.mkdir()
     unit_path = unit_dir / 'firewatcher.service'
@@ -404,8 +408,238 @@ def test_a_restart_that_fails_and_a_start_that_fails_too_says_the_service_is_sto
     assert unit_path.read_text() != OLD_UNIT
     err = capsys.readouterr().err
     assert err == ('systemctl restart failed (exit 6), and firewatcher.service is stopped (systemctl start exited 5): %s and '
-                   '%s are written; start it with: systemctl reset-failed -- firewatcher.service, then systemctl start -- '
-                   'firewatcher.service\n' % (fw.DEFAULT_CONFIG_PATH, unit_path))
+                   '%s are written (the old unit is not put back: its ExecStart names more than --config); start it with: '
+                   'systemctl reset-failed -- firewatcher.service, then systemctl start -- firewatcher.service\n'
+                   % (fw.DEFAULT_CONFIG_PATH, unit_path))
+
+
+def unit_174(config_path, executable='/usr/local/bin/firewatcher'):
+    """A unit as 1.74 wrote it: its ExecStart names only the config. Its program is not the one the tests install, so an
+    install replaces it."""
+    return ('[Unit]\nDescription=firewatcher: persist log context around incident patterns\nAfter=systemd-journald.socket '
+            'network-online.target\nWants=network-online.target\n\n[Service]\nType=simple\nUser=root\nExecStart=%s --config '
+            '%s\nRestart=always\nRestartSec=5\nTimeoutStopSec=30\nKillSignal=SIGINT\nExecReload=/bin/kill -HUP $MAINPID\n'
+            'StandardOutput=journal\nStandardError=journal\n\n[Install]\nWantedBy=multi-user.target\n'
+            % (fw._quote_unit_arg(executable, program=True), fw._quote_unit_arg(str(config_path))))
+
+
+def over_a_174_unit(tmp_path, mode=0o640):
+    """(the unit's path, its text, the install's command line) for an install whose new unit differs from the 1.74 unit
+    there, which names the config the install writes into"""
+    unit_dir = tmp_path / 'system'
+    unit_dir.mkdir()
+    unit = unit_dir / 'firewatcher.service'
+    old = unit_174(fw.DEFAULT_CONFIG_PATH)
+    unit.write_text(old)
+    os.chmod(str(unit), mode)
+    with open(fw.DEFAULT_CONFIG_PATH, 'w') as config:
+        config.write('[watch]\npatterns = %s\n' % P)
+    return unit, old, parse_cli(['--install-service', '-t', '15', '--requires-mounts-for', '/mnt/nas'])
+
+
+@pytest.mark.parametrize('running', [True, False])
+def test_a_failed_enable_puts_back_an_old_unit_that_names_only_the_config_and_starts_nothing(tmp_path, capsys, running):
+    # The new unit needs a mount that cannot be made. 1.75 as first built left it, so a crash of the running service, or a
+    # boot, started the new unit, which failed, and the service stayed down; 1.74 put back both files. The old unit holds
+    # no setting, so it goes back, by the same rename, and is loaded: the process enable --now left running runs on, and
+    # comes back with it after a crash, with the config's new settings; one that was not running is not started.
+    unit, old, args = over_a_174_unit(tmp_path)
+    systemctl = Systemctl(str(unit), lambda cmd: 3 if enabling(cmd) else 0 if running or 'is-active' not in cmd else 3)
+    assert fw.install_service(args, systemd_available=True, unit_dir=str(unit.parent), executable='/bin/sh',
+                              systemctl=systemctl) == 3
+    assert systemctl.verbs() == ['daemon-reload', 'is-active', 'enable', 'daemon-reload']
+    # enable --now saw the new unit, the reload after it the old one, as it was, with its mode
+    assert 'RequiresMountsFor=/mnt/nas' in systemctl.texts[2] and systemctl.texts[3] == old
+    assert unit.read_text() == old and unit.stat().st_mode & 0o7777 == 0o640 and os.listdir(str(unit.parent)) == [unit.name]
+    with open(fw.DEFAULT_CONFIG_PATH) as config:
+        assert config.read() == '[watch]\npatterns = %s\ncapture_time = 15\n' % P
+    assert capsys.readouterr().err == (
+        'systemctl enable --now failed (exit 3): %s is written, %s is put back as it was (its ExecStart names only --config), '
+        'and firewatcher.service %s. When what stopped it is fixed, run the same command again\n'
+        % (fw.DEFAULT_CONFIG_PATH, unit, 'still runs with the settings it started with' if running else 'is not started'))
+    # the same command, run again once the mount works, writes the new unit and restarts the service with it
+    systemctl = Systemctl(str(unit))
+    assert fw.install_service(args, systemd_available=True, unit_dir=str(unit.parent), executable='/bin/sh',
+                              systemctl=systemctl) == 0
+    assert 'RequiresMountsFor=/mnt/nas' in unit.read_text() and systemctl.verbs()[-1] == 'restart'
+
+
+def test_a_failed_restart_and_start_put_back_an_old_unit_that_names_only_the_config_and_start_it(tmp_path, capsys):
+    # a restart is a stop and a start: after both failed, the service is stopped, and the unit it ran with is put back and
+    # started, as 1.74 did with both files
+    unit, old, args = over_a_174_unit(tmp_path)
+    starts = []
+
+    def fails(cmd):
+        if cmd[0] == 'restart':
+            return 6
+        if cmd[0] == 'start':
+            starts.append(cmd)
+            return 5 if len(starts) == 1 else 0
+        return 0
+
+    systemctl = Systemctl(str(unit), fails)
+    assert fw.install_service(args, systemd_available=True, unit_dir=str(unit.parent), executable='/bin/sh',
+                              systemctl=systemctl) == 6
+    assert systemctl.verbs() == ['daemon-reload', 'is-active', 'enable', 'restart', 'start', 'daemon-reload', 'start']
+    assert systemctl.calls[-1][0] == ('start', '--', 'firewatcher.service')
+    # the first start had the new unit, the reload and the second start the old one
+    assert systemctl.texts[4] != old and systemctl.texts[5] == systemctl.texts[6] == old == unit.read_text()
+    assert 'capture_time = 15' in systemctl.configs[-1]
+    captured = capsys.readouterr()
+    assert captured.err == (
+        'systemctl restart failed (exit 6), and so did systemctl start (exit 5): %s is written, %s is put back as it was '
+        '(its ExecStart names only --config), and firewatcher.service is started again with it. When what stopped it is '
+        'fixed, run the same command again\n' % (fw.DEFAULT_CONFIG_PATH, unit))
+    assert 'Enabled and' not in captured.out
+
+
+def test_a_unit_that_holds_the_new_text_already_is_not_put_back(tmp_path, capsys):
+    # this run did not replace it, so there is nothing to put back: no write, no second reload
+    unit_dir = tmp_path / 'system'
+    unit = unit_dir / 'firewatcher.service'
+    argv = ['--install-service', '--no-enable', P]
+    assert fw.install_service(parse_cli(argv), systemd_available=True, unit_dir=str(unit_dir), systemctl=ok_systemctl,
+                              executable='/bin/sh') == 0
+    assert fw._names_only_config(unit.read_bytes())
+    before = aged_stamp(unit)
+    capsys.readouterr()
+    systemctl = Systemctl(str(unit), lambda cmd: 3 if enabling(cmd) else 0)
+    assert fw.install_service(parse_cli(argv[:1] + argv[2:]), systemd_available=True, unit_dir=str(unit_dir),
+                              systemctl=systemctl, executable='/bin/sh') == 3
+    assert systemctl.verbs() == ['daemon-reload', 'is-active', 'enable'] and stamp(unit) == before
+    assert capsys.readouterr().err.startswith('systemctl enable --now failed (exit 3): %s and %s are written, and '
+                                              % (fw.DEFAULT_CONFIG_PATH, unit))
+
+
+def test_an_old_unit_that_cannot_be_read_is_not_put_back(tmp_path, capsys, monkeypatch):
+    # what it held is not known: it is replaced, as a rename needs no read access, and stays replaced
+    unit, old, args = over_a_174_unit(tmp_path)
+    real_open = open
+
+    def refused_for_the_unit(path, *a, **kw):
+        if str(path) == str(unit):
+            raise PermissionError(errno.EACCES, 'Permission denied', str(path))
+        return real_open(path, *a, **kw)
+
+    monkeypatch.setattr(fw, 'open', refused_for_the_unit, raising=False)
+    systemctl = Systemctl(str(unit), lambda cmd: 3 if enabling(cmd) else 0)
+    assert fw.install_service(args, systemd_available=True, unit_dir=str(unit.parent), executable='/bin/sh',
+                              systemctl=systemctl) == 3
+    assert systemctl.verbs() == ['daemon-reload', 'is-active', 'enable'] and unit.read_text() != old
+    assert '%s and %s are written (the old unit is not put back: it cannot be read), and' % (fw.DEFAULT_CONFIG_PATH, unit) \
+        in capsys.readouterr().err
+
+
+@pytest.mark.parametrize('failing, refused', [('enable', 'rename'), ('enable', 'reload'), ('restart', 'rename'),
+                                              ('restart', 'reload'), ('restart', 'start')])
+def test_a_put_back_that_is_refused_says_so_and_what_to_run(tmp_path, capsys, monkeypatch, failing, refused):
+    unit, old, args = over_a_174_unit(tmp_path)
+    renames = []
+    real_replace = os.replace
+
+    def replace(src, dst):
+        if dst == str(unit):
+            renames.append(dst)
+            if refused == 'rename' and len(renames) == 2:
+                raise OSError(errno.ENOSPC, 'No space left on device')
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(fw.os, 'replace', replace)
+    counts = {}
+
+    def fails(cmd):
+        counts[cmd[0]] = counts.get(cmd[0], 0) + 1
+        if cmd[0] == failing:
+            return 3 if failing == 'enable' else 6
+        if cmd[0] == 'start':
+            return 5 if counts['start'] == 1 else 4
+        if cmd[0] == 'daemon-reload' and counts['daemon-reload'] == 2 and refused == 'reload':
+            return 7
+        return 0
+
+    systemctl = Systemctl(str(unit), fails)
+    assert fw.install_service(args, systemd_available=True, unit_dir=str(unit.parent), executable='/bin/sh',
+                              systemctl=systemctl) == (3 if failing == 'enable' else 6)
+    assert len(renames) == 2 and [name for name in os.listdir(str(unit.parent))] == [unit.name]
+    assert (unit.read_text() == old) == (refused != 'rename')
+    verbs = ['daemon-reload', 'is-active', 'enable'] + (['restart', 'start'] if failing == 'restart' else [])
+    if refused != 'rename':
+        verbs.append('daemon-reload')
+    if refused == 'start':
+        verbs.append('start')
+    assert systemctl.verbs() == verbs
+    conf, name = fw.DEFAULT_CONFIG_PATH, 'firewatcher.service'
+    files = {'rename': '%s and %s are written (the old unit cannot be put back: [Errno 28] No space left on device)'
+                       % (conf, unit),
+             'reload': '%s is written, %s is put back as it was (its ExecStart names only --config) but not loaded '
+                       '(systemctl daemon-reload exited 7)' % (conf, unit),
+             'start': '%s is written, %s is put back as it was (its ExecStart names only --config)' % (conf, unit)}[refused]
+    if failing == 'enable':
+        expected = ('systemctl enable --now failed (exit 3): %s, and %s still runs with the settings it started with. When '
+                    'what stopped it is fixed, run the same command again%s\n'
+                    % (files, name, ', or: systemctl enable --now -- %s && systemctl restart -- %s' % (name, name)
+                       if refused == 'rename' else ''))
+    else:
+        expected = ('systemctl restart failed (exit 6), and %s is stopped (systemctl start exited 5%s): %s; start it with: '
+                    '%ssystemctl reset-failed -- %s, then systemctl start -- %s\n'
+                    % (name, ', then 4 with the old unit' if refused == 'start' else '', files,
+                       'systemctl daemon-reload, then ' if refused == 'reload' else '', name, name))
+    assert capsys.readouterr().err == expected
+
+
+@pytest.mark.parametrize('text', [
+    'ExecStart=/usr/bin/firewatcher --config /etc/firewatcher/firewatcher.conf',
+    'ExecStart="/opt/my tools/firewatcher" --config "/etc/fw dir/a \\"b\\" 100%%.conf"',
+    'ExecStart=/usr/bin/firewatcher --config /etc/fw/$$HOME.conf',
+    '[Unit]\nDescription=x\n\n[Service]\nExecStart=/usr/bin/firewatcher --config /etc/fw.conf\nExecReload=/bin/kill -HUP '
+    '$MAINPID\n# ExecStart=/usr/bin/firewatcher -t 60 --config /etc/fw.conf\n',
+], ids=['bare', 'quoted', 'dollar', 'commented-out'])
+def test_a_unit_whose_exec_start_names_only_the_config_is_one_to_put_back(text):
+    assert fw._names_only_config(text.encode('utf-8'))
+
+
+@pytest.mark.parametrize('text', [
+    OLD_UNIT,
+    'ExecStart=/usr/bin/firewatcher --config /etc/fw.conf -t 60',
+    'ExecStart=/usr/bin/firewatcher --config /etc/fw.conf --ntfy-url https://ntfy.example/topic',
+    'ExecStart=/usr/bin/firewatcher -t 60 --config /etc/fw.conf',
+    'ExecStart=/usr/bin/firewatcher /etc/firewatcher/patterns.d',
+    'ExecStart=/usr/bin/firewatcher --config=/etc/fw.conf',
+    'ExecStart=/usr/bin/firewatcher --config /etc/fw.conf ',
+    'ExecStart=/usr/bin/firewatcher  --config /etc/fw.conf',
+    ' ExecStart=/usr/bin/firewatcher --config /etc/fw.conf',
+    'ExecStart = /usr/bin/firewatcher --config /etc/fw.conf',
+    'ExecStart=/usr/bin/firewatcher --config /etc/fw.conf\r\n',
+    'ExecStart=/usr/bin/firewatcher --config /etc/fw.conf \\\n  --ntfy-url https://ntfy.example/topic',
+    'ExecStart=/usr/bin/firewatcher --config /etc/fw.conf\\\n--ntfy-url=https://ntfy.example/topic',
+    'ExecStart=/usr/bin/firewatcher --config "/etc/fw.conf" "-t" "60"',
+    'ExecStart=/usr/bin/firewatcher --config "/etc/fw.conf --ntfy-url x',
+    "ExecStart=/usr/bin/firewatcher --config '/etc/fw.conf' -t 60",
+    'ExecStart=\nExecStart=/usr/bin/firewatcher --config /etc/fw.conf',
+    'ExecStartPre=/usr/bin/firewatcher --ntfy-url https://ntfy.example/topic\n'
+    'ExecStart=/usr/bin/firewatcher --config /etc/fw.conf',
+    '[Service]\nType=simple\n',
+    '',
+], ids=['1.73', 'a-flag-after', 'the-topic-after', 'a-flag-before', 'no-config', 'config-equals', 'trailing-space',
+        'two-spaces', 'indented', 'spaced-equals', 'windows-line-ends', 'continued', 'continued-in-a-word', 'quoted-flags',
+        'open-quote', 'single-quotes', 'two-exec-starts', 'exec-start-pre', 'no-exec-start', 'empty'])
+def test_a_unit_whose_exec_start_names_more_than_the_config_is_not(text):
+    assert not fw._names_only_config(text.encode('utf-8'))
+
+
+def test_a_unit_that_is_not_utf8_is_not_one_to_put_back():
+    assert not fw._names_only_config(b'ExecStart=/usr/bin/firewatcher --config /etc/fw\xff.conf')
+
+
+def test_every_unit_this_version_writes_is_one_to_put_back(tmp_path):
+    # the next install's put-back reads what this one wrote
+    for path in (str(tmp_path / 'fw.conf'), str(tmp_path / 'a b "c" 100% $x \\ d.conf')):
+        with open(path, 'w') as config:
+            config.write('[watch]\npatterns = %s\n' % P)
+        for executable in ('/usr/local/bin/firewatcher', '/opt/my "fw" 100% $dir/firewatcher'):
+            text = fw.render_unit_file(parse_cli(['--print-unit', '--config', path]), executable=executable)
+            assert fw._names_only_config(text.encode('utf-8')), text
 
 
 @pytest.mark.parametrize('failing', ['enable', 'daemon-reload'])
