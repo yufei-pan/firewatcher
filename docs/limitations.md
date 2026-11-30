@@ -87,18 +87,17 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   systemd then loads what is there; renamed into place, the old unit stays whole until the new one is complete.
 - Revisit when: an operator installs onto a read-only config, or into a unit file mounted on its own.
 - Approved: chief's decision C285, 2026-11-29: "(a) known limitation"; the unit file mounted on its own was added to this
-  entry under the same decision ("When 1.75 widens it by a unit file mounted on its own, that is the same entry widened
-  under C285; no new question").
+  entry under the same decision ("the same entry widened under C285").
 
-### A crash after a failed install over a 1.73 unit starts the new unit
+### A crash after a failed install over a unit with settings on its ExecStart starts the new unit
 - Kind: known limitation
-- What the operator sees: an install over a running firewatcher whose unit 1.73 or earlier wrote with setting flags on its
-  `ExecStart`, where `enable --now` fails (for example on a `--requires-mounts-for` mount that cannot be made), exits 1,
-  says the service still runs and that the old unit is not put back, and leaves the process running. If it dies, or the
-  host reboots, before the operator fixes the cause and runs the same command again, systemd starts the new unit, which
-  fails the same way, and the service stays down (a real run on systemd 257: still down 60 s after a kill). 1.74 put the
-  old unit back, and the service ran again 5 s after the kill. A unit whose `ExecStart` names only `--config` (one 1.74 or
-  later wrote) is put back, and comes back as with 1.74.
+- What the operator sees: an install over a running firewatcher whose unit has the settings on its `ExecStart` (as 1.73
+  and earlier wrote it, the ntfy URL among them), where `enable --now` fails (for example on a `--requires-mounts-for`
+  mount that cannot be made), exits 1, says the service still runs and that the old unit is not put back, and leaves the
+  process running. If it dies, or the host reboots, before the operator fixes the cause and runs the same command again,
+  systemd starts the new unit, which fails the same way, and the service stays down. 1.74 put the old unit back, and the
+  service came back. A running service whose unit names only `--config` (1.74 and later write it so) is put back, and
+  comes back as with 1.74.
 - Why: put back, such a unit brings its settings, the ntfy URL among them, back onto `ExecStart`, where every local user
   reads them; 1.74 took them off.
 - Revisit when: an operator meets it.
