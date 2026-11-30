@@ -89,3 +89,19 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Approved: chief's decision C285, 2026-11-29: "(a) known limitation"; the unit file mounted on its own was added to this
   entry under the same decision ("When 1.75 widens it by a unit file mounted on its own, that is the same entry widened
   under C285; no new question").
+
+### A crash after a failed install over a 1.73 unit starts the new unit
+- Kind: known limitation
+- What the operator sees: an install over a running firewatcher whose unit 1.73 or earlier wrote with setting flags on its
+  `ExecStart`, where `enable --now` fails (for example on a `--requires-mounts-for` mount that cannot be made), exits 1,
+  says the service still runs and that the old unit is not put back, and leaves the process running. If it dies, or the
+  host reboots, before the operator fixes the cause and runs the same command again, systemd starts the new unit, which
+  fails the same way, and the service stays down (a real run on systemd 257: still down 60 s after a kill). 1.74 put the
+  old unit back, and the service ran again 5 s after the kill. A unit whose `ExecStart` names only `--config` (one 1.74 or
+  later wrote) is put back, and comes back as with 1.74.
+- Why: put back, such a unit brings its settings, the ntfy URL among them, back onto `ExecStart`, where every local user
+  reads them; 1.74 took them off.
+- Revisit when: an operator meets it.
+- Approved: the user's answer, 2026-11-30, "Config-only unit back (Recommended)": "Put back only an old unit that names
+  nothing but --config (one 1.74 or 1.75 wrote), reload and start it. Comes back after a crash as in 1.74; no flags
+  return. A 1.73-era unit is not put back."
