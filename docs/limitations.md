@@ -36,9 +36,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
     before that entry. The executable test holds only where journald recorded the executable: an earlier run of a copy
     killed before journald read it has its echo read back. In a container with its own PID namespace, journald records
     the host's PID, not the one this process sees, so the PID test does not hold there (the executable test there is not
-    measured), and where the container reads the host's journal, a host process whose PID number, process name and boot
-    equal firewatcher's is taken as its own (its matches are dropped); rare, since a host's low PIDs are not `python3`.
-    A service's children carry their own `_PID` on systemd 257 (the 1.77 design
+    measured). A service's children carry their own `_PID` on systemd 257 (the 1.77 design
     check, 2026-12-14, on journald 257: parent and child on one stream got different `_PID`), so a child's error line
     that holds a pattern is matched (1.76 took it as the copy's own under the copy's name); before 257 a child's output
     may carry the service's `_PID` (not measured on 219), and then the PID test takes it as its own, and an
@@ -155,8 +153,8 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   mount that cannot be made), exits 1, says the service still runs and that the old unit is not put back, and leaves the
   process running. If it dies, or the host reboots, before the operator fixes the cause and runs the same command again,
   systemd starts the new unit, which fails the same way, and the service stays down. 1.74 put the old unit back, and the
-  service came back. A running service whose unit has no flags on its `ExecStart` (the program, at most one more word,
-  and `--config PATH`; 1.74 and later write it so) is put back, and comes back as with 1.74.
+  service came back. A running service whose unit has no flag but `--config` on its `ExecStart` (the program, at most one
+  more word, and `--config PATH`; 1.74 and later write it so) is put back, and comes back as with 1.74.
 - Why: put back, such a unit brings its settings, the ntfy URL among them, back onto `ExecStart`, where every local user
   reads them; 1.74 took them off.
 - Revisit when: an operator meets it.
