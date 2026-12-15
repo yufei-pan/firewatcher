@@ -3,7 +3,7 @@
 Approved known limitations and deferrals. Reviewers: read this first, and don't raise these again.
 
 ### Where firewatcher reads text, it tells its own lines by name
-- Kind: deferred (1.78)
+- Kind: known limitation
 - What the operator sees: on the journal read from a saved position (the default), firewatcher tells its own entries by
   their journal fields. Where it reads text instead (`--log-file`, a syslog file, and the journal with
   `--position-file ''`, `--filter-only`, a position file another firewatcher holds, or a journalctl that cannot resume),
@@ -46,11 +46,13 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   before 257) by this process's PID, process name and boot id. The entry's `_SYSTEMD_UNIT` would tell a unit's own too,
   but it names the whole unit and would hide every other program that shares it (cron's jobs run in one unit); the code
   does not read it.
-- Plan (1.78): the user's answer to the question in docs/progress.md decides: a known limitation, or reading every
-  journal source through `journalctl -o export`, which ends the journal cases and leaves a log file with the name rule.
-- Revisit when: that answer is given; started right after 1.77 is released.
+- Revisit when: an operator hits it, or reading every journal source through `journalctl -o export` is wanted (it would end
+  the journal cases and leave a log file with the name rule).
 - Noted: 2026-12-14, the 1.77 design check and build (1.76's three cases: the path text is gone everywhere, the name
-  rule stays for text only), and its final review (the same day); a deferral, not asked.
+  rule stays for text only), and its final review (the same day).
+- Approved: chief's decision C763, 2026-12-14 (not the user's words; the user may reverse it): option (A), a known limitation
+  with the README line to set `SyslogIdentifier=firewatcher`. Undo: "read every journal source through journalctl's export
+  format".
 
 ### A capture's context lines are marked by their text, and a copy's earlier run is told by its interpreter's path
 - Kind: deferred (1.78)
