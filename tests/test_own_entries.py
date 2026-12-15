@@ -1,6 +1,9 @@
 """firewatcher's own lines on the journal read with a position (1.77, GitHub issue #3): each entry is judged once, by
-the fields journald and the writer give it, never by its text; text sources keep the name rule (test_matching.py)."""
+the fields journald and the writer give it, never by its text; text sources keep the name rule (test_matching.py). A
+capture marks each line by that answer (1.78), and the position file records the executable of the run that saved it
+(1.78)."""
 import io
+import json
 import os
 import re
 import sys
@@ -11,19 +14,22 @@ import pytest
 import firewatcher as fw
 from conftest import incident_logs
 from test_matching import loaded_as
-from test_position import FakeJournalctl, FOLLOW, T, cursor
+from test_position import FakeJournalctl, FOLLOW, T, cursor, this_exe
 
 # The facts of the process the tests below pretend to be: a copy started as firewatch, run by Python 3.11, since 5000000
 # microseconds on journald's monotonic clock
 THIS = dict(pid='4242', boot='c' * 32, comm='python3', exe='/usr/bin/python3.11', started_as='firewatch')
 STARTED = 5000000
 AFTER = str(STARTED + 1)
+# the interpreter of an earlier run, before an upgrade changed its path (uv's Python folders carry the patch level)
+OLD_EXE = '/opt/old-python/cpython-3.14.10/bin/python3.14'
 
 
-def judge(**facts):
+def judge(saved_exe=None, **facts):
     values = dict(THIS, **facts)
     return fw._OwnEntries(*(None if values[name] is None else values[name].encode()
-                            for name in ('pid', 'boot', 'comm', 'exe', 'started_as')), started=STARTED)
+                            for name in ('pid', 'boot', 'comm', 'exe', 'started_as')), started=STARTED,
+                          saved_exe=saved_exe)
 
 
 def fields(**values):
@@ -97,6 +103,26 @@ def test_this_process_must_be_known_for_r3(missing):
     for entry in (dict(SYSLOG_IDENTIFIER='firewatch', _PID='77', _EXE='/usr/bin/python3.11'),
                   dict(SYSLOG_IDENTIFIER='firewatch', _PID='77'), dict(_PID='77', _EXE='/usr/bin/python3.11'), dict(_PID='77')):
         assert judge(**{missing: None})(fields(**entry)) is False, entry
+
+
+@pytest.mark.parametrize('entry, own', [
+    # this process's executable, and the one of the run that saved the position (1.77 knew only the first)
+    (dict(SYSLOG_IDENTIFIER='firewatch', _PID='77', _EXE='/usr/bin/python3.11'), True),
+    (dict(SYSLOG_IDENTIFIER='firewatch', _PID='77', _EXE=OLD_EXE), True),
+    # a third executable, none recorded, or another name with the saved one
+    (dict(SYSLOG_IDENTIFIER='firewatch', _PID='77', _EXE='/usr/local/sbin/firewatch'), False),
+    (dict(SYSLOG_IDENTIFIER='firewatch', _PID='77'), False),
+    (dict(SYSLOG_IDENTIFIER='python3', _PID='77', _EXE=OLD_EXE), False),
+    (dict(_PID='77', _EXE=OLD_EXE), False),
+])
+def test_r3_also_takes_the_executable_of_the_run_that_saved_the_position(entry, own):
+    assert judge(saved_exe=OLD_EXE.encode())(fields(**entry)) is own
+    # where this process's own cannot be read, the saved one still counts, and only it
+    assert judge(saved_exe=OLD_EXE.encode(), exe=None)(fields(**entry)) is (own and entry.get('_EXE') == OLD_EXE)
+    # without a saved one (a file 1.77 wrote, or none), as 1.77
+    assert judge()(fields(**entry)) is (own and entry.get('_EXE') == THIS['exe'])
+    # and never without the name it was started under
+    assert judge(saved_exe=OLD_EXE.encode(), started_as=None)(fields(**entry)) is False
 
 
 @pytest.mark.skipif(not os.path.exists('/proc/self/comm'), reason='needs /proc')
@@ -197,28 +223,72 @@ def other(value, k=1):
     return ('0' if value[0] != '0' else '1') + value[1:]
 
 
-def watch(tmp_path, monkeypatch, *entries, module=fw):
-    """capture_messages of module (firewatcher, or a copy loaded under another name) on a first start that reads entries
-    from journalctl -o export; the lines that opened a capture, and, after them, the lines marked as matched."""
+def watched(tmp_path, monkeypatch, *entries, module=fw, position=None):
+    """capture_messages of module (firewatcher, or a copy loaded under another name) on the journal: a first start that
+    reads entries from journalctl -o export, or, with position (a JournalPosition), a start from it, for which the caller
+    has set up FakeJournalctl; the output folder."""
     if module is not fw:
         monkeypatch.setattr(module, 'select', fw.select)  # the tests' feeds, as for firewatcher itself
-    FakeJournalctl(monkeypatch, first=(list(entries), 0))
+    if position is None:
+        FakeJournalctl(monkeypatch, first=(list(entries), 0))
+        position = module.JournalPosition(str(tmp_path / 'journal.position'), now=T)
     pattern = tmp_path / 'p.txt'
     pattern.write_text('HIT\n')
     out = tmp_path / 'out'
-    position = module.JournalPosition(str(tmp_path / 'journal.position'), now=T)
     module.capture_messages(FOLLOW, module.load_patterns([str(pattern)]), capture_time=60, output_folder=str(out),
                             compress_after_months=0, delete_after_months=0, journal_position=position)
+    return out
+
+
+def watch(tmp_path, monkeypatch, *entries, module=fw):
+    """watched() on a first start; the lines that opened a capture, and, after them, the lines marked as matched."""
+    out = watched(tmp_path, monkeypatch, *entries, module=module)
     openers, marked = [], []
     for log in incident_logs(out):
         shown = re.sub(r'\x1b\[[0-9;]*m', '', log.read_text(encoding='utf-8')).splitlines()
         opener = next(line.split('Matched line:', 1)[1].strip() for line in shown if line.startswith('Matched line:'))
         openers.append(opener.split(': ', 1)[1] if ']: ' in opener else opener)
-        # the context, the opener's own line among it (marked by the text rule, as display only), then the lines after
+        # the context, the opener's own line among it, then the lines after
         body = shown[next(n for n, line in enumerate(shown) if line.startswith('Logs since')) + 1:]
         at = next(n for n, line in enumerate(body) if (line[3:] if line.startswith('-> ') else line).strip() == opener)
         marked.extend(line[3:].split(': ', 1)[1] for line in body[at + 1:] if line.startswith('-> '))
     return openers, marked
+
+
+def openers_of(out):
+    """The message of the line that opened each capture, after its identifier."""
+    found = []
+    for log in incident_logs(out):
+        shown = re.sub(r'\x1b\[[0-9;]*m', '', log.read_text(encoding='utf-8')).splitlines()
+        found.append(next(line.split('Matched line:', 1)[1].strip() for line in shown
+                          if line.startswith('Matched line:')).split(': ', 1)[1])
+    return found
+
+
+def bodies(out):
+    """Each capture's lines from its context to its end, in the order written: (marked ->, the message after the
+    identifier)."""
+    found = []
+    for log in incident_logs(out):
+        shown = re.sub(r'\x1b\[[0-9;]*m', '', log.read_text(encoding='utf-8')).splitlines()
+        body = []
+        for line in shown[next(n for n, line in enumerate(shown) if line.startswith('Logs since')) + 1:]:
+            if line.startswith('-' * 80):
+                break
+            marked = line.startswith('-> ')
+            body.append((marked, (line[3:] if marked else line).split(': ', 1)[1].strip()))
+        found.append(body)
+    return found
+
+
+def resumed(tmp_path, monkeypatch, record, cursor_run, reverse_run, module=fw):
+    """watched() from a position file that holds record (the cursor of the entry stored at T with the text 'saved'):
+    journalctl prints cursor_run from that entry on and reverse_run back from it, then follows with nothing more."""
+    FakeJournalctl(monkeypatch, cursor=(cursor_run, 0), reverse=(reverse_run, 0), follow=([], 0))
+    path = tmp_path / 'journal.position'
+    path.write_text(json.dumps(record))
+    return watched(tmp_path, monkeypatch, module=module,
+                   position=module.JournalPosition(str(path), context_time=60, now=T + 10))
 
 
 @needs_proc
@@ -316,6 +386,154 @@ def test_a_copy_named_after_another_program_matches_that_programs_entries(tmp_pa
         export(2, 'HIT again from sshd', SYSLOG_IDENTIFIER='sshd', _PID='4242', _COMM='sshd'),
         module=copy)
     assert openers == ['error: HIT from the real sshd'] and marked == ['HIT again from sshd']
+
+
+# --- the marks on a capture's lines: each by the reader's answer for it (1.78) ---
+
+STARTUP_HIT = "Monitoring ['journalctl'] for patterns: {'fnmatch': {'*HIT*'}}"
+
+
+@needs_proc
+@pytest.mark.parametrize('block_bytes', [fw.BUFFER_BLOCK_BYTES, 1], ids=['open block', 'sealed blocks'])
+def test_context_lines_are_marked_by_the_readers_answer_not_by_their_text(tmp_path, monkeypatch, block_bytes):
+    # 1.77 marked the lines before the match by the text rule: its own startup line under the interpreter's name was
+    # marked -> as if it matched, in the capture file and in the excerpt the LLM and the events receiver get. With a block
+    # of one byte, every line is sealed (compressed) as it comes.
+    monkeypatch.setattr(fw, 'BUFFER_BLOCK_BYTES', block_bytes)
+    pid, boot, comm, exe = this_process()
+    own = dict(SYSLOG_IDENTIFIER='python3', _PID=pid, _BOOT_ID=boot, _COMM=comm, _EXE=exe,
+               __MONOTONIC_TIMESTAMP=str(fw._STARTED_MONOTONIC + 1))
+    out = watched(
+        tmp_path, monkeypatch,
+        export(1, STARTUP_HIT, **own),
+        export(2, 'quiet', SYSLOG_IDENTIFIER='app', _PID='7'),
+        export(3, 'Matched line:    HIT echoed under its tag', SYSLOG_IDENTIFIER='firewatcher', _PID='9'),
+        export(4, 'HIT from another process', SYSLOG_IDENTIFIER='app', _PID='7'),
+        export(5, 'Matched line:    HIT from another process', **own),
+        export(6, 'HIT again', SYSLOG_IDENTIFIER='app', _PID='7'))
+    assert bodies(out) == [[(False, STARTUP_HIT), (False, 'quiet'), (False, 'Matched line:    HIT echoed under its tag'),
+                            (True, 'HIT from another process'), (False, 'Matched line:    HIT from another process'),
+                            (True, 'HIT again')]]
+
+
+def test_the_line_that_opens_a_capture_is_marked_under_a_name_the_text_rule_takes_as_its_own(tmp_path, monkeypatch):
+    # a copy started as sshd: the real sshd's line opens the capture by its fields, and 1.77 left it unmarked by the text
+    copy = loaded_as(tmp_path, monkeypatch, ['/opt/site/sshd'])
+    out = watched(
+        tmp_path, monkeypatch,
+        export(1, 'quiet', SYSLOG_IDENTIFIER='app', _PID='7'),
+        export(2, 'error: HIT from the real sshd', SYSLOG_IDENTIFIER='sshd', _PID='4242', _COMM='sshd', _EXE='/usr/sbin/sshd'),
+        module=copy)
+    assert bodies(out) == [[(False, 'quiet'), (True, 'error: HIT from the real sshd')]]
+
+
+def test_lines_read_back_from_before_the_saved_entry_are_marked_by_the_readers_answer(tmp_path, monkeypatch):
+    # the read back at a restart judges its entries as the read on from there does (R2 cannot hold for them: they are older
+    # than this process): firewatcher's tag is its own, the real sshd's line is not, for a copy started as sshd
+    copy = loaded_as(tmp_path, monkeypatch, ['/opt/site/sshd'])
+    saved = export(0, 'saved', SYSLOG_IDENTIFIER='app', _PID='7')
+    out = resumed(
+        tmp_path, monkeypatch, {'cursor': cursor(0, 'saved'), 'time': T},
+        cursor_run=[saved, export(5, 'HIT after the restart', SYSLOG_IDENTIFIER='app', _PID='7')],
+        reverse_run=[saved,
+                     export(-10, 'error: HIT from the real sshd before the stop', SYSLOG_IDENTIFIER='sshd', _PID='4242',
+                            _COMM='sshd', _EXE='/usr/sbin/sshd'),
+                     export(-20, 'Matched line:    HIT echoed by the run before', SYSLOG_IDENTIFIER='firewatcher', _PID='9')],
+        module=copy)
+    assert bodies(out) == [[(False, 'Matched line:    HIT echoed by the run before'),
+                            (True, 'error: HIT from the real sshd before the stop'), (False, 'saved'),
+                            (True, 'HIT after the restart')]]
+
+
+def test_a_text_source_keeps_the_text_rule_for_its_marks(tmp_path):
+    # a log file has only the text: a line tagged firewatcher's way is its own there, as in 1.77
+    src = tmp_path / 'src.log'
+    src.write_text('Dec 14 10:00:00 host firewatcher[12]: Matched line:    HIT echoed\n'
+                   'Dec 14 10:00:01 host app[7]: HIT earlier\nDec 14 10:00:02 host app[7]: quiet\n'
+                   'Dec 14 10:00:03 host app[7]: HIT now\n')
+    pattern = tmp_path / 'p.txt'
+    pattern.write_text('HIT\n')
+    out = tmp_path / 'out'
+    fw.capture_messages(['cat', str(src)], fw.load_patterns([str(pattern)]), capture_time=60, output_folder=str(out),
+                        compress_after_months=0, delete_after_months=0)
+    assert bodies(out) == [[(False, 'Matched line:    HIT echoed'), (True, 'HIT earlier'), (False, 'quiet'),
+                            (True, 'HIT now')]]
+
+
+# --- the executable of the run that saved the position (1.78) ---
+
+@pytest.mark.parametrize('exe', [b'/usr/bin/python3.11', b'/opt/py \xff\xfe/bin/python3', None],
+                         ids=['utf-8', 'not utf-8', 'unknown'])
+def test_each_save_records_the_runs_executable_and_the_next_start_reads_it_back(tmp_path, exe):
+    path = tmp_path / 'journal.position'
+    position = fw.JournalPosition(str(path), now=T)
+    assert position.saved_exe is None and position.exe is None
+    position.exe = exe
+    shown = None if exe is None else exe.decode('utf-8', 'surrogateescape')
+    for k in (1, 2):
+        position.saw(cursor(k, 'a'), T + k, 100.0 * k)
+        position.save()
+        text = path.read_text(encoding='utf-8')
+        # a path's bytes in any encoding, written as JSON's ASCII
+        assert all(ord(ch) < 128 for ch in text) and json.loads(text) == {'cursor': cursor(k, 'a'), 'time': T + k, 'exe': shown}
+        assert fw.JournalPosition(str(path), now=T + 5).saved_exe == exe
+
+
+@pytest.mark.parametrize('record', [
+    {'cursor': cursor(0, 'a'), 'time': T},
+    # read by time: a position too old, or a 1.69 file with no cursor; and a time that is no number (the last lines)
+    {'cursor': cursor(0, 'a'), 'time': T - 7200},
+    {'time': T, 'line': 1, 'sha1': 'x' * 40},
+    {'cursor': cursor(0, 'a'), 'time': 'soon'},
+], ids=['resumes', 'too old', '1.69', 'no time'])
+def test_the_saved_executable_is_read_however_the_start_reads_the_journal(tmp_path, record):
+    # each of these reads the key, however the start then reads the journal (from the cursor, by time, or the last lines)
+    path = tmp_path / 'journal.position'
+    path.write_text(json.dumps(dict(record, exe=OLD_EXE)))
+    assert fw.JournalPosition(str(path), now=T + 10).saved_exe == OLD_EXE.encode()
+
+
+@pytest.mark.parametrize('exe', ['absent', None, '', 7, ['/usr/bin/python3'], '\ud800'],
+                         ids=['1.77 file', 'null', 'empty', 'number', 'list', 'no surrogateescape'])
+def test_a_missing_or_damaged_executable_is_none_and_the_rest_of_the_file_still_counts(tmp_path, exe):
+    record = {'cursor': cursor(0, 'a'), 'time': T}
+    if exe != 'absent':
+        record['exe'] = exe
+    path = tmp_path / 'journal.position'
+    path.write_text(json.dumps(record))
+    position = fw.JournalPosition(str(path), context_time=60, now=T + 10)
+    assert position.saved_exe is None and position.cursor == cursor(0, 'a') and position.note is None
+
+
+@pytest.mark.parametrize('saved_exe', [OLD_EXE, 'absent'], ids=['recorded', '1.77 file'])
+def test_a_copys_run_before_an_interpreter_upgrade_is_told_by_the_executable_the_position_records(tmp_path, monkeypatch,
+                                                                                                 saved_exe):
+    # a copy started as firewatch, under its own tag, killed after it saved its position; its Python was upgraded to
+    # another path before the restart (uv's Python folders carry the patch level), so its echo carries the old _EXE.
+    # 1.77 knew only this process's executable and captured that echo again; a program of that name run by a third
+    # executable is another program
+    copy = loaded_as(tmp_path, monkeypatch, ['/opt/site/firewatch'])
+    before = dict(SYSLOG_IDENTIFIER='firewatch', _PID='77', _BOOT_ID='d' * 32, _COMM='python3', _EXE=OLD_EXE)
+    record = {'cursor': cursor(0, 'saved'), 'time': T}
+    if saved_exe != 'absent':
+        record['exe'] = saved_exe
+    saved = export(0, 'saved', SYSLOG_IDENTIFIER='app', _PID='7')
+    out = resumed(
+        tmp_path, monkeypatch, record,
+        cursor_run=[saved, export(1, 'Matched line:    HIT echoed by the killed run', **before),
+                    export(2, 'HIT from a program named firewatch', **dict(before, _EXE='/usr/local/sbin/firewatch')),
+                    export(3, 'after', SYSLOG_IDENTIFIER='app', _PID='7')],
+        reverse_run=[saved, export(-10, 'Matched line:    HIT echoed before the stop', **before)],
+        module=copy)
+    recorded = saved_exe != 'absent'
+    assert bodies(out) == [[(not recorded, 'Matched line:    HIT echoed before the stop'), (False, 'saved'),
+                            (not recorded, 'Matched line:    HIT echoed by the killed run'),
+                            (True, 'HIT from a program named firewatch'), (False, 'after')]]
+    # the capture opened at the first line that is not its own
+    assert openers_of(out) == ['HIT from a program named firewatch' if recorded else
+                               'Matched line:    HIT echoed by the killed run']
+    # and the position this run saved records its own executable for the next start
+    assert json.loads((tmp_path / 'journal.position').read_text())['exe'] == this_exe()
 
 
 # --- syslog: firewatcher's name from the start of the watch ---

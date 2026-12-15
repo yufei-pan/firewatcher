@@ -31,7 +31,7 @@ import syslog
 import threading
 import zlib
 
-version = '1.77'
+version = '1.78'
 __version__ = version
 
 DEFAULT_OUTPUT_FOLDER = '/var/log/captured_messages/'
@@ -44,7 +44,8 @@ DEFAULT_PATTERNS_DIR = '/etc/firewatcher/patterns.d'
 DEFAULT_MIN_FREE_PERCENT = 1.0
 # Memory for the lines kept before a match (compressed), which with capture_time bounds that context.
 DEFAULT_BUFFER_MAX_MB = 16
-# Per-line cost in that buffer's open block beyond the str itself (sys.getsizeof): the tuple, the read time.
+# Per-line cost in that buffer's open block beyond the str itself (sys.getsizeof on 3.11): the tuple of three 64, the read
+# time 24, the list's pointer to the tuple 8; the own flag is a shared bool.
 BUFFER_LINE_OVERHEAD = 96
 # Text gathered before a block of that buffer is compressed, and each compressed block's own bookkeeping.
 BUFFER_BLOCK_BYTES = 64 * 1024
@@ -2124,26 +2125,29 @@ class ContextBuffer(object):
 	zlib, so a busy host keeps several times more context in the same memory. Over max_bytes, the oldest
 	block goes first; the newest block (or open block) always stays. Each line has a sequence number (lines read so far; at a
 	restart, the lines read back that the buffer keeps, numbered from 1), so a capture can leave out what an earlier capture
-	already holds.
+	already holds, and keeps the reader's answer to whether it is firewatcher's own, so a capture marks it by the judgement
+	that decided it. A text source's answer is always False: its lines are marked by the text rule (the matcher's find: the
+	pattern's match, which also skips firewatcher's own text lines).
 	"""
 
 	def __init__(self, max_age, max_bytes):
 		self.max_age = max_age
 		self.max_bytes = max_bytes
-		# (first_time, last_time, first_seq, count, read times, encoded lengths, compressed text, memory)
+		# (first_time, last_time, first_seq, count, read times, encoded lengths, compressed text, memory, own flags: a byte
+		# per line)
 		self.blocks = deque()
-		self.lines = []  # the open block: (read_time, line)
+		self.lines = []  # the open block: (read_time, line, own)
 		self.first_seq = None  # of self.lines[0]
 		self.text_bytes = 0  # in the open block
 		self.lines_memory = 0  # of the open block
 		self.memory = 0
 		self.dropped_until = None  # read time of the newest line a cap pushed out
 
-	def append(self, read_time, seq, line):
+	def append(self, read_time, seq, line, own):
 		lines = self.lines
 		if not lines:
 			self.first_seq = seq
-		lines.append((read_time, line))
+		lines.append((read_time, line, own))
 		self.text_bytes += len(line)
 		size = sys.getsizeof(line) + BUFFER_LINE_OVERHEAD
 		self.lines_memory += size
@@ -2159,10 +2163,10 @@ class ContextBuffer(object):
 			self._trim(read_time)
 
 	def refill(self, lines):
-		"""Fill the empty buffer from (read_time, line) pairs given newest first (the journal read back at a restart), a
-		block at a time, until they end or the next block would take the buffer past max_bytes; the newest block always
-		goes in, as in append. Returns how many lines it took, numbered from 1, the oldest. Over the cap, the pairs left
-		are not read on: they would be the oldest, which the buffer drops first."""
+		"""Fill the empty buffer from (read_time, line, own) triples given newest first (the journal read back at a
+		restart), a block at a time, until they end or the next block would take the buffer past max_bytes; the newest
+		block always goes in, as in append. Returns how many lines it took, numbered from 1, the oldest. Over the cap, the
+		triples left are not read on: they would be the oldest, which the buffer drops first."""
 		blocks = []  # newest first
 		memory = 0
 
@@ -2178,8 +2182,8 @@ class ContextBuffer(object):
 			return True
 
 		chunk, text_bytes, chunk_memory = [], 0, 0
-		for read_time, line in lines:
-			chunk.append((read_time, line))
+		for read_time, line, own in lines:
+			chunk.append((read_time, line, own))
 			text_bytes += len(line)
 			chunk_memory += sys.getsizeof(line) + BUFFER_LINE_OVERHEAD
 			if text_bytes >= BUFFER_BLOCK_BYTES or chunk_memory >= BUFFER_OPEN_MEMORY:
@@ -2190,26 +2194,29 @@ class ContextBuffer(object):
 			if chunk:
 				take(chunk)
 		count = 0
-		for times, lengths, text, size in reversed(blocks):
-			self.blocks.append((times[0], times[-1], count + 1, len(times), times, lengths, text, size))
+		for times, lengths, text, size, owns in reversed(blocks):
+			self.blocks.append((times[0], times[-1], count + 1, len(times), times, lengths, text, size, owns))
 			count += len(times)
 		self.memory += memory
 		return count
 
 	@staticmethod
 	def _pack(lines):
-		"""(read times, lengths, compressed text, memory) of a block of (read_time, line) pairs, oldest first."""
-		strings = [line for _read_time, line in lines]
-		times = array.array('d', [read_time for read_time, _line in lines])
+		"""(read times, lengths, compressed text, memory, own flags) of a block of (read_time, line, own) triples, oldest
+		first."""
+		strings = [line for _read_time, line, _own in lines]
+		times = array.array('d', [read_time for read_time, _line, _own in lines])
 		# Lengths in characters: the block is decoded whole before it is split again.
 		lengths = array.array('L', map(len, strings))
+		owns = bytes(1 if own else 0 for _read_time, _line, own in lines)
 		text = zlib.compress(''.join(strings).encode('utf-8', 'replace'), 1)
-		memory = len(text) + times.itemsize * len(times) + lengths.itemsize * len(lengths) + BUFFER_BLOCK_OVERHEAD
-		return times, lengths, text, memory
+		memory = (len(text) + times.itemsize * len(times) + lengths.itemsize * len(lengths) + len(owns)
+				  + BUFFER_BLOCK_OVERHEAD)
+		return times, lengths, text, memory, owns
 
 	def _seal(self):
-		times, lengths, text, memory = self._pack(self.lines)
-		self.blocks.append((times[0], times[-1], self.first_seq, len(times), times, lengths, text, memory))
+		times, lengths, text, memory, owns = self._pack(self.lines)
+		self.blocks.append((times[0], times[-1], self.first_seq, len(times), times, lengths, text, memory, owns))
 		self.memory += memory - self.lines_memory
 		self.lines = []
 		self.text_bytes = 0
@@ -2221,7 +2228,7 @@ class ContextBuffer(object):
 			self.memory -= self.blocks.popleft()[7]
 		while len(self.lines) > 1 and self.lines[0][0] < cutoff and not self.blocks:
 			# The open block ages out line by line; it is small, so this stays cheap.
-			read_time, line = self.lines.pop(0)
+			read_time, line, _own = self.lines.pop(0)
 			self.first_seq += 1
 			self.text_bytes -= len(line)
 			size = sys.getsizeof(line) + BUFFER_LINE_OVERHEAD
@@ -2234,11 +2241,11 @@ class ContextBuffer(object):
 			self.memory -= block[7]
 
 	def entries(self, since, skip=()):
-		"""Yields (read_time, seq, line) oldest first, for lines read at or after since whose number is in
+		"""Yields (read_time, seq, line, own) oldest first, for lines read at or after since whose number is in
 		none of the sorted, disjoint (low, high) ranges in skip; one block is decompressed at a time, and a
 		block wholly in skip is not decompressed at all."""
 		skip = list(skip)
-		for first_time, last_time, first_seq, count, times, lengths, text, _memory in self.blocks:
+		for first_time, last_time, first_seq, count, times, lengths, text, _memory, owns in self.blocks:
 			if last_time < since or _covered(skip, first_seq, first_seq + count - 1):
 				continue
 			data = zlib.decompress(text).decode('utf-8', 'replace')
@@ -2247,12 +2254,12 @@ class ContextBuffer(object):
 				end = offset + lengths[index]
 				seq = first_seq + index
 				if times[index] >= since and not _covered(skip, seq, seq):
-					yield times[index], seq, data[offset:end]
+					yield times[index], seq, data[offset:end], owns[index] == 1
 				offset = end
-		for index, (read_time, line) in enumerate(self.lines):
+		for index, (read_time, line, own) in enumerate(self.lines):
 			seq = self.first_seq + index
 			if read_time >= since and not _covered(skip, seq, seq):
-				yield read_time, seq, line
+				yield read_time, seq, line, own
 
 	def seq_span(self, since):
 		"""(first, last) sequence numbers of the lines read at or after since, or None; without decompressing."""
@@ -2262,13 +2269,13 @@ class ContextBuffer(object):
 			last = self.blocks[-1][2] + self.blocks[-1][3] - 1
 		else:
 			return None
-		for _first_time, last_time, first_seq, count, times, _lengths, _text, _memory in self.blocks:
+		for _first_time, last_time, first_seq, count, times, _lengths, _text, _memory, _owns in self.blocks:
 			if last_time < since:
 				continue
 			for index in range(count):
 				if times[index] >= since:
 					return first_seq + index, last
-		for index, (read_time, _line) in enumerate(self.lines):
+		for index, (read_time, _line, _own) in enumerate(self.lines):
 			if read_time >= since:
 				return self.first_seq + index, last
 		return None
@@ -2673,7 +2680,11 @@ def capture_messages(command_to_run, patterns, capture_time=300, output_folder=D
 									', always_notify too' if always_matcher else ''))
 
 					line_time = read_time
+					# The journal says who wrote each entry, so its fields decide there, never the text: whether the line
+					# is firewatcher's own. A text source has only the text, which matcher.find judges.
+					own = False
 					if journal_position is not None:
+						own = stream.own
 						# Before matching, so a line that crashes firewatcher is not read again after the restart.
 						journal_position.saw(stream.cursor, stream.stored, read_time)
 						# Logged while firewatcher was stopped: its own time, so a match in that backlog has the
@@ -2681,18 +2692,18 @@ def capture_messages(command_to_run, patterns, capture_time=300, output_folder=D
 						if journal_position.stamp_time is not None and journal_position.stamp_time < read_time - BACKLOG_LAG:
 							line_time = journal_position.stamp_time
 
-					# Keep capture_time seconds of context, compressed, in at most buffer_max_mb of memory
-					context.append(line_time, processed_line_counter, line)
+					# Keep capture_time seconds of context, compressed, in at most buffer_max_mb of memory, each line
+					# with that answer
+					context.append(line_time, processed_line_counter, line, own)
 
 					# A capture whose window (or capture_time_max) ran out before this line ends first,
 					# so a matching line starts a new capture instead of extending a finished one.
 					if capture and read_time > capture_until:
 						end_capture(read_time)
 
-					# if the current line matches the pattern, capture the logs for the next capture_time seconds. The
-					# journal says who wrote each entry, so its fields decide there, never the text.
+					# if the current line matches the pattern, capture the logs for the next capture_time seconds
 					if journal_position is not None:
-						matched_pattern = None if stream.own else matcher.first_match(line)
+						matched_pattern = None if own else matcher.first_match(line)
 					else:
 						matched_pattern = matcher.find(line)
 					if matched_pattern is not None:
@@ -2747,8 +2758,11 @@ def capture_messages(command_to_run, patterns, capture_time=300, output_folder=D
 									capture.write(f"{bcolors.warning}{counts[path]} lines of this window are left out: they are in {path}{bcolors.ENDC}\n")
 							header_end = capture.position()
 							written = {'path': None, 'ranges': [], 'last_time': read_time}
-							for _buffered_time, seq, buffered_line in context.entries(since, skip):
-								if matcher.find(buffered_line) is not None:
+							# Each line, the one that opened the capture among them, is marked by the judgement that
+							# decided its match: the own answer kept with it, and the text rule where text is all there is
+							mark = matcher.find if journal_position is None else matcher.first_match
+							for _buffered_time, seq, buffered_line, buffered_own in context.entries(since, skip):
+								if not buffered_own and mark(buffered_line) is not None:
 									capture.write(f'{bcolors.critical}-> {buffered_line.strip()}{bcolors.ENDC}\n')
 								else:
 									capture.write(buffered_line)
@@ -2905,22 +2919,54 @@ def _check_new_unit_name(base):
 						 'an instance after it')
 
 
-def _is_module_run():
-	"""True when the main module has a spec: python3 -m firewatcher, and also a directory or a zip file given to python3."""
-	return getattr(sys.modules.get('__main__'), '__spec__', None) is not None
+# The longest first line (#!, the interpreter's path and the newline) a script may have for pip and uv to write it as
+# #!INTERPRETER: distlib's own limit on Linux, because the kernel reads only the first BINPRM_BUF_SIZE bytes of the file
+# for that line (128 on EL7's kernel 3.10, 256 since Linux 5.1) and 127 fits both. A longer path gets their #!/bin/sh form.
+_SHEBANG_LINE_MAX = 127
 
 
-def resolve_executable():
-	"""What the unit runs: the file this process was started as (a copy or install under any name, the pip command), so
-	the service runs the file whose checks the install ran; and when the install refuses that file (it is not an
-	executable file, or its #! interpreter is missing), it does not run another one in its place. The exception is the
-	module run with python3 -m firewatcher (its file is usually no program to start, as the wheel's is not executable):
-	PATH's firewatcher, else that file."""
-	if _is_module_run():
-		found = shutil.which('firewatcher')
-		if found:
-			return os.path.abspath(found)
-	return os.path.abspath(sys.argv[0])
+def _own_exe():
+	"""The executable the kernel ran for this process, as /proc/self/exe links it (bytes), without the ' (deleted)' that a
+	replaced executable shows; None where the link cannot be read or is empty."""
+	try:
+		exe = os.readlink(b'/proc/self/exe')
+	except OSError:
+		return None
+	if exe.endswith(b' (deleted)'):
+		exe = exe[:-len(b' (deleted)')]
+	return exe or None
+
+
+def _runs_itself(path):
+	"""Whether the unit runs path alone: an executable file whose first line is exactly #! and this process's interpreter,
+	the form pip and uv write for the firewatcher command, where the kernel can read that line (no space, tab or newline in
+	the path, which the kernel splits a #! line at, and the whole line within _SHEBANG_LINE_MAX bytes): then it is the same
+	exec as the interpreter given the file, and the process keeps the file's name (ps, pgrep -x, journald's _COMM). With
+	sys.executable empty (`env -i python3 FILE` does it) nothing is: no interpreter is known to compare the line with, and the
+	unit names the one the kernel ran (resolve_command)."""
+	if not sys.executable or not (os.path.isfile(path) and os.access(path, os.X_OK)):
+		return False
+	first = b'#!' + os.fsencode(sys.executable) + b'\n'
+	if len(first) > _SHEBANG_LINE_MAX or any(char in first[2:-1] for char in b' \t\n'):
+		return False
+	try:
+		with open(path, 'rb') as handle:
+			return handle.read(len(first)) == first
+	except OSError:
+		return False
+
+
+def resolve_command():
+	"""The words the unit's ExecStart runs before --config: this process's interpreter as it was given (a venv's python
+	runs the pip command where the file it links to does not; where sys.executable is empty, as under `env -i python3 FILE`,
+	the executable the kernel ran, _own_exe) and the file this process was started as (a copy under any name, the module file
+	of python3 -m firewatcher), so the service runs the code and the Python whose checks the install ran, whatever the file's
+	mode and #! line. The pip or uv command (_runs_itself) is the program alone: the same exec, under its own name. The
+	interpreter is '' only where neither is known, which render_unit_file refuses."""
+	started = os.path.abspath(sys.argv[0] if sys.argv else '')
+	if _runs_itself(started):
+		return [started]
+	return [sys.executable or os.fsdecode(_own_exe() or b''), started]
 
 
 def _quote_unit_arg(value, program=False):
@@ -2936,18 +2982,28 @@ def _quote_unit_arg(value, program=False):
 	return '"' + value + '"'
 
 
-# ExecStart= with a program and --config PATH and nothing else, each word as _quote_unit_arg writes it: bare (no
-# whitespace, quote or backslash) or in double quotes, with a backslash before each escaped character
-_UNIT_WORD = r'(?:[^\s"\'\\]+|"(?:[^"\\\r]|\\.)*")'
-_CONFIG_ONLY_EXEC_START = re.compile(r'ExecStart=%s --config %s\Z' % (_UNIT_WORD, _UNIT_WORD))
+# ExecStart= with a program, --config PATH and nothing else; after an interpreter, as 1.78 writes it (a base name starting
+# with python, pypy or platform-python, the usual names of CPython, PyPy and EL8's system Python; a unit under another
+# name is not put back), one more word that is no flag, the file it runs. Each word as _quote_unit_arg writes it, and
+# never empty:
+# bare (no whitespace, quote or backslash, and not the lone ; it quotes, which ends a command in systemd) or in double
+# quotes, with a backslash before each escaped character
+_UNIT_WORD = r'(?:(?!;(?: |\Z))[^\s"\'\\]+|"(?:[^"\\\r]|\\.)+")'
+_UNIT_INTERPRETER = r'(?:python|pypy|platform-python)'
+_UNIT_PYTHON = (r'(?:(?:[^\s"\'\\]*/)?%(i)s[^\s"\'\\/]*|"(?:(?:[^"\\\r]|\\.)*/)?%(i)s(?:[^"\\\r/]|\\.)*")'
+                % {'i': _UNIT_INTERPRETER})
+_CONFIG_ONLY_EXEC_START = re.compile(r'ExecStart=(?:%s (?!"?-)%s|%s) --config %s\Z' % (_UNIT_PYTHON, _UNIT_WORD, _UNIT_WORD,
+                                                                                    _UNIT_WORD))
 
 
 def _names_only_config(unit):
 	"""Whether a unit file's bytes run the program with nothing but --config PATH, as 1.74 and later write it, by this
 	rule only: one line starts with ExecStart (ExecStartPre= and the like count), and it is ExecStart= with the program,
-	--config and the path, each word as _quote_unit_arg writes it. A unit 1.73 or earlier wrote over a config holds the
-	setting flags given (the ntfy URL among them) on its ExecStart, so it is not one; nor is one in any other form, or
-	that is not UTF-8."""
+	then, only where its base name starts with python, pypy or platform-python, one word that is no flag (the file the
+	interpreter runs, as 1.78 writes it), --config and the path, each word as _quote_unit_arg writes it and none empty (a
+	bare ; is not a word it writes). A unit 1.73 or earlier wrote over a config holds the setting flags given (the ntfy
+	URL among them) on its ExecStart, so it is not one; nor is one in any other form (a program that is no interpreter,
+	with a word of its own, is a hand-written unit), or that is not UTF-8."""
 	try:
 		lines = unit.decode('utf-8').split('\n')
 	except UnicodeDecodeError:
@@ -2968,13 +3024,23 @@ def _quote_unit_path(path):
 	return path
 
 
-def render_unit_file(args, executable=None):
-	"""Render a systemd unit. Does not require systemd to be present. Its ExecStart names only the config file, which
-	holds every setting (any local user can read a unit, and the config is 0600)."""
-	resolved, _raw = _prepare_unit_settings(args)
-	executable = executable or resolve_executable()
-	parts = ['--config', resolved.config_path]
-	exec_start = ' '.join([_quote_unit_arg(executable, program=True)] + [_quote_unit_arg(p) for p in parts])
+def render_unit_file(args, command=None):
+	"""Render a systemd unit. Does not require systemd to be present. Its ExecStart runs command (resolve_command's words)
+	and then names only the config file, which holds every setting (any local user can read a unit, and the config is
+	0600). ValueError where the command has no program (resolve_command knows no interpreter): no route to a unit, the
+	install, --no-enable and --print-unit included, writes an ExecStart that systemd rejects."""
+	resolved, raw = _prepare_unit_settings(args)
+	command = list(command or resolve_command())
+	if not command[0]:
+		# the remedy names the options that were run: a bare `python3 FILE` starts the monitor, not the install
+		options = '--print-unit' if getattr(raw, 'print_unit', False) else '--install-service'
+		if resolved.no_enable and options == '--install-service':
+			options += ' --no-enable'
+		raise ValueError(f"the unit would run {command[-1]} with this process's Python, whose path is not known (sys.executable "
+						 f"is empty and /proc/self/exe cannot be read; start it as /path/to/python3 "
+						 f"{shlex.quote(command[-1])} {options})")
+	words = command + ['--config', resolved.config_path]
+	exec_start = ' '.join([_quote_unit_arg(words[0], program=True)] + [_quote_unit_arg(word) for word in words[1:]])
 	after = ['network-online.target']
 	if not resolved.log_file:
 		after.insert(0, 'systemd-journald.socket')
@@ -3065,17 +3131,18 @@ def _seed_example_patterns(pattern_paths):
 
 
 
-def _render_install(args, raw=None, executable=None):
+def _render_install(args, raw=None, command=None):
 	"""(settings, parsed command line, unit file name, unit text, config text, the config's bytes before, whether the
 	config holds a secret after the install), after every check the install runs; ConfigError or ValueError when one
 	refuses. The config text is what the install writes to the config, None when it leaves the file
 	as it is; the bytes before are None when there is no config yet.
 	--print-unit and --install-service both call it, so a print shows what the install would write, or its refusal on the
-	config's rules; the pattern and executable checks are the install's own, and a print runs neither."""
+	config's rules; the pattern and file checks are the install's own, and a print runs neither (a command with no program
+	is refused by both: render_unit_file)."""
 	resolved, raw = _prepare_unit_settings(args, raw=raw)
 	unit_name = unit_filename(resolved.unit_name)
 	_check_new_unit_name(unit_name)
-	unit_text = _strict_utf8(render_unit_file(resolved, executable=executable))
+	unit_text = _strict_utf8(render_unit_file(resolved, command=command))
 	path = resolved.config_path
 	given = _settings_given(resolved, raw)
 	if os.path.isfile(path):
@@ -3102,72 +3169,17 @@ def _render_install(args, raw=None, executable=None):
 	return resolved, raw, unit_name, unit_text, config_text, old_config, _holds_secret(read)
 
 
-# What a #!/usr/bin/env line of a unit's program searches: a superset of systemd's built-in PATH for system units in 219 and
-# 257 (src/shared/path-util.h, src/basic/path-util.c). 257 never adds the last two directories and 219 may; where /usr is
-# merged they are links to /usr/bin and /usr/sbin, so there the six are what both search. A unit's own Environment=PATH, or
-# the manager's DefaultEnvironment, would change it: the unit written here sets none.
-_SYSTEMD_PATH = ('/usr/local/sbin', '/usr/local/bin', '/usr/sbin', '/usr/bin', '/sbin', '/bin')
-# The bytes of a script's first line the kernel reads for its #! line (BINPRM_BUF_SIZE: 256 since Linux 5.1, 128 before)
-_SHEBANG_MAX = 256
+def _command_problem(command):
+	"""Why the unit's command (resolve_command's words) could not run (it would fail at every start), or None: the file
+	this process was started as is not one (python3 -c)."""
+	started = command[-1]
+	if not os.path.isfile(started):
+		return (f"the unit would run {started}, which is not a file (start the install from the file the service is to "
+				f"run: firewatcher --install-service, or python3 FILE --install-service)")
+	return None
 
 
-def _is_executable_file(path):
-	return os.path.isfile(path) and os.access(path, os.X_OK)
-
-
-def _interpreter_problem(executable):
-	"""Why the #! line of the script executable names an interpreter that systemd cannot find, or None: an absolute
-	interpreter that is not an executable file, or '#!/usr/bin/env NAME' (also 'env -S NAME ...') where NAME is in none of
-	systemd's folders (_SYSTEMD_PATH; given with a '/', NAME must be an executable file). Not looked at: a file with no
-	#! line, a line longer than the kernel reads, a relative interpreter, and env with options other than -S. The line is
-	split at every whitespace character, not as the kernel splits it: docs/limitations.md lists what passes that fails at
-	every start."""
-	try:
-		with open(executable, 'rb') as handle:
-			first = handle.read(_SHEBANG_MAX)
-	except OSError:
-		return None
-	if not first.startswith(b'#!') or (len(first) == _SHEBANG_MAX and b'\n' not in first):
-		return None
-	words = os.fsdecode(first[2:].split(b'\n', 1)[0]).split()
-	if not words or not words[0].startswith('/'):
-		return None
-	interpreter = words[0]
-	if not _is_executable_file(interpreter):
-		return f"whose #! line names {interpreter}, which is not an executable file"
-	if os.path.basename(interpreter) != 'env':
-		return None
-	rest = [word for word in words[1:] if word != '-S']
-	if not rest or rest[0].startswith('-') or '=' in rest[0]:
-		return None
-	program = rest[0]
-	if '/' in program:
-		found = _is_executable_file(program)
-	else:
-		found = any(_is_executable_file(os.path.join(folder, program)) for folder in _SYSTEMD_PATH)
-	if found:
-		return None
-	return (f"whose #! line runs {program} through env, and none of systemd's folders ({':'.join(_SYSTEMD_PATH)}) has it "
-			f"(name the interpreter by its full path in that line, or install it in one of them)")
-
-
-def _executable_problem(executable):
-	"""Why systemd could not start the unit's executable (it would fail at every start), or None: not an executable file,
-	or a script whose interpreter it cannot find."""
-	if not _is_executable_file(executable):
-		problem = f"the unit would run {executable}, which is not an executable file"
-		if os.path.isfile(executable):
-			if _is_module_run():
-				# the module file in site-packages, with no firewatcher on PATH: a file to leave as the wheel made it
-				problem += " (install with pip so the firewatcher command is on PATH, or run a copy of the file by its path)"
-			else:
-				problem += f" (chmod +x {shlex.quote(executable)})"
-		return problem
-	problem = _interpreter_problem(executable)
-	return f"the unit would run {executable}, {problem}" if problem else None
-
-
-def install_service(args, systemd_available=None, unit_dir=None, systemctl=None, executable=None, raw=None):
+def install_service(args, systemd_available=None, unit_dir=None, systemctl=None, command=None, raw=None):
 	if systemd_available is None:
 		systemd_available = systemd_is_available()
 	if not systemd_available:
@@ -3178,10 +3190,10 @@ def install_service(args, systemd_available=None, unit_dir=None, systemctl=None,
 	# Everything is checked and rendered before anything is written, so a refused install leaves nothing behind. The one
 	# thing made first is the example patterns of an empty pattern folder, which the pattern check reads: they always
 	# load, so a refusal does not follow them.
-	executable = executable or resolve_executable()
+	command = command or resolve_command()
 	try:
 		resolved, raw, unit_name, unit_text, config_text, old_config, has_secret = _render_install(
-			args, raw=raw, executable=executable)
+			args, raw=raw, command=command)
 	except (ConfigError, ValueError) as exc:
 		print(str(exc), file=sys.stderr)
 		return 2
@@ -3192,9 +3204,9 @@ def install_service(args, systemd_available=None, unit_dir=None, systemctl=None,
 		print(warning if resolved.no_enable else refusal, file=sys.stderr)
 		return not resolved.no_enable
 
-	problem = _executable_problem(executable)
+	problem = _command_problem(command)
 	if problem:
-		# the restart at the end would stop a running service for one that cannot start (systemd: 203/EXEC)
+		# the restart at the end would stop a running service for one that cannot start
 		if stops('cannot install: ' + problem, 'Warning: ' + problem + ': the service cannot start until it can be run'):
 			return 2
 	config_path = resolved.config_path
@@ -3229,9 +3241,9 @@ def install_service(args, systemd_available=None, unit_dir=None, systemctl=None,
 		print(f"Warning: cannot make the output folder {resolved.output_folder}: {exc.strerror or exc}; each capture tries "
 			  f"again", file=sys.stderr)
 	# Each file is written whole (a new config by an exclusive create, the others by a rename) and is valid by itself (the
-	# config was read back, the unit names only the config), and the same command, run again, writes the same two files
-	# and runs the same steps: so a step that fails leaves what is written, and its line says what is there and what to
-	# run. The one file put back is the old unit of a service that was running, where it names only the config, after
+	# config was read back, the unit's command line holds no setting), and the same command, run again, writes the same two
+	# files and runs the same steps: so a step that fails leaves what is written, and its line says what is there and what to
+	# run. The one file put back is the old unit of a service that was running, where its ExecStart has no flag but --config, after
 	# enable --now, or a restart and its start, failed over it (put_back below).
 	try:
 		if old_config is None:
@@ -3291,24 +3303,24 @@ def install_service(args, systemd_available=None, unit_dir=None, systemctl=None,
 
 	def put_back():
 		"""After enable --now, or a restart and its start, failed over a service that was running: the unit this run replaced,
-		back by the same rename and reloaded, where it names only the config. A crash then starts the service with that
-		unit, as 1.74 brought it back, and with what its own config path holds (another path's settings where this install
-		changed --config, as 1.74 did), without the unit settings this run added (a RequiresMountsFor=) until the same
-		command is run again. A service that was not running gains nothing from it: enable made the link, and a boot would
-		start the old unit with the new config and without those settings. A unit with settings on its ExecStart, as 1.73 and
-		earlier wrote it, is not put back: they would be readable by every local user again. (the failure line's words for
-		the files, whether the old unit is back, whether systemd loaded it)"""
+		back by the same rename and reloaded, where its ExecStart has no flag but --config (_names_only_config). A crash then
+		starts the service with that unit, as 1.74 brought it back, and with what its own config path holds (another path's
+		settings where this install changed --config, as 1.74 did), without the unit settings this run added (a
+		RequiresMountsFor=) until the same command is run again. A service that was not running gains nothing from it: enable
+		made the link, and a boot would start the old unit with the new config and without those settings. A unit with
+		settings on its ExecStart, as 1.73 and earlier wrote it, is not put back: they would be readable by every local user
+		again. (the failure line's words for the files, whether the old unit is back, whether systemd loaded it)"""
 		if not (wrote and existed and was_active):
 			return written, False, False
 		if old_unit is None or not _names_only_config(old_unit):
-			why = 'it cannot be read' if old_unit is None else 'its ExecStart is not the form 1.74 and 1.75 write'
+			why = 'it cannot be read' if old_unit is None else 'its ExecStart is not the form 1.74 and later write'
 			return f"{written} (the old unit is not put back: {why})", False, False
 		try:
 			replace_file(unit_path, old_unit)
 		except OSError as exc:
 			return f"{written} (the old unit cannot be put back: {exc})", False, False
-		back = (f"{config_path} is written, {unit_path} is put back as it was (its ExecStart names only --config, so it runs "
-				f"with the new config and without this run's unit settings)")
+		back = (f"{config_path} is written, {unit_path} is put back as it was (its ExecStart has no flag but --config, so it "
+				f"runs the config it names, without this run's unit settings)")
 		reload = step('daemon-reload')
 		if reload:
 			return f"{back} but not loaded (systemctl daemon-reload exited {reload})", True, False
@@ -3434,11 +3446,11 @@ def build_parser():
 	parser.add_argument('--delete-after-months', type=int, default=None, help='Delete logs after this many months. (will only delete files in YYYY-MM format) Default: 0 (never by age; the free-space floor can still delete the oldest months).')
 	svc = parser.add_mutually_exclusive_group()
 	svc.add_argument('--install-service', action='store_true', help='Install and enable a systemd unit for this command line: the settings given go into the config file, which the unit names, a relative path among them written absolute from the folder the install runs in, and a unit that was running is restarted. Warns and exits if systemd is not available.')
-	svc.add_argument('--print-unit', action='store_true', help='Print the systemd unit that --install-service would write, then exit. Works without systemd. It runs the config checks, not the install\'s pattern and executable checks.')
+	svc.add_argument('--print-unit', action='store_true', help='Print the systemd unit that --install-service would write, then exit. Works without systemd. It runs the config checks, not the install\'s pattern and program checks.')
 	svc.add_argument('--uninstall-service', action='store_true', help='Disable and remove the systemd unit. Warns and exits if systemd is not available.')
 	parser.add_argument('--unit-name', type=str, default=DEFAULT_UNIT_NAME, help='systemd unit name (default: firewatcher).')
 	parser.add_argument('--requires-mounts-for', action='append', default=[], metavar='PATH', help='Add RequiresMountsFor= to the unit (repeatable). Use when -o is on NFS or another remote filesystem. The path is made absolute and normalized (symlinks are not followed), with any whitespace at either end dropped; one with a newline inside it or not in UTF-8 is refused.')
-	parser.add_argument('--no-enable', action='store_true', help='With --install-service, write the settings into the config and the unit (which names only --config), and daemon-reload, but do not enable, start or restart it. A pattern file or executable the service needs that is not there yet is then a warning, not a refusal.')
+	parser.add_argument('--no-enable', action='store_true', help='With --install-service, write the settings into the config and the unit (whose ExecStart has no flag but --config), and daemon-reload, but do not enable, start or restart it. A pattern source with no pattern file or none usable, or no file for the unit to run, is then a warning, not a refusal.')
 
 	parser.add_argument('--config', default=None, help='INI config file. Default: /etc/firewatcher/firewatcher.conf when that file exists. An explicit path must exist. CLI flags override the file.')
 	llm = parser.add_mutually_exclusive_group()
@@ -3472,19 +3484,21 @@ class _OwnEntries(object):
 	boot and a resume reads the entries of every process since the saved one (__MONOTONIC_TIMESTAMP, when journald
 	received the entry, on its CLOCK_MONOTONIC in microseconds, from this boot as the boot id says);
 	(R3) the name is the one this process was started under and _EXE
-	is its executable: an earlier run of a copy that systemd started under another name, where a program by that name has
+	is its executable, or saved_exe, the one the position file records for the run that saved it (an interpreter upgraded
+	in between): an earlier run of a copy that systemd started under another name, where a program by that name has
 	another executable (a script run by the same interpreter has the same _EXE: docs/limitations.md). A field that is
 	missing, or a fact of this process that cannot be read, makes its rule not hold."""
 
 	NAMES = frozenset(name.encode('ascii') for name in _FIREWATCHER_IDENTS)
 
-	def __init__(self, pid, boot, comm, exe, started_as, started):
+	def __init__(self, pid, boot, comm, exe, started_as, started, saved_exe=None):
 		self.pid, self.boot, self.comm, self.exe, self.started_as, self.started = pid, boot, comm, exe, started_as, started
+		self.exes = frozenset(known for known in (exe, saved_exe) if known)
 
 	@classmethod
-	def of_this_process(cls):
+	def of_this_process(cls, saved_exe=None):
 		"""This process's facts, read once and as journald reads them: the boot id without its dashes, /proc/self/comm,
-		and the link /proc/self/exe without the ' (deleted)' that a replaced executable shows."""
+		and the link /proc/self/exe without the ' (deleted)' that a replaced executable shows; and saved_exe as given."""
 		def read(path):
 			try:
 				with open(path, 'rb') as handle:
@@ -3492,15 +3506,8 @@ class _OwnEntries(object):
 			except OSError:
 				return None
 		boot = read('/proc/sys/kernel/random/boot_id')
-		try:
-			exe = os.readlink(b'/proc/self/exe')
-		except OSError:
-			exe = None
-		else:
-			if exe.endswith(b' (deleted)'):
-				exe = exe[:-len(b' (deleted)')]
-		return cls(str(os.getpid()).encode('ascii'), boot and boot.replace(b'-', b''), read('/proc/self/comm'), exe or None,
-				   os.fsencode(_STARTED_AS) or None, _STARTED_MONOTONIC)
+		return cls(str(os.getpid()).encode('ascii'), boot and boot.replace(b'-', b''), read('/proc/self/comm'), _own_exe(),
+				   os.fsencode(_STARTED_AS) or None, _STARTED_MONOTONIC, saved_exe)
 
 	def __call__(self, fields):
 		name = fields.get(b'SYSLOG_IDENTIFIER')
@@ -3510,7 +3517,7 @@ class _OwnEntries(object):
 		if self.boot and self.comm and fields.get(b'_PID') == self.pid and fields.get(b'_BOOT_ID') == self.boot and \
 				fields.get(b'_COMM') == self.comm and stamp is not None and stamp.isdigit() and int(stamp) >= self.started:
 			return True
-		return bool(self.started_as and self.exe) and name == self.started_as and fields.get(b'_EXE') == self.exe
+		return bool(self.started_as) and name == self.started_as and fields.get(b'_EXE') in self.exes
 
 
 class _ExportReader(object):
@@ -3712,18 +3719,19 @@ def _noted_wait(stream, what):
 		pipe.deadline, pipe.on_deadline = kept
 
 
-def _journal_before(journalctl, cursor, since, now):
-	"""Yields (time, line), newest first, for the journal entry at cursor and the ones before it that were stored at or
-	after since (it stops at the first one stored before, which it does not yield): one journalctl --cursor --reverse,
+def _journal_before(journalctl, cursor, since, now, own=None):
+	"""Yields (time, line, own), newest first, for the journal entry at cursor and the ones before it that were stored at
+	or after since (it stops at the first one stored before, which it does not yield): one journalctl --cursor --reverse,
 	ended when the caller stops taking lines. Nothing when its first entry is not the one at cursor. A line's time is the
 	second journald stored its entry, never later than now or than the time of the line after it, so the times never run
-	backwards (a clock that was ahead and was set back)."""
+	backwards (a clock that was ahead and was set back). own: whether its entry is firewatcher's own, by the given
+	_OwnEntries, as a read on from there judges it (False without one)."""
 	try:
 		proc = _journalctl_export(journalctl, '--cursor=' + cursor, '--reverse')
 	except OSError:
 		return
 	try:
-		reader = _ExportReader(_stoppable(proc.stdout))
+		reader = _ExportReader(_stoppable(proc.stdout), own=own)
 		with _noted_wait(reader.stream, 'the read back from the saved entry'):
 			entry = reader.entry()
 		if entry is None or entry[0] != cursor:
@@ -3732,7 +3740,7 @@ def _journal_before(journalctl, cursor, since, now):
 		while entry is not None and entry[1] >= since:
 			newest = min(newest, entry[1])
 			for line in reversed(entry[2]):
-				yield newest, line
+				yield newest, line, entry[3]
 			entry = reader.entry()
 	finally:
 		proc.kill()
@@ -3746,14 +3754,16 @@ class _JournalSource(object):
 	without --follow to the journal's end, which takes in every boot the journal holds (a follow shows only the newest
 	from systemd 252 on), and then follows from the last entry read. command is the follow command of a first start
 	(--lines=N, --follow). Each journalctl's output is read with deadline() and on_deadline() (_WaitingPipe). own: whether
-	the entry behind the last line is firewatcher's own, by this process's facts, read once (_OwnEntries)."""
+	the entry behind the last line is firewatcher's own, by this process's facts, read once, and the executable of the run
+	that saved the position (_OwnEntries); the position's saves record this process's."""
 
 	def __init__(self, position, command, deadline=None, on_deadline=None):
 		self.position = position
 		self.command = command
 		self.deadline = deadline
 		self.on_deadline = on_deadline
-		self.judge = _OwnEntries.of_this_process()
+		self.judge = _OwnEntries.of_this_process(position.saved_exe)
+		position.exe = self.judge.exe
 		self.proc = None
 		self.reader = None
 		self.following = False
@@ -3809,7 +3819,7 @@ class _JournalSource(object):
 				first = self.reader.entry()
 			if first is not None and first[0] == position.cursor:
 				self.last = first[0]
-				lines = _journal_before(self.command[0], position.cursor, position.context_since, time.time())
+				lines = _journal_before(self.command[0], position.cursor, position.context_since, time.time(), own=self.judge)
 				try:
 					count = context.refill(lines)
 				finally:
@@ -3869,6 +3879,10 @@ class JournalPosition(object):
 	read back once, as context, and every entry after it is matched. When the journal no longer holds that entry, the
 	journal is read from capture_time before its second, at most resume_max seconds back, and every line is matched:
 	lines are read again, never skipped. The constructor only reads the file.
+
+	The file also holds the executable of the run that saved it (exe, the path's bytes as UTF-8 with surrogateescape;
+	null where it was not known), so the next start tells that run's lines as its own after the interpreter's path
+	changed (_OwnEntries, R3). A file without it (1.77 and earlier) gives none, and 1.77 reads past it.
 	"""
 
 	def __init__(self, path, resume_max=DEFAULT_RESUME_MAX, context_time=0, tail_lines='20', now=None):
@@ -3891,9 +3905,20 @@ class JournalPosition(object):
 		# Called before every write of a changed position; capture_messages sets it to sync the open capture first.
 		self.before_save = None
 		self.save_failed = False
+		# The executable of the run that saved the file (bytes), and the one this run's saves record (_JournalSource sets it
+		# to this process's)
+		self.saved_exe = None
+		self.exe = None
 		try:
 			with open(path, 'r', encoding='utf-8') as f:
 				record = json.load(f)
+			# before the checks below: whichever way this start reads the journal, it may read that run's lines again
+			exe = record.get('exe') if isinstance(record, dict) else None
+			if isinstance(exe, str) and exe:
+				try:
+					self.saved_exe = exe.encode('utf-8', 'surrogateescape')
+				except UnicodeEncodeError:
+					pass
 			saved_time = int(record['time'])
 			shown = datetime.datetime.fromtimestamp(saved_time).isoformat()
 		except FileNotFoundError:
@@ -3953,7 +3978,8 @@ class JournalPosition(object):
 			self.before_save()
 		self.changed = False
 		import tempfile
-		record = {'cursor': self.last_cursor, 'time': self.stamp_time}
+		record = {'cursor': self.last_cursor, 'time': self.stamp_time,
+				  'exe': None if self.exe is None else self.exe.decode('utf-8', 'surrogateescape')}
 		folder = os.path.dirname(self.path) or '.'
 		unfinished = None
 		try:

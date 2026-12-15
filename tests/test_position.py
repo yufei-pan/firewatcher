@@ -104,6 +104,13 @@ def saved(tmp_path):
     return json.loads((tmp_path / 'journal.position').read_text())
 
 
+def this_exe():
+    """This process's executable as a run's saves record it in the position file (None where /proc cannot tell): the
+    capture loop's, and a firewatcher started with sys.executable."""
+    exe = fw._OwnEntries.of_this_process().exe
+    return None if exe is None else exe.decode('utf-8', 'surrogateescape')
+
+
 class FakeProc(object):
     """A journalctl process: its stdout (an ExportStdout, read through a pipe) and the exit status wait() gives."""
 
@@ -216,7 +223,7 @@ def test_the_saved_entry_first_resumes_after_it_with_the_lines_before_it_as_cont
     # (the line that opened the capture is in its header too)
     assert text.count('HIT before the restart') == 1 and text.count('HIT after the restart') == 2
     assert 'before the window' not in text
-    assert saved(tmp_path) == {'cursor': cursor(7, 'followed'), 'time': T + 7}
+    assert saved(tmp_path) == {'cursor': cursor(7, 'followed'), 'time': T + 7, 'exe': this_exe()}
     cursor_read, reverse, follow = journalctl.calls
     assert cursor_read == ['journalctl', '--output=export', '--all', '--no-pager', '--cursor=' + cursor(0, 'HIT before the restart')]
     assert reverse[-2:] == ['--cursor=' + cursor(0, 'HIT before the restart'), '--reverse'] and '--follow' not in reverse
@@ -297,7 +304,8 @@ def test_a_read_cut_in_the_middle_of_an_entry_ends_the_run_and_the_next_start_re
                              reverse=([entry(0, 'saved')], 0), follow=([entry(9, 'never read')], 0))
     assert journalctl.kinds() == ['cursor', 'reverse']
     assert 'journalctl ended with status %d before the end of the journal.' % status in capsys.readouterr().out
-    assert len(incident_logs(out)) == 1 and saved(tmp_path) == {'cursor': cursor(2, 'two'), 'time': T + 2}
+    assert len(incident_logs(out)) == 1
+    assert saved(tmp_path) == {'cursor': cursor(2, 'two'), 'time': T + 2, 'exe': this_exe()}
     # the next start reads from that entry: the cut one whole, once, and what follows
     again = fw.JournalPosition(str(tmp_path / 'journal.position'), context_time=60, now=T + 10)
     out, journalctl = resume(tmp_path, monkeypatch, again,
@@ -349,9 +357,9 @@ def test_saw_saves_once_per_interval_and_round_trips(tmp_path, monkeypatch):
     position.saw(cursor(0, 'c'), T, 101.0)
     assert json.loads(path.read_text())['cursor'] == cursor(0, 'a')
     position.saw(cursor(1, 'd'), T + 1, 101.5)
-    assert json.loads(path.read_text()) == {'cursor': cursor(0, 'c'), 'time': T}
+    assert json.loads(path.read_text()) == {'cursor': cursor(0, 'c'), 'time': T, 'exe': None}
     position.save()
-    assert json.loads(path.read_text()) == {'cursor': cursor(1, 'd'), 'time': T + 1}
+    assert json.loads(path.read_text()) == {'cursor': cursor(1, 'd'), 'time': T + 1, 'exe': None}
     assert not [name for name in os.listdir(str(path.parent)) if name.endswith('.tmp')]
     # a restart reads on from 'd', and back from it as context
     again = fw.JournalPosition(str(path), context_time=60, now=T + 5)
@@ -438,7 +446,7 @@ def test_a_failed_save_is_retried_while_the_journal_is_quiet_and_logged_once_per
     assert capsys.readouterr().out.count('cannot save the journal position') == 1
     failing[0] = False
     position.save(102.0)
-    assert json.loads(path.read_text()) == {'cursor': cursor(0, 'a'), 'time': T}
+    assert json.loads(path.read_text()) == {'cursor': cursor(0, 'a'), 'time': T, 'exe': None}
     assert not position.save_failed
     # a failure after a success is a new streak, and is logged again
     position.saw(cursor(1, 'b'), T + 1, 102.5)
@@ -837,7 +845,7 @@ def test_a_restart_whose_read_is_cut_part_way_ends_the_run_and_the_next_start_re
     second = daemon.run_until(lambda: daemon.proc.poll() is not None)
     assert 'journalctl ended with status 3 before the end of the journal.' in second and 'Process ended.' in second
     assert 'Traceback' not in second and not any('--follow' in call for call in daemon.reads())
-    assert daemon.saved() == {'cursor': daemon.cursor(-79, 'HIT read'), 'time': now - 79}
+    assert daemon.saved() == {'cursor': daemon.cursor(-79, 'HIT read'), 'time': now - 79, 'exe': this_exe()}
     assert len(incident_logs(daemon.out)) == 2 and 'HIT read' in incident_logs(daemon.out)[1].read_text()
     # the next start reads on from that entry: each line after it once, the cut one whole
     (daemon.bin_dir / 'cut.txt').unlink()
@@ -991,9 +999,9 @@ def test_journal_before_reads_back_from_the_saved_entry_to_the_window_start(tmp_
     first = daemon.line(-35, 'two lines')
     second = ' ' * (len(first) - len('two lines\n')) + 'the second\n'  # a later line of a message is indented, as journalctl does
     # newest first, through the saved entry's own line, the lines of an entry last to first; a time never later than the line after it
-    assert got == [(now - 20, daemon.line(-20, 'saved')), (now - 40, daemon.line(-40, 'more')),
-                   (now - 40, daemon.line(-30, 'ahead and set back')), (now - 40, second), (now - 40, first),
-                   (now - 50, daemon.line(-50, 'context'))]
+    assert got == [(now - 20, daemon.line(-20, 'saved'), False), (now - 40, daemon.line(-40, 'more'), False),
+                   (now - 40, daemon.line(-30, 'ahead and set back'), False), (now - 40, second, False), (now - 40, first, False),
+                   (now - 50, daemon.line(-50, 'context'), False)]
     assert not (tmp_path / 'bin' / 'calls.txt').read_text().count('--follow')
     # an entry the journal no longer holds, and a journalctl that is not there: nothing
     assert list(fw._journal_before(journalctl, daemon.cursor(-25, 'gone'), now - 60, now)) == []
@@ -1015,7 +1023,7 @@ def test_journal_before_stopped_early_ends_journalctl(tmp_path):
     stub.write_text('#!/bin/sh\necho $$ > %s\ncat %s\nexec sleep 30\n' % (tmp_path / 'pid', export))
     stub.chmod(0o755)
     lines = fw._journal_before(str(stub), cursor(0, 'saved'), T - 60, T + 10)
-    assert next(lines) == (T, jline(0, 'saved'))
+    assert next(lines) == (T, jline(0, 'saved'), False)
     pid = int((tmp_path / 'pid').read_text())
     started = time.time()
     lines.close()
@@ -1025,23 +1033,25 @@ def test_journal_before_stopped_early_ends_journalctl(tmp_path):
 
 
 def _lines(count, start=1000.0):
-    return [(start + k * 0.01, 'host app[7]: line %d %s\n' % (k, 'x' * (k % 97))) for k in range(count)]
+    """(read time, line, own) triples: every third line firewatcher's own, so any run of three lines holds both answers"""
+    return [(start + k * 0.01, 'host app[7]: line %d %s\n' % (k, 'x' * (k % 97)), k % 3 == 0) for k in range(count)]
 
 
 @pytest.mark.parametrize('count, cap', [(0, 1 << 20), (1, 1 << 20), (5000, 1 << 20)])
 def test_refill_under_the_cap_takes_every_line_as_append_would(count, cap):
     lines = _lines(count)
     appended = fw.ContextBuffer(1e9, cap)
-    for seq, (at, line) in enumerate(lines, 1):
-        appended.append(at, seq, line)
+    for seq, (at, line, own) in enumerate(lines, 1):
+        appended.append(at, seq, line, own)
     refilled = fw.ContextBuffer(1e9, cap)
     assert refilled.refill(reversed(lines)) == count
-    assert list(refilled.entries(0)) == list(appended.entries(0)) == [(at, seq, line) for seq, (at, line) in enumerate(lines, 1)]
+    assert list(refilled.entries(0)) == list(appended.entries(0)) == [
+        (at, seq, line, own) for seq, (at, line, own) in enumerate(lines, 1)]
     assert refilled.dropped_until is None and refilled.memory <= cap
     assert refilled.memory == sum(block[7] for block in refilled.blocks)  # what the cap counts
     # the loop's lines go on from there
-    refilled.append(2000.0, count + 1, 'next\n')
-    assert list(refilled.entries(0))[-1] == (2000.0, count + 1, 'next\n') and refilled.seq_span(0) == (1, count + 1)
+    refilled.append(2000.0, count + 1, 'next\n', True)
+    assert list(refilled.entries(0))[-1] == (2000.0, count + 1, 'next\n', True) and refilled.seq_span(0) == (1, count + 1)
 
 
 def test_refill_over_the_cap_keeps_the_newest_lines_and_reads_no_further():
@@ -1049,9 +1059,9 @@ def test_refill_over_the_cap_keeps_the_newest_lines_and_reads_no_further():
     taken = []
 
     def newest_first():
-        for pair in reversed(lines):
-            taken.append(pair)
-            yield pair
+        for triple in reversed(lines):
+            taken.append(triple)
+            yield triple
 
     cap = 1 << 20
     refilled = fw.ContextBuffer(1e9, cap)
@@ -1059,17 +1069,20 @@ def test_refill_over_the_cap_keeps_the_newest_lines_and_reads_no_further():
     kept = list(refilled.entries(0))
     assert 0 < count == len(kept) < len(lines) and refilled.memory <= cap
     assert refilled.memory == sum(block[7] for block in refilled.blocks)
-    assert [line for _at, _seq, line in kept] == [line for _at, line in lines[-count:]]
-    assert [seq for _at, seq, _line in kept] == list(range(1, count + 1))
+    # each line with its own answer
+    assert [(at, line, own) for at, _seq, line, own in kept] == lines[-count:]
+    assert [seq for _at, seq, _line, _own in kept] == list(range(1, count + 1))
     # the capture says older lines were dropped, from the newest one left out on
     assert refilled.dropped_until == lines[-count - 1][0]
     # the read back stopped at the first block that did not fit
     assert len(taken) - count <= fw.BUFFER_OPEN_MEMORY // (fw.BUFFER_LINE_OVERHEAD + sys.getsizeof(''))
-    # as many lines as append keeps under the same cap, give or take a block
+    # as many lines as append keeps under the same cap, give or take a block, each with its own answer
     appended = fw.ContextBuffer(1e9, cap)
-    for seq, (at, line) in enumerate(lines, 1):
-        appended.append(at, seq, line)
-    assert abs(len(list(appended.entries(0))) - count) < 2000
+    for seq, (at, line, own) in enumerate(lines, 1):
+        appended.append(at, seq, line, own)
+    left = list(appended.entries(0))
+    assert abs(len(left) - count) < 2000
+    assert [(at, line, own) for at, _seq, line, own in left] == lines[-len(left):]
 
 
 def test_refill_keeps_its_newest_block_even_over_the_cap():
@@ -1077,7 +1090,7 @@ def test_refill_keeps_its_newest_block_even_over_the_cap():
     refilled = fw.ContextBuffer(1e9, 1)
     count = refilled.refill(reversed(lines))
     assert 0 < count < len(lines) and len(refilled.blocks) == 1
-    assert [line for _at, _seq, line in refilled.entries(0)] == [line for _at, line in lines[-count:]]
+    assert [(at, line, own) for at, _seq, line, own in refilled.entries(0)] == lines[-count:]
 
 
 def test_a_match_that_opens_a_capture_saves_the_position_at_once(tmp_path, monkeypatch):
@@ -1187,15 +1200,15 @@ def test_a_line_that_crashes_the_loop_is_not_read_again(tmp_path, monkeypatch):
     position = fw.JournalPosition(str(tmp_path / 'journal.position'), now=T)
     real_append = fw.ContextBuffer.append
 
-    def append(self, read_time, seq, line):
+    def append(self, read_time, seq, line, own):
         if 'poison' in line:
             raise RuntimeError('a bug this line sets off')
-        return real_append(self, read_time, seq, line)
+        return real_append(self, read_time, seq, line, own)
 
     monkeypatch.setattr(fw.ContextBuffer, 'append', append)
     with pytest.raises(RuntimeError):
         run(tmp_path, monkeypatch, [entry(0, 'fine'), entry(1, 'poison'), entry(2, 'never read')], position)
-    assert saved(tmp_path) == {'cursor': cursor(1, 'poison'), 'time': T + 1}
+    assert saved(tmp_path) == {'cursor': cursor(1, 'poison'), 'time': T + 1, 'exe': this_exe()}
 
 
 def _quiet_after(events, path, expected):
@@ -1300,7 +1313,7 @@ def test_a_carriage_return_in_a_message_cannot_start_a_line_of_its_own(tmp_path,
     position = fw.JournalPosition(str(tmp_path / 'journal.position'), now=T)
     out = run(tmp_path, monkeypatch, [entry(0, 'before'), entry(1, 'x\r2026-13-01T00:00:00Z HIT poison'), entry(2, 'after')],
               position)
-    assert saved(tmp_path) == {'cursor': cursor(2, 'after'), 'time': T + 2}
+    assert saved(tmp_path) == {'cursor': cursor(2, 'after'), 'time': T + 2, 'exe': this_exe()}
     logs = incident_logs(out)
     # one line, the CR in it as it came (read_text would turn it into a line break)
     assert len(logs) == 1 and b'app[1]: x\r2026-13-01T00:00:00Z HIT poison' in logs[0].read_bytes()

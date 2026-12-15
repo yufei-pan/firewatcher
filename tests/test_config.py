@@ -208,7 +208,7 @@ def test_install_writes_the_flags_into_the_existing_config_and_keeps_its_other_l
 
 def test_install_rejects_enabled_llm_without_model(tmp_path):
     parsed = parse_cli(['--install-service', '--llm', str(tmp_path / 'p.d')])
-    rc = fw.install_service(parsed, systemd_available=True, unit_dir=str(tmp_path / 'system'), systemctl=ok_systemctl, executable='/bin/sh')
+    rc = fw.install_service(parsed, systemd_available=True, unit_dir=str(tmp_path / 'system'), systemctl=ok_systemctl, command=['/bin/sh'])
     assert rc == 2
     assert not (tmp_path / 'system' / 'firewatcher.service').exists()
 
@@ -251,7 +251,7 @@ def test_explicit_feature_flags_resolve_and_go_into_an_existing_config_as_false(
 
 def test_print_unit_without_patterns_names_only_the_config():
     # the default pattern folder is written into a config that names none (test_systemd.py), never onto the unit
-    unit = fw.render_unit_file(parse_cli(['--print-unit']), executable='/bin/sh')
+    unit = fw.render_unit_file(parse_cli(['--print-unit']), command=['/bin/sh'])
     assert exec_start_words(unit) == ['/bin/sh', '--config', fw.DEFAULT_CONFIG_PATH]
 
 
@@ -289,7 +289,7 @@ def test_install_fills_empty_patterns_and_reports_config_write_errors(tmp_path, 
         systemd_available=True,
         unit_dir=str(unit_dir),
         systemctl=ok_systemctl,
-        executable='/bin/sh',
+        command=['/bin/sh'],
     )
     assert rc == 0
     assert fw.DEFAULT_PATTERNS_DIR in open(fw.DEFAULT_CONFIG_PATH, encoding='utf-8').read()
@@ -302,7 +302,7 @@ def test_install_fills_empty_patterns_and_reports_config_write_errors(tmp_path, 
         systemd_available=True,
         unit_dir=str(tmp_path / 'units2'),
         systemctl=ok_systemctl,
-        executable='/bin/sh',
+        command=['/bin/sh'],
     )
     assert rc == 1
     assert 'cannot write config' in capsys.readouterr().err

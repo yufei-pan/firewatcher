@@ -174,7 +174,7 @@ def test_a_restart_finds_the_saved_entry_and_matches_every_line_after_it_once(jo
     expected = [('HIT before %d' if k == 25 else 'pre %d') % k for k in range(30)] + ['saved'] + \
         [('HIT while stopped %d' if k % 10 == 5 else 'post %d') % k for k in range(300)] + ['HIT non-ASCII: café → ok']
     assert messages(lines) == expected
-    # the lines as journalctl itself prints them (journalctl 219 to 252 write the offset without its colon)
+    # the lines as journalctl itself prints them (journalctl 219, 239 and 252, the versions measured, write the offset without its colon)
     shown = subprocess.run(['journalctl', '--all', '--no-pager', '--quiet', '-o', 'short-iso'], stdout=subprocess.PIPE,
                            env=journal.env, check=True).stdout.decode('utf-8').splitlines()
     shown = [re.sub(r'^(\S+[+-]\d\d)(\d\d) ', r'\1:\2 ', line) for line in shown]
