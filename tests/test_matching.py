@@ -179,9 +179,6 @@ def loaded_as(tmp_path, monkeypatch, argv, script='firewatcher.py'):
     loader = importlib.machinery.SourceFileLoader('firewatcher_copy', path)
     module = importlib.util.module_from_spec(importlib.util.spec_from_file_location('firewatcher_copy', path, loader=loader))
     loader.exec_module(module)
-    # journald numbers processes as this process does (a host's), as conftest pins firewatcher itself: the copy would run the
-    # real gate, whose answer depends on the machine the tests run on (test_own_entries.py)
-    monkeypatch.setattr(module, '_journald_numbers_as_here', lambda: True)
     return module
 
 

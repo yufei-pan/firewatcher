@@ -60,8 +60,7 @@ MAX_READ_ERRORS = 100
 JOURNALD_SOCKET = '/run/systemd/journal/socket'
 JOURNAL_DIRS = ('/var/log/journal', '/run/log/journal')
 # journald's stream socket (what a service's output is written to): when this process's stdout or stderr is connected to it,
-# firewatcher puts a stream of its own, opened under its identifier, in that place (_tag_own_output), and the peer
-# credentials tell at start whether journald gives processes the PID numbers this process sees (_journald_numbers_as_here).
+# firewatcher puts a stream of its own, opened under its identifier, in that place (_tag_own_output).
 JOURNALD_STDOUT = '/run/systemd/journal/stdout'
 # What journald reads at the start of a stream, the seven lines sd_journal_stream_fd(3) sends: the identifier; no unit
 # (journald takes it from the process's cgroup); priority 30, daemon.info, with a <N> prefix of a line read as its level
@@ -2946,51 +2945,10 @@ def _own_exe():
 	return exe or None
 
 
-# A command line /proc gives (NUL-ended arguments) that every journald shows alike, after _plain_cmdline(): printable ASCII.
-_CMDLINE_ASCII_RE = re.compile(br'[\x00\x20-\x7e]*\Z')
-
-
-def _plain_cmdline(shown):
-	"""A command line as journald shows it (_CMDLINE), or the arguments joined with spaces, with what journald versions
-	change taken out: 249 and later put an argument that holds a space, a shell character or nothing in double quotes, with
-	a backslash before "\\`$; 219 shows each NUL but the last as a space (so a trailing empty argument leaves a space), 239
-	(by the sources also 240, probably up to 242) folds a run of them into one and drops the trailing empty arguments but
-	keeps the last argument's own trailing space, 243 to 248 drop that one too (from the systemd sources; 219, 239, 247, 249,
-	252, 255 and 257 measured 2026-12-15). So no quote, backslash or run of spaces is left, and none at either end. For printable ASCII the result is the same on
-	all of them; other bytes differ (219 shows each as a space, 257 escapes a control character that 247 keeps). Command
-	lines that differ only in quoting, or in spaces, read alike."""
-	return b' '.join(part for part in shown.replace(b'"', b'').replace(b'\\', b'').split(b' ') if part)
-
-
-# The inode the kernel gives the first PID namespace, a host's (PROC_PID_INIT_INO in include/linux/proc_ns.h, the same
-# since Linux 3.8 gave namespaces their inodes).
-_PROC_PID_INIT_INO = 0xEFFFFFFC
-
-
-def _journald_numbers_as_here():
-	"""Whether journald gives processes the PID numbers this process sees (R2 takes the PID only then), read once at start.
-	Where this process's stdout or stderr (fd 1, then fd 2) is the stream journald made for it (what a unit's output is by
-	default: systemd connected it before it started this process, whatever the unit's sandbox then cuts off), the kernel
-	tells: the socket's peer credentials give the PID of the process that made the listening socket (journald, or the
-	systemd that made it for journald) as this process sees it, 0 where that process is outside this PID namespace (a
-	container given the host's socket, a unit with PrivatePIDs=yes). The socket is not connected to: that needs the
-	sandbox's leave. Where neither is the default journald's stream (a unit's LogNamespace= has one of its own, to a
-	journal that is not read here; run by hand, a pipe, a terminal, a file, a closed fd; a system without peer credentials),
-	whether this process is in the first PID namespace, a host's; where /proc cannot tell, yes, as 1.78 took it."""
-	peercred = getattr(socket, 'SO_PEERCRED', None)
-	for fd in (1, 2) if peercred is not None else ():
-		try:
-			with socket.fromfd(fd, socket.AF_UNIX, socket.SOCK_STREAM) as sock:
-				if sock.getpeername() == JOURNALD_STDOUT:
-					# struct ucred: pid, uid, gid, each 4 bytes
-					return int.from_bytes(sock.getsockopt(socket.SOL_SOCKET, peercred, 12)[:4], sys.byteorder, signed=True) != 0
-		except OSError:
-			# not a socket (ENOTSOCK), closed (EBADF), or no answer: the next fd, then the PID namespace
-			pass
-	try:
-		return os.stat('/proc/self/ns/pid').st_ino == _PROC_PID_INIT_INO
-	except OSError:
-		return True
+# Whether this process's output can reach the journal as its own entries under another identifier than firewatcher's,
+# which R2 then tells by the PID (_OwnEntries): yes until _tag_own_output() has run, and after it only where the stream
+# of its own could not be opened.
+_output_untagged = True
 
 
 def _tag_own_output():
@@ -2998,9 +2956,11 @@ def _tag_own_output():
 	own in its place, opened under the identifier firewatcher, as SyslogIdentifier=firewatcher in a unit tags it: what
 	firewatcher and the children it starts print then reaches the journal under that name (R1), in this run and to every
 	later one, whatever started it. Any other output (a terminal, a pipe, a file, a closed fd, a unit's LogNamespace=
-	stream, whose journal is not read here) stays as it is. Where the stream cannot be opened (a unit that hides journald's
-	socket or allows no AF_UNIX socket), the output stays as it is too, and one line on stderr says so. Called first in
-	main(), before anything is printed."""
+	stream, whose journal is not read here) stays as it is, and does not reach the journal as this process's. Where the
+	stream cannot be opened (a unit that hides journald's socket or allows no AF_UNIX socket), the output stays as it is
+	too, one line on stderr says so, and R2 tells this run's entries by the PID. Called first in main(), before anything
+	is printed."""
+	global _output_untagged
 	streams = []
 	for fd in (1, 2):
 		try:
@@ -3010,14 +2970,14 @@ def _tag_own_output():
 		except OSError:
 			# not a socket (ENOTSOCK), or closed (EBADF)
 			pass
-	if not streams:
-		return
 	try:
-		with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as own:
-			own.connect(JOURNALD_STDOUT)
-			own.sendall(_OWN_STREAM_HEADER)
-			for fd in streams:
-				os.dup2(own.fileno(), fd)
+		if streams:
+			with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as own:
+				own.connect(JOURNALD_STDOUT)
+				own.sendall(_OWN_STREAM_HEADER)
+				for fd in streams:
+					os.dup2(own.fileno(), fd)
+		_output_untagged = False
 	except OSError as exc:
 		print(f"{SELF_MARKER} cannot open a journal stream of its own ({exc}): its lines keep the unit's tag "
 			  "(SyslogIdentifier=firewatcher in the unit tags them firewatcher)", file=sys.stderr)
@@ -3563,43 +3523,35 @@ class _OwnEntries(object):
 	"""Whether a journal entry is firewatcher's own, by its fields (names and values as bytes), never by its text.
 	journald sets the fields that start with _ itself; a writer names itself in SYSLOG_IDENTIFIER, which journald does not
 	check (R1 is that name, kept on purpose, as any local user could already hide their own lines so). Own when:
-	(R1) that name is firewatcher's: an earlier run, another firewatcher, its children on a stream so tagged;
-	(R2) _BOOT_ID and _COMM are this process's, whatever the name (the interpreter's, env's, a wrapper's), the entry was
-	received by journald since this process started, and _PID is this process's where journald numbers processes as this
-	process does (pid_counts, read once at start by _journald_numbers_as_here()), or _CMDLINE is this process's command line:
-	the boot id because PIDs repeat across boots, the process name because a container's PID 1 would otherwise take the
-	host's systemd[1], the start because PIDs repeat within a boot and a resume reads the entries of every process since the
-	saved one (__MONOTONIC_TIMESTAMP, when journald received the entry, on its CLOCK_MONOTONIC in microseconds, from this boot
-	as the boot id says), the PID only where journald numbers as here because where journald runs outside this PID namespace
-	(a container given the host's journal or socket) it records this process under the host's PID, and a host process can
-	have the number this process sees, and the command line because journald reads it alike from every PID namespace: a
-	second way in, never a way out, as journald can still show the command line of a program that exec'd this one (a
-	wrapper that logged just before). It is compared where the entry has a _CMDLINE with something in it and this
-	process's is printable ASCII read whole (journald versions show other bytes differently);
+	(R1) that name is firewatcher's: what this process and its children print on the stream it opened under that name
+	(_tag_own_output), an earlier run, another firewatcher;
+	(R2) only where this process's output reaches the journal under another name (untagged: its own stream could not be
+	opened, _output_untagged): _BOOT_ID, _PID and _COMM are this process's, whatever the name (the unit's, the
+	interpreter's), and the entry was received by journald since this process started: the boot id because PIDs repeat
+	across boots, the process name because a container's PID 1 would otherwise take the host's systemd[1], the start
+	because PIDs repeat within a boot and a resume reads the entries of every process since the saved one
+	(__MONOTONIC_TIMESTAMP, when journald received the entry, on its CLOCK_MONOTONIC in microseconds, from this boot as the
+	boot id says). Where the output is tagged, or does not reach the journal as this process's, R2 is off: a process with
+	this process's PID number (a host's, seen from a PID namespace, where journald records the host's numbers) is then
+	another program from its first entry;
 	(R3) the name is the one this process was started under and _EXE
 	is its executable, or saved_exe, the one the position file records for the run that saved it (an interpreter upgraded
 	in between): an earlier run of a copy that systemd started under another name, where a program by that name has
 	another executable (a script run by the same interpreter has the same _EXE: docs/limitations.md). A field that is
-	missing, or a fact of this process that cannot be read, makes its rule not hold; the one exception is pid_counts, which
-	is yes where neither journald's stream nor /proc can say (_journald_numbers_as_here: as 1.78 took it)."""
+	missing, or a fact of this process that cannot be read, makes its rule not hold."""
 
 	NAMES = frozenset(name.encode('ascii') for name in _FIREWATCHER_IDENTS)
 
-	def __init__(self, pid, boot, comm, exe, started_as, started, saved_exe=None, cmdline=None, pid_counts=True):
+	def __init__(self, pid, boot, comm, exe, started_as, started, saved_exe=None, untagged=True):
 		self.pid, self.boot, self.comm, self.exe, self.started_as, self.started = pid, boot, comm, exe, started_as, started
-		self.pid_counts = pid_counts
+		self.untagged = untagged
 		self.exes = frozenset(known for known in (exe, saved_exe) if known)
-		# cmdline: this process's command line as /proc gives it, each argument ended by a NUL. Compared only where it is
-		# printable ASCII and read whole (it ends with its NUL; one cut short, journald 219 shows one byte less of it).
-		self.cmdline = None
-		if cmdline and cmdline.endswith(b'\0') and _CMDLINE_ASCII_RE.match(cmdline):
-			self.cmdline = _plain_cmdline(cmdline[:-1].replace(b'\0', b' ')) or None
 
 	@classmethod
 	def of_this_process(cls, saved_exe=None):
 		"""This process's facts, read once and as journald reads them: the boot id without its dashes, /proc/self/comm,
-		the link /proc/self/exe without the ' (deleted)' that a replaced executable shows, and /proc/self/cmdline; whether
-		journald numbers processes as this process does; and saved_exe as given."""
+		and the link /proc/self/exe without the ' (deleted)' that a replaced executable shows; whether its output reaches
+		the journal under another name than firewatcher's (_output_untagged); and saved_exe as given."""
 		def read(path):
 			try:
 				with open(path, 'rb') as handle:
@@ -3608,23 +3560,17 @@ class _OwnEntries(object):
 				return b''
 		boot = read('/proc/sys/kernel/random/boot_id').rstrip(b'\n').replace(b'-', b'')
 		return cls(str(os.getpid()).encode('ascii'), boot or None, read('/proc/self/comm').rstrip(b'\n') or None,
-				   _own_exe(), os.fsencode(_STARTED_AS) or None, _STARTED_MONOTONIC, saved_exe, read('/proc/self/cmdline'),
-				   _journald_numbers_as_here())
+				   _own_exe(), os.fsencode(_STARTED_AS) or None, _STARTED_MONOTONIC, saved_exe, _output_untagged)
 
 	def __call__(self, fields):
 		name = fields.get(b'SYSLOG_IDENTIFIER')
 		if name in self.NAMES:
 			return True
 		stamp = fields.get(b'__MONOTONIC_TIMESTAMP')
-		if self.boot and self.comm and fields.get(b'_BOOT_ID') == self.boot and fields.get(b'_COMM') == self.comm and \
+		if self.untagged and self.boot and self.comm and fields.get(b'_BOOT_ID') == self.boot and \
+				fields.get(b'_PID') == self.pid and fields.get(b'_COMM') == self.comm and \
 				stamp is not None and stamp.isdigit() and int(stamp) >= self.started:
-			# This process's PID where journald numbers processes as this process does, as 1.78 judged it; or its command
-			# line, a second way in, never a way out.
-			if self.pid_counts and fields.get(b'_PID') == self.pid:
-				return True
-			cmdline = _plain_cmdline(fields.get(b'_CMDLINE', b''))
-			if cmdline and cmdline == self.cmdline:
-				return True
+			return True
 		return bool(self.started_as) and name == self.started_as and fields.get(b'_EXE') in self.exes
 
 
@@ -3636,7 +3582,7 @@ class _ExportReader(object):
 	over. skip_cursor: the first entry is dropped when it is the entry at that cursor (already read before a restart)."""
 
 	FIELDS = frozenset((b'__CURSOR', b'__REALTIME_TIMESTAMP', b'__MONOTONIC_TIMESTAMP', b'_SOURCE_REALTIME_TIMESTAMP', b'MESSAGE',
-						b'SYSLOG_IDENTIFIER', b'_COMM', b'_PID', b'SYSLOG_PID', b'_HOSTNAME', b'_BOOT_ID', b'_EXE', b'_CMDLINE'))
+						b'SYSLOG_IDENTIFIER', b'_COMM', b'_PID', b'SYSLOG_PID', b'_HOSTNAME', b'_BOOT_ID', b'_EXE'))
 
 	def __init__(self, stream, skip_cursor=None, own=None):
 		self.stream = stream

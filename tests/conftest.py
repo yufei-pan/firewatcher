@@ -22,8 +22,6 @@ import firewatcher as fw  # noqa: E402
 
 # the real default, before the fixture below points it into each test's directory
 REAL_OUTPUT_FOLDER = fw.DEFAULT_OUTPUT_FOLDER
-# the real gate of R2's PID, before the fixture below pins it
-REAL_JOURNALD_NUMBERS_AS_HERE = fw._journald_numbers_as_here
 
 # P and Q: two pattern files, each with one line, in a folder of their own (made by pytest_configure, before the test files
 # are imported, and removed when the run ends; not in a test's tmp_path, which a test lists). Absolute paths, as the service
@@ -61,7 +59,7 @@ def pytest_configure(config):
 
 @pytest.fixture(autouse=True)
 def isolated_firewatcher_config(tmp_path, monkeypatch):
-    """Keep tests off the host config, output and pattern folders, journal position, journald, the PID namespace they run in, any secret environment variables, and each other's SIGHUP."""
+    """Keep tests off the host config, output and pattern folders, journal position, journald, the R2 state a main() run leaves, any secret environment variables, and each other's SIGHUP."""
     monkeypatch.setattr(fw, 'DEFAULT_CONFIG_PATH', str(tmp_path / 'firewatcher.conf'))
     monkeypatch.setattr(fw, 'DEFAULT_OUTPUT_FOLDER', str(tmp_path / 'captured_messages') + os.sep)
     monkeypatch.setattr(fw, 'DEFAULT_FALLBACK_FOLDER', str(tmp_path / 'fallback') + os.sep)
@@ -71,10 +69,9 @@ def isolated_firewatcher_config(tmp_path, monkeypatch):
     monkeypatch.setattr(fw, 'JOURNALD_SOCKET', str(tmp_path / 'journald.socket'))
     monkeypatch.setattr(fw, 'JOURNALD_STDOUT', str(tmp_path / 'journald.stdout'))
     monkeypatch.setattr(fw, 'JOURNAL_DIRS', (str(tmp_path / 'journal'),))
-    # journald numbers processes as this process does (a host's), whatever PID namespace the tests run in (a container's
-    # is not the first, and has no journald to ask): R2 takes the PID unless a test says not; the gate's own tests take
-    # REAL_JOURNALD_NUMBERS_AS_HERE
-    monkeypatch.setattr(fw, '_journald_numbers_as_here', lambda: True)
+    # R2 as where firewatcher's own stream could not be opened (the module's value until main() runs), whatever a main()
+    # run by an earlier test left: R2 takes the PID unless a test says not
+    monkeypatch.setattr(fw, '_output_untagged', True)
     # an install that leaves its unit_dir out writes here, not into /etc/systemd/system
     monkeypatch.setattr(fw, 'SYSTEMD_UNIT_DIR', str(tmp_path / 'system'))
     monkeypatch.delenv(fw.LLM_API_KEY_ENV, raising=False)
