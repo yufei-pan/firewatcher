@@ -43,9 +43,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
     (the executable test there is not measured). The PID also counts in this process's first second: journald looks at a
     process again only once a second, so a wrapper on the same interpreter that logs and then execs firewatcher leaves its
     own command line on firewatcher's first entries (measured on 239 to 257, not on 219), which the PID still tells, as in
-    1.78. A host process with this PID number, process name and boot whose line journald received in that second is
-    taken for firewatcher too, as in 1.78; a wrapper that runs under another process name (`sh -c 'echo ...; exec python3
-    FILE'`) keeps that name for that second, so its startup line is another program's, as in 1.78. A service's children
+    1.78. A service's children
     carry their own `_PID` on systemd 257 (the 1.77 design check, 2026-12-14, on journald 257: parent and child on one
     stream got different `_PID`) and 247 (measured 2026-12-15), so a child's error line that holds a pattern is matched
     (1.76 took it as the copy's own under the copy's name); on 219 a child's output on the service's stream carries the
