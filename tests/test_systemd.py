@@ -209,8 +209,10 @@ def test_the_unit_the_real_command_prints_names_what_the_install_resolves(tmp_pa
 def test_a_copy_that_is_not_executable_is_refused_not_replaced_by_firewatcher_on_path(tmp_path, monkeypatch, capsys):
     # 1.76 and 1.77 installed PATH's firewatcher here and said nothing
     monkeypatch.setattr(fw.shutil, 'which', lambda name: '/usr/bin/firewatcher' if name == 'firewatcher' else None)
+    # a shell script stands in for the copy: made executable, a copy of firewatcher.py (#!/usr/bin/env python3) installs only
+    # where python3 is in systemd's folders
     copy = tmp_path / 'firewatch'
-    shutil.copyfile(fw.__file__, str(copy))
+    copy.write_text('#!/bin/sh\n')
     copy.chmod(0o644)
     started_as(monkeypatch, [str(copy), '--install-service'])
     unit_dir = tmp_path / 'system'
@@ -2525,14 +2527,17 @@ def test_print_unit_runs_neither_the_pattern_check_nor_the_executable_check_and_
 
 
 @pytest.mark.parametrize('given', [True, False], ids=['executable given', 'executable resolved'])
-@pytest.mark.parametrize('how', ['no x bit', 'missing'])
+@pytest.mark.parametrize('how', ['no x bit', 'missing', 'a folder'])
 def test_an_executable_that_cannot_be_run_refuses_the_install_before_anything_is_written(tmp_path, capsys, monkeypatch,
                                                                                          how, given):
-    # the restart stopped the running service for a unit whose ExecStart systemd cannot exec (203/EXEC)
+    # the restart stopped the running service for a unit whose ExecStart systemd cannot exec (203/EXEC); a folder has the
+    # execute bit (it can be searched), and python3 FOLDER --install-service runs it (a __main__.py in it)
     exe = tmp_path / 'fw'
     if how == 'no x bit':
         exe.write_text('#!/bin/sh\n')
         os.chmod(str(exe), 0o644)
+    elif how == 'a folder':
+        exe.mkdir()
     unit_dir = tmp_path / 'system'
     out = tmp_path / 'captures'
     calls = []
@@ -2549,6 +2554,8 @@ def test_an_executable_that_cannot_be_run_refuses_the_install_before_anything_is
     assert ('chmod +x %s' % shlex.quote(str(exe)) in err) == (how == 'no x bit')
     assert calls == [] and not unit_dir.exists() and not out.exists() and not os.path.exists(fw.DEFAULT_CONFIG_PATH)
     # made one, the same command goes through
+    if how == 'a folder':
+        exe.rmdir()
     exe.write_text('#!/bin/sh\n')
     os.chmod(str(exe), 0o755)
     assert fw.install_service(args, systemd_available=True, unit_dir=str(unit_dir), systemctl=systemctl_recorder(calls),
@@ -2557,8 +2564,9 @@ def test_an_executable_that_cannot_be_run_refuses_the_install_before_anything_is
 
 
 NO_SUCH = 'fw-no-such-interpreter'
-# systemd's PATH for system units, as built into 219 (src/shared/path-util.h) and 257 (default_PATH() in
-# src/basic/path-util.c): the first four folders, and the last two where /usr is not merged
+# a superset of systemd's PATH for system units, as built into 219 (src/shared/path-util.h) and 257 (default_PATH() in
+# src/basic/path-util.c): the first four folders are on both, the last two may be on 219's and never on 257's (where /usr
+# is merged they are links to /usr/bin and /usr/sbin)
 SYSTEMD_FOLDERS = '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin'
 
 

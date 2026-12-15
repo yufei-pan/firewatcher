@@ -93,8 +93,9 @@ _FIREWATCHER_IDENTS = ('firewatcher', 'firewatcher.py')
 # of its executable (the default SyslogIdentifier), so a script that systemd starts itself under another name
 # ('firewatch') prints under that name.
 _STARTED_AS = os.path.basename(sys.argv[0]) if sys.argv else ''
-# This process's start on CLOCK_MONOTONIC in microseconds, the clock and unit of a journal entry's __MONOTONIC_TIMESTAMP,
-# taken once as the module is imported: every entry the process writes (or a child of it) is logged after it.
+# This process's start on CLOCK_MONOTONIC in microseconds, the clock and unit of a journal entry's __MONOTONIC_TIMESTAMP
+# (when journald received the entry), taken once as the module is imported: every entry the process writes is received
+# after it.
 _STARTED_MONOTONIC = int(time.monotonic() * 1000000)
 # The identifiers this process's own lines carry in text (a log file, the journal read without a position), where the
 # text is all there is. A unit that starts the interpreter (ExecStart=/usr/bin/python3 /path/firewatch) is tagged
@@ -3095,10 +3096,10 @@ def _render_install(args, raw=None, executable=None):
 	return resolved, raw, unit_name, unit_text, config_text, old_config, _holds_secret(read)
 
 
-# What a #!/usr/bin/env line of a unit's program searches: systemd's built-in PATH for system units, the same in 219 and 257
-# (src/shared/path-util.h, src/basic/path-util.c). The last two directories are on it only where /usr is not merged; where
-# it is, they are links to /usr/bin and /usr/sbin. A unit's own Environment=PATH, or the manager's DefaultEnvironment,
-# would change it: the unit written here sets none.
+# What a #!/usr/bin/env line of a unit's program searches: a superset of systemd's built-in PATH for system units in 219 and
+# 257 (src/shared/path-util.h, src/basic/path-util.c). 257 never adds the last two directories and 219 may; where /usr is
+# merged they are links to /usr/bin and /usr/sbin, so there the six are what both search. A unit's own Environment=PATH, or
+# the manager's DefaultEnvironment, would change it: the unit written here sets none.
 _SYSTEMD_PATH = ('/usr/local/sbin', '/usr/local/bin', '/usr/sbin', '/usr/bin', '/sbin', '/bin')
 # The bytes of a script's first line the kernel reads for its #! line (BINPRM_BUF_SIZE: 256 since Linux 5.1, 128 before)
 _SHEBANG_MAX = 256
@@ -3145,9 +3146,9 @@ def _interpreter_problem(executable):
 def _executable_problem(executable):
 	"""Why systemd could not start the unit's executable (it would fail at every start), or None: not an executable file,
 	or a script whose interpreter it cannot find."""
-	if not os.access(executable, os.X_OK):
+	if not _is_executable_file(executable):
 		problem = f"the unit would run {executable}, which is not an executable file"
-		if os.path.exists(executable):
+		if os.path.isfile(executable):
 			problem += f" (chmod +x {shlex.quote(executable)})"
 		return problem
 	problem = _interpreter_problem(executable)
@@ -3454,10 +3455,11 @@ class _OwnEntries(object):
 	kept on purpose, as any local user could already hide their own lines so). Own when:
 	(R1) that name is firewatcher's: an earlier run, another firewatcher, its children on a stream so tagged;
 	(R2) _BOOT_ID, _PID and _COMM are this process's, whatever the name (the interpreter's, env's, a wrapper's), and the
-	entry was logged since this process started: the boot id because PIDs repeat across boots, the process name because a
-	container's PID 1 would otherwise take the host's systemd[1], the start because PIDs repeat within a boot and a resume
-	reads the entries of every process since the saved one (__MONOTONIC_TIMESTAMP, journald's CLOCK_MONOTONIC in
-	microseconds, from this boot as the boot id says); (R3) the name is the one this process was started under and _EXE
+	entry was received by journald since this process started: the boot id because PIDs repeat across boots, the process
+	name because a container's PID 1 would otherwise take the host's systemd[1], the start because PIDs repeat within a
+	boot and a resume reads the entries of every process since the saved one (__MONOTONIC_TIMESTAMP, when journald
+	received the entry, on its CLOCK_MONOTONIC in microseconds, from this boot as the boot id says);
+	(R3) the name is the one this process was started under and _EXE
 	is its executable: an earlier run of a copy that systemd started under another name, where a program by that name has
 	another executable. A field that is missing, or a fact of this process that cannot be read, makes its rule not hold."""
 
