@@ -2925,13 +2925,25 @@ def _check_new_unit_name(base):
 _SHEBANG_LINE_MAX = 127
 
 
+def _own_exe():
+	"""The executable the kernel ran for this process, as /proc/self/exe links it (bytes), without the ' (deleted)' that a
+	replaced executable shows; None where the link cannot be read or is empty."""
+	try:
+		exe = os.readlink(b'/proc/self/exe')
+	except OSError:
+		return None
+	if exe.endswith(b' (deleted)'):
+		exe = exe[:-len(b' (deleted)')]
+	return exe or None
+
+
 def _runs_itself(path):
 	"""Whether the unit runs path alone: an executable file whose first line is exactly #! and this process's interpreter,
 	the form pip and uv write for the firewatcher command, where the kernel can read that line (no space, tab or newline in
 	the path, which the kernel splits a #! line at, and the whole line within _SHEBANG_LINE_MAX bytes): then it is the same
-	exec as the interpreter given the file, and the process keeps the file's name (ps, pgrep -x, journald's _COMM). With the
-	interpreter's path not known (sys.executable is empty; `env -i python3 FILE` does it) nothing is, and the install
-	refuses (_command_problem): the file's own #! line would be the only thing that says what runs it, unread."""
+	exec as the interpreter given the file, and the process keeps the file's name (ps, pgrep -x, journald's _COMM). With
+	sys.executable empty (`env -i python3 FILE` does it) nothing is: no interpreter is known to compare the line with, and the
+	unit names the one the kernel ran (resolve_command)."""
 	if not sys.executable or not (os.path.isfile(path) and os.access(path, os.X_OK)):
 		return False
 	first = b'#!' + os.fsencode(sys.executable) + b'\n'
@@ -2946,14 +2958,15 @@ def _runs_itself(path):
 
 def resolve_command():
 	"""The words the unit's ExecStart runs before --config: this process's interpreter as it was given (a venv's python
-	runs the pip command where the file it links to does not) and the file this process was started as (a copy under any
-	name, the module file of python3 -m firewatcher), so the service runs the code and the Python whose checks the install
-	ran, whatever the file's mode and #! line. The pip or uv command (_runs_itself) is the program alone: the same exec,
-	under its own name."""
+	runs the pip command where the file it links to does not; where sys.executable is empty, as under `env -i python3 FILE`,
+	the executable the kernel ran, _own_exe) and the file this process was started as (a copy under any name, the module file
+	of python3 -m firewatcher), so the service runs the code and the Python whose checks the install ran, whatever the file's
+	mode and #! line. The pip or uv command (_runs_itself) is the program alone: the same exec, under its own name. The
+	interpreter is '' only where neither is known, which render_unit_file refuses."""
 	started = os.path.abspath(sys.argv[0] if sys.argv else '')
 	if _runs_itself(started):
 		return [started]
-	return [sys.executable or '', started]
+	return [sys.executable or os.fsdecode(_own_exe() or b''), started]
 
 
 def _quote_unit_arg(value, program=False):
@@ -2969,20 +2982,23 @@ def _quote_unit_arg(value, program=False):
 	return '"' + value + '"'
 
 
-# ExecStart= with a program, one more word that is no flag (the file 1.78 has the interpreter run), --config PATH and
-# nothing else, each word as _quote_unit_arg writes it: bare (no whitespace, quote or backslash) or in double quotes, with a
-# backslash before each escaped character
-_UNIT_WORD = r'(?:[^\s"\'\\]+|"(?:[^"\\\r]|\\.)*")'
-_CONFIG_ONLY_EXEC_START = re.compile(r'ExecStart=%s(?: (?!"?-)%s)? --config %s\Z' % (_UNIT_WORD, _UNIT_WORD, _UNIT_WORD))
+# ExecStart= with a program, --config PATH and nothing else; after an interpreter (a program whose base name starts with
+# python, as 1.78 writes it), one more word that is no flag, the file it runs. Each word as _quote_unit_arg writes it, and
+# never empty: bare (no whitespace, quote or backslash) or in double quotes, with a backslash before each escaped character
+_UNIT_WORD = r'(?:[^\s"\'\\]+|"(?:[^"\\\r]|\\.)+")'
+_UNIT_PYTHON = r'(?:(?:[^\s"\'\\]*/)?python[^\s"\'\\/]*|"(?:(?:[^"\\\r]|\\.)*/)?python(?:[^"\\\r/]|\\.)*")'
+_CONFIG_ONLY_EXEC_START = re.compile(r'ExecStart=(?:%s (?!"?-)%s|%s) --config %s\Z' % (_UNIT_PYTHON, _UNIT_WORD, _UNIT_WORD,
+                                                                                    _UNIT_WORD))
 
 
 def _names_only_config(unit):
 	"""Whether a unit file's bytes run the program with nothing but --config PATH, as 1.74 and later write it, by this
 	rule only: one line starts with ExecStart (ExecStartPre= and the like count), and it is ExecStart= with the program,
-	optionally one word that is no flag (the file the interpreter runs, as 1.78 writes it; a hand-written unit's pattern
-	path is one too), --config and the path, each
-	word as _quote_unit_arg writes it. A unit 1.73 or earlier wrote over a config holds the setting flags given (the ntfy
-	URL among them) on its ExecStart, so it is not one; nor is one in any other form, or that is not UTF-8."""
+	then, only where its base name starts with python, one word that is no flag (the file the interpreter runs, as 1.78
+	writes it), --config and the path, each word as _quote_unit_arg writes it and none empty. A unit 1.73 or earlier wrote
+	over a config holds the setting flags given (the ntfy URL among them) on its ExecStart, so it is not one; nor is one in
+	any other form (a program that is no interpreter, with a word of its own, is a hand-written unit), or that is not
+	UTF-8."""
 	try:
 		lines = unit.decode('utf-8').split('\n')
 	except UnicodeDecodeError:
@@ -3006,9 +3022,14 @@ def _quote_unit_path(path):
 def render_unit_file(args, command=None):
 	"""Render a systemd unit. Does not require systemd to be present. Its ExecStart runs command (resolve_command's words)
 	and then names only the config file, which holds every setting (any local user can read a unit, and the config is
-	0600)."""
+	0600). ValueError where the command has no program (resolve_command knows no interpreter): no route to a unit, the
+	install, --no-enable and --print-unit included, writes an ExecStart that systemd rejects."""
 	resolved, _raw = _prepare_unit_settings(args)
-	words = list(command or resolve_command()) + ['--config', resolved.config_path]
+	command = list(command or resolve_command())
+	if not command[0]:
+		raise ValueError(f"the unit would run {command[-1]} with this process's Python, whose path is not known (sys.executable "
+						 f"is empty and /proc/self/exe cannot be read; start it as /path/to/python3 {shlex.quote(command[-1])})")
+	words = command + ['--config', resolved.config_path]
 	exec_start = ' '.join([_quote_unit_arg(words[0], program=True)] + [_quote_unit_arg(word) for word in words[1:]])
 	after = ['network-online.target']
 	if not resolved.log_file:
@@ -3106,7 +3127,8 @@ def _render_install(args, raw=None, command=None):
 	refuses. The config text is what the install writes to the config, None when it leaves the file
 	as it is; the bytes before are None when there is no config yet.
 	--print-unit and --install-service both call it, so a print shows what the install would write, or its refusal on the
-	config's rules; the pattern and program checks are the install's own, and a print runs neither."""
+	config's rules; the pattern and file checks are the install's own, and a print runs neither (a command with no program
+	is refused by both: render_unit_file)."""
 	resolved, raw = _prepare_unit_settings(args, raw=raw)
 	unit_name = unit_filename(resolved.unit_name)
 	_check_new_unit_name(unit_name)
@@ -3139,14 +3161,11 @@ def _render_install(args, raw=None, command=None):
 
 def _command_problem(command):
 	"""Why the unit's command (resolve_command's words) could not run (it would fail at every start), or None: the file
-	this process was started as is not one (python3 -c), or the interpreter's path is not known."""
+	this process was started as is not one (python3 -c)."""
 	started = command[-1]
 	if not os.path.isfile(started):
 		return (f"the unit would run {started}, which is not a file (start the install from the file the service is to "
 				f"run: firewatcher --install-service, or python3 FILE --install-service)")
-	if not command[0]:
-		return (f"the unit would run {started} with this process's Python, whose path is not known (sys.executable is "
-				f"empty; start the install as /path/to/python3 {shlex.quote(started)} --install-service)")
 	return None
 
 
@@ -3291,7 +3310,7 @@ def install_service(args, systemd_available=None, unit_dir=None, systemctl=None,
 		except OSError as exc:
 			return f"{written} (the old unit cannot be put back: {exc})", False, False
 		back = (f"{config_path} is written, {unit_path} is put back as it was (its ExecStart has no flag but --config, so it "
-				f"runs the config it names and any pattern path it gives, without this run's unit settings)")
+				f"runs the config it names, without this run's unit settings)")
 		reload = step('daemon-reload')
 		if reload:
 			return f"{back} but not loaded (systemctl daemon-reload exited {reload})", True, False
@@ -3421,7 +3440,7 @@ def build_parser():
 	svc.add_argument('--uninstall-service', action='store_true', help='Disable and remove the systemd unit. Warns and exits if systemd is not available.')
 	parser.add_argument('--unit-name', type=str, default=DEFAULT_UNIT_NAME, help='systemd unit name (default: firewatcher).')
 	parser.add_argument('--requires-mounts-for', action='append', default=[], metavar='PATH', help='Add RequiresMountsFor= to the unit (repeatable). Use when -o is on NFS or another remote filesystem. The path is made absolute and normalized (symlinks are not followed), with any whitespace at either end dropped; one with a newline inside it or not in UTF-8 is refused.')
-	parser.add_argument('--no-enable', action='store_true', help='With --install-service, write the settings into the config and the unit (whose ExecStart has no flag but --config), and daemon-reload, but do not enable, start or restart it. A pattern file, or the file the unit runs, that is not there yet is then a warning, not a refusal.')
+	parser.add_argument('--no-enable', action='store_true', help='With --install-service, write the settings into the config and the unit (whose ExecStart has no flag but --config), and daemon-reload, but do not enable, start or restart it. A pattern source with no pattern file or none usable, or no file for the unit to run, is then a warning, not a refusal.')
 
 	parser.add_argument('--config', default=None, help='INI config file. Default: /etc/firewatcher/firewatcher.conf when that file exists. An explicit path must exist. CLI flags override the file.')
 	llm = parser.add_mutually_exclusive_group()
@@ -3477,14 +3496,7 @@ class _OwnEntries(object):
 			except OSError:
 				return None
 		boot = read('/proc/sys/kernel/random/boot_id')
-		try:
-			exe = os.readlink(b'/proc/self/exe')
-		except OSError:
-			exe = None
-		else:
-			if exe.endswith(b' (deleted)'):
-				exe = exe[:-len(b' (deleted)')]
-		return cls(str(os.getpid()).encode('ascii'), boot and boot.replace(b'-', b''), read('/proc/self/comm'), exe or None,
+		return cls(str(os.getpid()).encode('ascii'), boot and boot.replace(b'-', b''), read('/proc/self/comm'), _own_exe(),
 				   os.fsencode(_STARTED_AS) or None, _STARTED_MONOTONIC, saved_exe)
 
 	def __call__(self, fields):
