@@ -196,15 +196,40 @@ def test_the_pip_command_is_the_program_alone(tmp_path, monkeypatch, text, mode,
     assert fw.resolve_command() == ([str(command)] if alone else [PY, str(command)])
 
 
-def test_with_no_interpreter_path_nothing_is_the_pip_command(tmp_path, monkeypatch):
-    # sys.executable is empty where Python cannot tell its own path: a '#!' line alone is no pip command
+@pytest.mark.parametrize('interpreter, how', [
+    # a space or a tab: the kernel ends the interpreter's name there, so the line runs another program
+    ('/opt/my venv/bin/python3', 'space'),
+    ('/opt/my\tvenv/bin/python3', 'tab'),
+    ('/opt/my\nvenv/bin/python3', 'newline'),
+    # the longest line (#!, the path and the newline) the kernel reads is 127 bytes (_SHEBANG_LINE_MAX: 124 for the path)
+    ('/' + 'a' * 123, 'longest'),
+    ('/' + 'a' * 124, 'one byte too long'),
+    ('/' + 'a' * 300, 'far too long'),
+], ids=['space', 'tab', 'newline', 'longest', 'one-byte-too-long', 'far-too-long'])
+def test_a_first_line_the_kernel_cannot_run_is_no_pip_command(tmp_path, monkeypatch, interpreter, how):
+    # An executable file whose first line is exactly #! and the interpreter is the pip command only where systemd, which
+    # execs the file as it is, gets that interpreter from the line: pip and uv write their #!/bin/sh form in these cases, so
+    # only a hand-written file can have such a first line, and a unit that ran it alone would fail with 203/EXEC at every
+    # start. The interpreter form always runs.
     command = tmp_path / 'firewatcher'
-    command.write_text('#!\nimport firewatcher\n')
+    command.write_bytes(b'#!' + os.fsencode(interpreter) + b'\nimport firewatcher\n')
     command.chmod(0o755)
-    for interpreter in ('', None):
+    started_as(monkeypatch, [str(command), '--install-service'], interpreter)
+    assert fw.resolve_command() == ([str(command)] if how == 'longest' else [interpreter, str(command)])
+
+
+@pytest.mark.parametrize('interpreter', ['', None])
+def test_with_no_interpreter_path_an_executable_file_is_the_program_alone(tmp_path, monkeypatch, interpreter):
+    # sys.executable is empty where Python cannot tell its own path: there is no interpreter to put before the file, so an
+    # executable one (whatever its first line says) runs through its own #! line, as 1.77 ran it, and one that is not
+    # executable has nothing to run it (the install refuses it)
+    for mode, expected in ((0o755, lambda path: [path]), (0o644, lambda path: ['', path])):
+        command = tmp_path / ('firewatcher-%o' % mode)
+        command.write_text('#!\nimport firewatcher\n')
+        command.chmod(mode)
         started_as(monkeypatch, [str(command)], interpreter)
         monkeypatch.setattr(fw.sys, 'executable', interpreter)
-        assert fw.resolve_command() == ['', str(command)]
+        assert fw.resolve_command() == expected(str(command)), mode
 
 
 @pytest.fixture(scope='module')
@@ -235,6 +260,11 @@ def test_the_unit_the_real_command_prints_runs_what_the_install_ran(tmp_path, ve
     # each start in its own process, with the real venv, file modes and #! lines: the unit's command, run as it is, starts
     # the same code with the same Python. A firewatcher on PATH that fails shows that none takes PATH's
     python, command, module = venv
+    line = '#!%s3\n' % python
+    if how in ('pip command', 'pip command by its #! interpreter') and (len(line) > 127 or any(c.isspace() for c in python)):
+        # the kernel cannot run this #! line (it splits at a space, and reads 127 bytes of it at most), so the unit names the
+        # interpreter and the file (the tests above) and these rows have no command to run by itself
+        pytest.skip('the temp path (%s) is too long or holds whitespace for a #! line' % python)
     bin_dir = tmp_path / 'bin'
     bin_dir.mkdir()
     (bin_dir / 'firewatcher').write_text('#!/bin/sh\nexit 3\n')
@@ -296,13 +326,30 @@ def test_a_copy_installs_through_the_installs_interpreter_whatever_its_mode_and_
     assert [call[0] for call in calls] == ['daemon-reload', 'enable']
 
 
-def test_an_interpreter_whose_path_is_not_known_refuses_the_install(tmp_path, monkeypatch, capsys):
+def test_with_no_interpreter_path_an_executable_copy_installs_as_the_file_alone(tmp_path, monkeypatch, capsys):
+    # 1.77 installed an executable file whatever sys.executable said, and it runs through its own #! line
     copy = a_copy(tmp_path / 'firewatch')
     started_as(monkeypatch, [str(copy), '--install-service'], '')
     unit_dir = tmp_path / 'system'
     calls = []
+    args = parse_cli(['--install-service', '-o', str(tmp_path / 'captures'), P])
+    assert fw.install_service(args, systemd_available=True, unit_dir=str(unit_dir), systemctl=systemctl_recorder(calls)) == 0
+    no_warning(capsys)
+    assert exec_start_words((unit_dir / 'firewatcher.service').read_text()) == [str(copy), '--config', fw.DEFAULT_CONFIG_PATH]
+    assert [call[0] for call in calls] == ['daemon-reload', 'enable']
+
+
+def test_an_interpreter_whose_path_is_not_known_refuses_the_install_of_a_file_that_is_not_executable(
+        tmp_path, monkeypatch, capsys):
+    # (the folder's name has a space, which the hint's command line quotes)
+    folder = tmp_path / 'a dir'
+    folder.mkdir()
+    copy = a_copy(folder / 'firewatch', 0o644)
+    started_as(monkeypatch, [str(copy), '--install-service'], '')
+    unit_dir = tmp_path / 'system'
+    calls = []
     problem = ("the unit would run %s with this process's Python, whose path is not known (sys.executable is empty; start "
-               "the install as /path/to/python3 %s --install-service)" % (copy, copy))
+               "the install as /path/to/python3 %s --install-service)" % (copy, shlex.quote(str(copy))))
     args = parse_cli(['--install-service', '-o', str(tmp_path / 'captures'), P])
     assert fw.install_service(args, systemd_available=True, unit_dir=str(unit_dir), systemctl=systemctl_recorder(calls)) == 2
     assert capsys.readouterr().err == 'cannot install: %s\n' % problem
@@ -638,8 +685,8 @@ def over_a_174_unit(tmp_path, mode=0o640, form='1.74'):
     return unit, old, parse_cli(['--install-service', '-t', '15', '--requires-mounts-for', '/mnt/nas'])
 
 
-# what the line says of a unit that is put back: the config it then runs with, and what it lacks
-PUT_BACK = "(its ExecStart names only --config, so it runs with the new config and without this run's unit settings)"
+# what the line says of a unit that is put back: what its command line holds, the config it runs, and what it lacks
+PUT_BACK = "(no flags on its ExecStart: it runs the config it names, without this run's unit settings)"
 
 
 @pytest.mark.parametrize('form', ['1.74', '1.78'])
@@ -669,6 +716,27 @@ def test_a_failed_enable_puts_back_the_old_unit_of_a_running_service_that_names_
     assert fw.install_service(args, systemd_available=True, unit_dir=str(unit.parent), command=['/bin/sh'],
                               systemctl=systemctl) == 0
     assert 'RequiresMountsFor=/mnt/nas' in unit.read_text() and systemctl.verbs()[-1] == 'restart'
+
+
+def test_a_unit_put_back_runs_the_config_it_names_where_the_install_changed_the_config(tmp_path, capsys):
+    # The old unit names the config at the default path; the install is given --config OTHER, so the new unit names that.
+    # After a failed enable --now the old unit is back as it was, and a crash starts it with the config it names, not the
+    # one this install wrote: the line must not say it runs the new config (it did, in 1.78)
+    unit, old, _args = over_a_174_unit(tmp_path)
+    other = tmp_path / 'other.conf'
+    other.write_text('[watch]\npatterns = %s\n' % P)
+    args = parse_cli(['--install-service', '--config', str(other), '--requires-mounts-for', '/mnt/nas'])
+    systemctl = Systemctl(str(unit), lambda cmd: 3 if enabling(cmd) else 0)
+    assert fw.install_service(args, systemd_available=True, unit_dir=str(unit.parent), command=['/bin/sh'],
+                              systemctl=systemctl) == 3
+    assert exec_start_words(systemctl.texts[2])[-1] == str(other)
+    assert unit.read_text() == old and exec_start_words(old)[-1] == fw.DEFAULT_CONFIG_PATH != str(other)
+    err = capsys.readouterr().err
+    assert err == (
+        'systemctl enable --now failed (exit 3): %s is written, %s is put back as it was %s, and firewatcher.service still '
+        'runs with the settings it started with. When what stopped it is fixed, run the same command again\n'
+        % (other, unit, PUT_BACK))
+    assert 'new config' not in err
 
 
 def test_a_failed_enable_over_a_stopped_service_leaves_the_new_unit_and_puts_nothing_back(tmp_path, capsys):
