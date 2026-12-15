@@ -21,19 +21,24 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
     carry it too, so their lines are firewatcher's own, and a child's error line that holds a pattern gives no incident
     (1.76 the same). That is how it works, not a limit: a capture's own `tar` error naming a capture file whose slug
     holds `panic` would otherwise open another capture. It does not end (b) in a text read (the copy's name stays among
-    the names taken as its own), and on the journal it does not end a Python program run by the same interpreter under
-    a copy's name, which counts as that copy's own. The README says to set the tag in a unit written by hand; a unit
-    1.76 installed has it only when `--install-service` runs again.
+    the names taken as its own), and on the journal it does not end a Python program run by the same interpreter (or the
+    one the position file records, for the whole run) under a copy's name, which counts as that copy's own. The README
+    says to set the tag in a unit written by hand; a unit 1.76 installed has it only when `--install-service` runs
+    again.
   - Under any other tag, on the journal: an earlier run's lines are firewatcher's own only when the tag is the copy's name
     and journald's executable is this process's or the one the position file records for the run that saved it (1.78).
     An earlier run tagged `python3` (1.76 the same), or a copy's earlier run whose interpreter's path is neither (a run
     before the one that saved the position, or a position file 1.77 wrote, across an upgrade or a change of Python; 1.76
     took it by its name), is another program's, so its startup line and its `Matched line:` echo are read again by a
     start from a position before them (after a hard kill, a stop within the journal's delivery delay, or a journal that
-    lost the saved entry) and open one more capture. The executable test holds only where journald recorded the
-    executable: an earlier run of a copy killed before journald read it has its echo read back. In a container with its own PID namespace, journald records the
-    host's PID, not the one this process sees, so the PID test does not hold there (the executable test there is not
-    measured). A service's children carry their own `_PID` on systemd 257 (the 1.77 design
+    lost the saved entry) and open one more capture. The context read back from before the saved entry is judged the same
+    way, so a capture that a later match opens can also mark such a line `->` where it falls within `--capture-time`
+    before that entry. The executable test holds only where journald recorded the executable: an earlier run of a copy
+    killed before journald read it has its echo read back. In a container with its own PID namespace, journald records
+    the host's PID, not the one this process sees, so the PID test does not hold there (the executable test there is not
+    measured), and where the container reads the host's journal, a host process whose PID number, process name and boot
+    equal firewatcher's is taken as its own (its matches are dropped); rare, since a host's low PIDs are not `python3`.
+    A service's children carry their own `_PID` on systemd 257 (the 1.77 design
     check, 2026-12-14, on journald 257: parent and child on one stream got different `_PID`), so a child's error line
     that holds a pattern is matched (1.76 took it as the copy's own under the copy's name); before 257 a child's output
     may carry the service's `_PID` (not measured on 219), and then the PID test takes it as its own, and an
@@ -150,8 +155,8 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   mount that cannot be made), exits 1, says the service still runs and that the old unit is not put back, and leaves the
   process running. If it dies, or the host reboots, before the operator fixes the cause and runs the same command again,
   systemd starts the new unit, which fails the same way, and the service stays down. 1.74 put the old unit back, and the
-  service came back. A running service whose unit names only `--config` (1.74 and later write it so) is put back, and
-  comes back as with 1.74.
+  service came back. A running service whose unit has no flags on its `ExecStart` (the program, at most one more word,
+  and `--config PATH`; 1.74 and later write it so) is put back, and comes back as with 1.74.
 - Why: put back, such a unit brings its settings, the ntfy URL among them, back onto `ExecStart`, where every local user
   reads them; 1.74 took them off.
 - Revisit when: an operator meets it.

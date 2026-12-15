@@ -1033,7 +1033,7 @@ def test_journal_before_stopped_early_ends_journalctl(tmp_path):
 
 
 def _lines(count, start=1000.0):
-    """(read time, line, own) triples: every third line firewatcher's own, so every block holds both answers"""
+    """(read time, line, own) triples: every third line firewatcher's own, so any run of three lines holds both answers"""
     return [(start + k * 0.01, 'host app[7]: line %d %s\n' % (k, 'x' * (k % 97)), k % 3 == 0) for k in range(count)]
 
 

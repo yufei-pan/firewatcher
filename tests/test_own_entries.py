@@ -225,8 +225,8 @@ def other(value, k=1):
 
 def watched(tmp_path, monkeypatch, *entries, module=fw, position=None):
     """capture_messages of module (firewatcher, or a copy loaded under another name) on the journal: a first start that
-    reads entries from journalctl -o export, or a start from position whose journalctl runs FakeJournalctl gets (a dict);
-    its output folder."""
+    reads entries from journalctl -o export, or, with position (a JournalPosition), a start from it, for which the caller
+    has set up FakeJournalctl; the output folder."""
     if module is not fw:
         monkeypatch.setattr(module, 'select', fw.select)  # the tests' feeds, as for firewatcher itself
     if position is None:
@@ -487,7 +487,7 @@ def test_each_save_records_the_runs_executable_and_the_next_start_reads_it_back(
     {'cursor': cursor(0, 'a'), 'time': 'soon'},
 ], ids=['resumes', 'too old', '1.69', 'no time'])
 def test_the_saved_executable_is_read_however_the_start_reads_the_journal(tmp_path, record):
-    # each of these reads back lines of the run that saved the file
+    # each of these reads the key, however the start then reads the journal (from the cursor, by time, or the last lines)
     path = tmp_path / 'journal.position'
     path.write_text(json.dumps(dict(record, exe=OLD_EXE)))
     assert fw.JournalPosition(str(path), now=T + 10).saved_exe == OLD_EXE.encode()

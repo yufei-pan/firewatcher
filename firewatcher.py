@@ -2126,7 +2126,7 @@ class ContextBuffer(object):
 	block goes first; the newest block (or open block) always stays. Each line has a sequence number (lines read so far; at a
 	restart, the lines read back that the buffer keeps, numbered from 1), so a capture can leave out what an earlier capture
 	already holds, and keeps the reader's answer to whether it is firewatcher's own, so a capture marks it by the judgement
-	that decided it.
+	that decided it. A text source's answer is always False: its lines are marked by the text rule (the pattern's match).
 	"""
 
 	def __init__(self, max_age, max_bytes):
