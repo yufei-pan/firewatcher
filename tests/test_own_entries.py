@@ -196,10 +196,17 @@ SAME = dict(SYSLOG_IDENTIFIER='python3', _BOOT_ID='c' * 32, _COMM='python3', __M
     (dict(SAME, _PID='77', _CMDLINE=SHOWN, _BOOT_ID='d' * 32), False),
     (dict(SAME, _PID='77', _CMDLINE=SHOWN, __MONOTONIC_TIMESTAMP=str(STARTED - 1)), False),
     (dict(SAME, _PID='77', _CMDLINE=SHOWN, __MONOTONIC_TIMESTAMP=''), False),
-    # a command line that only begins like it, one that adds to it, an empty one
+    # a command line that only begins like it, one that adds to it
     (dict(SAME, _PID='4242', _CMDLINE=SHOWN[:-1]), False),
     (dict(SAME, _PID='4242', _CMDLINE=SHOWN + ' --filter-only'), False),
-    (dict(SAME, _PID='4242', _CMDLINE=''), False),
+    # one with nothing in it (journald's, for a process whose command line /proc shows empty; a lone empty argument shown
+    # as "" by 249 and later; only spaces, as 219 shows unprintable bytes) is no evidence either: the PID decides
+    (dict(SAME, _PID='4242', _CMDLINE=''), True),
+    (dict(SAME, _PID='4242', _CMDLINE='""'), True),
+    (dict(SAME, _PID='4242', _CMDLINE='  '), True),
+    (dict(SAME, _PID='77', _CMDLINE=''), False),
+    (dict(SAME, _PID='77', _CMDLINE='""'), False),
+    (dict(SAME, _PID='77', _CMDLINE='  '), False),
     # a field the writer names is not journald's
     (dict(SAME, _PID='77', CMDLINE=SHOWN), False),
 ])
@@ -207,24 +214,60 @@ def test_r2_compares_the_command_line_in_place_of_the_pid(entry, own):
     assert judge()(fields(**entry)) is own
 
 
-# The arguments of one writer and the _CMDLINE journald stored for it (the 1.79 measurement, 2026-12-15, on systemd 257,
-# 219 and 247: 243 to 248 drop the trailing spaces 219 keeps)
+# The arguments of one writer and the _CMDLINE journald stored for it (the 1.79 measurement, 2026-12-15, on systemd 219,
+# 239, 247, 249, 252, 255 and 257; by the sources 243 to 248 drop the trailing spaces 219 keeps, and 240 to 242 fold as 239)
 ODD = ['/usr/bin/python3', '/opt/w.py', 'a b', '', 'x$y"z\\w', '*.txt', "it's", '(p)|q;r!', 'tail ']
 TRAILING = ['/usr/bin/python3', '/opt/w.py', 'trailing', '', '']
+EMPTY = ['/usr/bin/python3', '/opt/w.py', '']
 
 
 @pytest.mark.parametrize('args, shown', [
+    # 249 and later quote (252 to 257 drop empty arguments at the end, 249 shows them as "")
     (ODD, '/usr/bin/python3 /opt/w.py "a b" "" "x\\$y\\"z\\\\w" "*.txt" "it\'s" "(p)|q;r!" "tail "'),
-    (ODD, '/usr/bin/python3 /opt/w.py a b  x$y"z\\w *.txt it\'s (p)|q;r! tail '),
-    (ODD, '/usr/bin/python3 /opt/w.py a b  x$y"z\\w *.txt it\'s (p)|q;r! tail'),
     (TRAILING, '/usr/bin/python3 /opt/w.py trailing'),
+    (TRAILING, '/usr/bin/python3 /opt/w.py trailing "" ""'),
+    (EMPTY, '/usr/bin/python3 /opt/w.py'),
+    (EMPTY, '/usr/bin/python3 /opt/w.py ""'),
+    # 219 shows each NUL as a space and keeps the trailing ones; 239 folds a run of them into one space; 243 to 248 drop
+    # the trailing ones
+    (ODD, '/usr/bin/python3 /opt/w.py a b  x$y"z\\w *.txt it\'s (p)|q;r! tail '),
     (TRAILING, '/usr/bin/python3 /opt/w.py trailing  '),
-], ids=['257', '219', '247', 'trailing empty 257', 'trailing empty 219'])
+    (EMPTY, '/usr/bin/python3 /opt/w.py '),
+    (ODD, '/usr/bin/python3 /opt/w.py a b x$y"z\\w *.txt it\'s (p)|q;r! tail '),
+    (ODD, '/usr/bin/python3 /opt/w.py a b  x$y"z\\w *.txt it\'s (p)|q;r! tail'),
+], ids=['257', 'trailing empty 252 to 257 and 239, 247', 'trailing empty 249', 'one empty 239 to 257', 'one empty 249',
+        '219', 'trailing empty 219', 'one empty 219', '239', '247'])
 def test_r2_reads_the_command_line_as_each_journald_shows_it(args, shown):
     this = judge(cmdline=''.join(arg + '\0' for arg in args))
     assert this(fields(**dict(SAME, _PID='77', _CMDLINE=shown))) is True
     assert this(fields(**dict(SAME, _PID='77', _CMDLINE=shown.replace('w.py', 'v.py')))) is False
-    assert this(fields(**dict(SAME, _PID='77', _CMDLINE=shown.replace('a b', 'ab')))) is (args is TRAILING)
+    # an argument with a space is not two without one
+    assert this(fields(**dict(SAME, _PID='77', _CMDLINE=shown.replace('a b', 'ab')))) is ('a b' not in shown)
+
+
+@pytest.mark.parametrize('args, shown, alike', [
+    # alike (accepted: the process is in effect a firewatcher, and R2 needs its process name and boot too): the arguments'
+    # boundaries and quotes, runs of spaces, an empty argument against none, spaces at the ends
+    (['/p', 'a b'], '/p a b', True),
+    (['/p', 'a', 'b'], '/p "a b"', True),
+    (['/p', 'it"s'], '/p its', True),
+    (['/p', 'x\\y'], '/p xy', True),
+    (['/p', 'a  b'], '/p a b', True),
+    (['/p', 'a', '', 'b'], '/p a b', True),
+    (['/p', 'a', ''], '/p a', True),
+    (['/p', ' a'], '/p a', True),
+    (['/p', 'a b'], '/p a  b  ', True),
+    # not alike: another word, their order, an extra or a missing one, a space that is not there, another program
+    (['/p', 'ab'], '/p a b', False),
+    (['/p', 'a b'], '/p ab', False),
+    (['/p', 'a', 'b'], '/p b a', False),
+    (['/p', 'a'], '/p a b', False),
+    (['/p', 'a', 'b'], '/p a', False),
+    (['/p', 'a'], '/q a', False),
+])
+def test_command_lines_that_read_alike_are_the_same_to_r2(args, shown, alike):
+    this = judge(cmdline=''.join(arg + '\0' for arg in args))
+    assert this(fields(**dict(SAME, _PID='77', _CMDLINE=shown))) is alike
 
 
 @pytest.mark.parametrize('cmdline', [

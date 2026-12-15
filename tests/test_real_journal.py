@@ -314,7 +314,8 @@ def test_the_command_line_tells_a_process_with_its_pid_number_from_its_own_entri
     # A firewatcher in a container with its own PID namespace that reads the host's journal: journald records host PIDs.
     # A host process with the number firewatcher sees, its process name and its boot is matched (1.78 never matched it),
     # and firewatcher's own entries under the host's number are its own (1.78 read its startup line back as a match), by
-    # _CMDLINE as journald 257 and 219 show it. The command line started here holds spaces, quotes and an empty argument.
+    # _CMDLINE as journald 257, 239 and 219 show it. The command line started here holds spaces, shell characters and an
+    # empty argument (no quote or backslash: test_own_entries.py has those).
     with open('/proc/sys/kernel/random/boot_id') as handle:
         boot = handle.read().strip().replace('-', '')
     journal.write('system.journal', (-10, 'before the start', boot))
@@ -338,6 +339,9 @@ def test_the_command_line_tells_a_process_with_its_pid_number_from_its_own_entri
         entries = [
             ("Monitoring ['journalctl'] for patterns: HIT as 257 shows it", dict(host, _CMDLINE=shown_by_257(args))),
             ("Monitoring ['journalctl'] for patterns: HIT as 219 shows it", dict(host, _CMDLINE=' '.join(args))),
+            # 239 folds the run of NULs an empty argument makes into one space (1.79's first version took this line for
+            # another program's: issue #3 back on EL8)
+            ("Monitoring ['journalctl'] for patterns: HIT as 239 shows it", dict(host, _CMDLINE=' '.join(a for a in args if a))),
             ('HIT from a host process with its PID number', other),
             ('Matched line:    HIT from a host process with its PID number', dict(host, _CMDLINE=shown_by_257(args))),
             ('HIT again from the host process', other),
@@ -356,9 +360,10 @@ def test_the_command_line_tells_a_process_with_its_pid_number_from_its_own_entri
     assert [found.group(2) for found in body if found and found.group(1)] == [
         'HIT from a host process with its PID number', 'HIT again from the host process'], shown
     # its own lines are in the capture, unmarked: the context before the match, and the echo after it
-    assert [found.group(2) for found in body if found and not found.group(1)][:4] == [
+    assert [found.group(2) for found in body if found and not found.group(1)][:5] == [
         'before the start', "Monitoring ['journalctl'] for patterns: HIT as 257 shows it",
         "Monitoring ['journalctl'] for patterns: HIT as 219 shows it",
+        "Monitoring ['journalctl'] for patterns: HIT as 239 shows it",
         'Matched line:    HIT from a host process with its PID number'], shown
 
 
