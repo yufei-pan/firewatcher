@@ -156,13 +156,31 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   service came back. A running service whose unit has no flag but `--config` on its `ExecStart` (the program, then the
   file it runs where the program's name starts with `python`, `pypy` or `platform-python`, then `--config PATH`) is put
   back, and comes back as with 1.74. A hand-written unit with a word of its own after a program whose name starts with
-  none of those is not.
+  none of those is not, and neither is a unit 1.78 wrote under an interpreter of another name (GraalPy's `graalpy`, a
+  renamed binary), which 1.77, writing the file alone, put back.
 - Why: put back, such a unit brings its settings, the ntfy URL among them, back onto `ExecStart`, where every local user
   reads them; 1.74 took them off.
 - Revisit when: an operator meets it.
 - Approved: the user's answer, 2026-11-30, "Config-only unit back (Recommended)": "Put back only an old unit that names
   nothing but --config (one 1.74 or 1.75 wrote), reload and start it. Comes back after a crash as in 1.74; no flags
-  return. A 1.73-era unit is not put back."
+  return. A 1.73-era unit is not put back." The clause on a unit under an interpreter of another name: chief's decision
+  C769, 2026-12-14, "(A) one clause in the approved entry".
+
+### The unit runs the Python the install ran under
+- Kind: known limitation
+- What the operator sees: from 1.78 a copy started through an interpreter (`python3.11 firewatcher.py
+  --install-service`, `python3 -m firewatcher`) gets `ExecStart=<that interpreter, by the path that started it> <the
+  file> --config PATH`. When that Python goes away later (a retired HPC `module` Python, a deleted venv, `python3.11`
+  removed at an OS upgrade), the service fails at every start (status 203) until `--install-service` runs again, which
+  writes the unit for the Python then in use. 1.77 ran such a copy through its own `#!` line, so a copy with
+  `#!/usr/bin/env python3` followed whatever `python3` systemd found. The `firewatcher` command pip or uv wrote is tied
+  to its venv's Python by its own `#!` line, in 1.77 and 1.78 alike.
+- Why: it is the price of the two failures 1.78 ends: on EL7, 1.77 ran a copy installed under a self-built Python 3.11
+  with the system's 3.6 (through `#!/usr/bin/env python3`), and refused, or failed with status 127, where systemd's PATH
+  had no `python3`; following the `#!` line again brings back the parse of it that 1.77's reviews found faults in round
+  after round.
+- Revisit when: an operator reports a service stopped after a Python was removed.
+- Approved: chief's decision C770, 2026-12-14, "(A) known limitation, with the README line 1.78 has".
 
 ### In a container that reads the host's journal, a host process can pass for firewatcher
 - Kind: deferred (1.79)
