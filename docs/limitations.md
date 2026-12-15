@@ -74,9 +74,9 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   format".
 - Widened: chief's decision C808, 2026-12-15 (not the user's words; the user may reverse it): option (A), a first start
   among the starts that read an earlier run's lines back (1.77 and 1.78 the same). Undo: "leave a first start's read-back
-  of an earlier run's lines an open finding". From 1.81 it holds only for the lines of runs of 1.80 and earlier and of
-  runs that did not open their own stream (it could not, or its output is not journald's stream): the lines of runs
-  that did carry the tag.
+  of an earlier run's lines an open finding". From 1.81 it holds only for the lines of runs that did not carry the tag:
+  runs of 1.80 and earlier, and runs that did not open their own stream (it could not, or its output is not journald's
+  stream). A tagged run's lines are firewatcher's own by R1, so a first start does not read them back.
 - Widened: chief's decision C830, 2026-12-15 (not the user's words; the user may reverse it): option (A), a unit with
   `PrivatePIDs=yes` named beside a container (1.79 the same). Undo: "leave the PrivatePIDs unit an open finding". From
   1.81 such a unit is a case only where it also cannot reach journald's socket (the entry below); with the socket in
@@ -93,11 +93,12 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   names `SyslogIdentifier=firewatcher`, which ends it (measured on a real systemd 257 unit, 2026-12-15). 1.80 told such
   lines by journald's command line where firewatcher's own was printable ASCII; with any other command line, and on
   journald 219, it read them back too.
-- Why: without its own stream its lines carry the unit's tag, so there R2 alone can tell them (R3 takes only a copy's
-  own name), by the entry's PID, boot, process name and receive time, where journald records the PID as the host's
-  number. 1.80's second way in, the command line compared after taking out what each journald version changes, with the
-  gate on journald's numbering read from the stream's peer credentials, took two fix rounds of its own; with its own
-  stream this is the one case that still needs it, and 1.81 does without both.
+- Why: without its own stream its lines carry the unit's tag, so there only R2 can tell them (R3 takes only a copy's
+  own name), by the entry's boot id, PID, process name and receive time. R2 compares journald's `_PID` with the number
+  this process sees, so in a PID namespace of its own, where journald records the host's number, it cannot match its
+  own lines. 1.80's second way in, the command line compared after taking out what each journald version changes, with
+  the gate on journald's numbering read from the stream's peer credentials, took two fix rounds of its own; with its
+  own stream this is the one case that still needs it, and 1.81 does without both.
 - Revisit when: an operator reports it with a unit that cannot set the tag.
 - Approved: 2026-12-15, chief's decision C842 (not the user's words; the user may reverse it): option (A), "1.81 gives
   back one corner 1.80 covers, as a known limitation" (the command-line rule and its gate go). Undo: "keep 1.80's
@@ -121,8 +122,8 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   from that process's own; the tag (R1) is the one the operator sets.
 - Revisit when: an operator reports it with a runtime that cannot set the tag.
 - Approved: chief's decision C806, 2026-12-15 (not the user's words; the user may reverse it): option (A), a known
-  limitation with the README line naming `--log-opt tag=firewatcher`. Undo: "leave firewatcher's lines written by another
-  process an open finding".
+  limitation with the README line naming `--log-opt tag=firewatcher` and `SyslogIdentifier=firewatcher`. Undo: "leave
+  firewatcher's lines written by another process an open finding".
 - Widened: chief's decision C817, 2026-12-15 (not the user's words; the user may reverse it): option (A), systemd's own
   child before the exec. Undo: "leave the case of systemd's own child before the exec an open finding".
 
@@ -147,8 +148,8 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   systemd's rules for them into firewatcher.
 - Revisit when: an operator needs firewatcher's lines at another level or facility, or on the console.
 - Approved: chief's decision C843, 2026-12-15 (not the user's words; the user may reverse it): option (A), a known
-  limitation named in the README and in the upgrade notes. Undo: "keep the unit's stream settings for firewatcher's
-  lines".
+  limitation named in the README and in the upgrade notes. Undo: "hold firewatcher's own journal stream until a unit's
+  stream settings can be kept".
 
 ### On systemd 219, a unit not run as root has firewatcher's last lines without the unit
 - Kind: known limitation
@@ -165,25 +166,31 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Revisit when: an operator on EL7 runs firewatcher as another user and needs `journalctl -u` to find its last lines.
 - Approved: chief's decision C844, 2026-12-15 (not the user's words; the user may reverse it): a known limitation for a
   unit not run as root on systemd 219, with `journalctl -t firewatcher` as its way out; a unit run as root keeps the unit
-  through the stream's header. Undo: "keep the unit on a non-root unit's last lines on 219".
+  through the stream's header. Undo: "take the 219 unit-name header out and accept the late lines without a unit as a
+  known limitation".
 
 ### Without CAP_NET_ADMIN, firewatcher's own stream has the kernel's default send buffer
 - Kind: known limitation
 - What the operator sees: systemd gives a unit's stream an 8 MiB send buffer, which the kernel doubles (16,777,216
-  bytes); firewatcher asks the same for its own stream with `SO_SNDBUFFORCE`, which needs `CAP_NET_ADMIN`. A unit run
-  as another user (`User=`), or as root where that capability is taken away (`CapabilityBoundingSet=`, a container
-  without it), gets the kernel's default (`net.core.wmem_default`, 212,992 bytes on most hosts). Measured 2026-12-15 in
-  real systemd 239 and 257 units: 16,777,216 bytes run as root, 212,992 run as nobody. While journald does not read
-  (stopped, or slow in a burst), a print then blocks after about 27,600 bytes of 100-byte lines (measured on the
-  default, 2026-12-15) and firewatcher waits until journald reads again; nothing is lost.
+  bytes), when it connects the unit's output (`fd_inc_sndbuf`; measured on systemd 257 with units run as root and as
+  nobody, 2026-12-15); firewatcher asks the same for its own stream with `SO_SNDBUFFORCE`, which needs `CAP_NET_ADMIN`.
+  A unit run as another user (`User=`), or as root where that capability is taken away (`CapabilityBoundingSet=`, a
+  container without it), gets the kernel's default (`net.core.wmem_default`, 212,992 bytes on most hosts). Measured
+  2026-12-15 on firewatcher's own stream in real systemd 239 and 257 units: 16,777,216 bytes run as root, 212,992 run as
+  nobody. While journald does not read (stopped, or slow in a burst), a print then blocks after about 27,600 bytes of
+  100-byte lines (measured on the default, 2026-12-15) and firewatcher waits until journald reads again; nothing is
+  lost.
 - Why: the kernel lets only a process with `CAP_NET_ADMIN` pass `net.core.wmem_max`.
 - Revisit when: an operator sees firewatcher stall behind a journald that does not read.
 - Approved: chief's decision C845, 2026-12-15 (not the user's words; the user may reverse it): a known limitation for a
-  unit not run as root. Undo: "give a unit not run as root the same buffer".
+  unit not run as root. Undo: "leave the smaller send buffer of a unit not run as root an open finding".
 - Widened: chief's decision C855, 2026-12-15 (not the user's words; the user may reverse it): a unit without
   `CAP_NET_ADMIN` (not run as root, or root without that capability, as under a `CapabilityBoundingSet=` that drops it or
   in a container without it), the same cause. The unit `--install-service` writes runs as root with the capability.
   Undo: "leave root without CAP_NET_ADMIN an open finding".
+- Confirmed: chief's decision C860, 2026-12-15 (not the user's words; the user may reverse it): C845 and C855 stand on
+  the measured figure above (a print blocks after about 27,600 bytes of 100-byte lines, about 276 lines), not the "about
+  212 KB" the question named. Undo: "leave the smaller send buffer of a unit without CAP_NET_ADMIN an open finding".
 
 ### On systemd 229 and older, some mount paths are written wrong
 - Kind: known limitation
