@@ -113,7 +113,7 @@ def test_parser_rejects_conflicting_service_flags():
 def test_module_has_no_nebula_product_name():
     src = open(fw.__file__, encoding='utf-8').read().lower()
     assert 'nebula' not in src
-    assert fw.version == '1.77'
+    assert fw.version == '1.78'
     assert fw.__version__ == fw.version
 
 
@@ -145,7 +145,7 @@ def test_parser_accepts_the_hidden_workers_flag():
 def test_main_install_defaults_pattern_dir(tmp_path, monkeypatch):
     monkeypatch.setattr(fw, 'systemd_is_available', lambda: True)
     monkeypatch.setattr(fw, 'SYSTEMD_UNIT_DIR', str(tmp_path / 'units'))
-    monkeypatch.setattr(fw, 'resolve_executable', lambda: '/bin/sh')
+    monkeypatch.setattr(fw, 'resolve_command', lambda: ['/bin/sh'])
     calls = []
     monkeypatch.setattr(fw, '_run_systemctl', lambda systemctl, *cmd: calls.append(cmd) or ok_systemctl())
     assert fw.main(['--install-service', '--no-enable', '-o', str(tmp_path / 'out')]) == 0

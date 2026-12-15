@@ -157,7 +157,8 @@ def exec_start_words(unit):
 
 def service_settings(unit):
     """The settings the service of a unit starts with, from its ExecStart."""
-    return fw.resolve_settings(parse_cli(exec_start_words(unit)[1:]), environ={})
+    words = exec_start_words(unit)
+    return fw.resolve_settings(parse_cli(words[words.index('--config'):]), environ={})
 
 
 def install_over(conf, argv, unit_dir, systemctl=None):
@@ -166,7 +167,7 @@ def install_over(conf, argv, unit_dir, systemctl=None):
     the call."""
     args = parse_cli(['--install-service', '--config', str(conf)] + list(argv))
     rc = fw.install_service(args, systemd_available=True, unit_dir=str(unit_dir), systemctl=systemctl or ok_systemctl,
-                            executable='/bin/sh')
+                            command=['/bin/sh'])
     unit = os.path.join(str(unit_dir), 'firewatcher.service')
     return rc, (open(unit, encoding='utf-8').read() if os.path.exists(unit) else None)
 
