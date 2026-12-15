@@ -37,14 +37,14 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
     way, so a capture that a later match opens can also mark such a line `->` where it falls within `--capture-time`
     before that entry. The executable test holds only where journald recorded the executable: an earlier run of a copy
     killed before journald read it has its echo read back. Where journald runs outside firewatcher's PID namespace (a
-    container given the host's journal or its socket, a unit with `PrivatePIDs=yes`), journald records the host's PID,
+    container given the host's journal or its socket), journald records the host's PID,
     not the one this process sees, so the PID test does not hold there (firewatcher reads that once at start); from 1.79
     the command line test does, where the entry has one (an empty one counts as none) and this process's command line is
     printable ASCII and ended by its NUL (a command line cut short is not): where the two cannot be compared, its own
     lines there are another program's, as in 1.78 (the executable test there is not measured). A wrapper on the same
     interpreter that logs and then execs firewatcher leaves its own command line on firewatcher's first entries
     (journald's cache measured on 239 to 257; 219 kept none), which the PID tells where journald numbers processes as
-    firewatcher does (a host, a system container whose journald is its own); where it does not, such a line is another
+    firewatcher does; where it does not, such a line is another
     program's, as in 1.78. A service's children
     carry their own `_PID` on systemd 257 (the 1.77 design check, 2026-12-14, on journald 257: parent and child on one
     stream got different `_PID`) and 247 (measured 2026-12-15), so a child's error line that holds a pattern is matched

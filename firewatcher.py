@@ -2969,9 +2969,9 @@ def _journald_numbers_as_here():
 	tells: the socket's peer credentials give the PID of the process that made the listening socket (journald, or the
 	systemd that made it for journald) as this process sees it, 0 where that process is outside this PID namespace (a
 	container given the host's socket, a unit with PrivatePIDs=yes). The socket is not connected to: that needs the
-	sandbox's leave. Where neither is journald's stream (run by hand, a pipe, a terminal, a file, a closed fd; a system
-	without peer credentials), whether this process is in the first PID namespace, a host's; where /proc cannot tell,
-	yes, as 1.78 took it."""
+	sandbox's leave. Where neither is the default journald's stream (a unit's LogNamespace= has one of its own, to a
+	journal that is not read here; run by hand, a pipe, a terminal, a file, a closed fd; a system without peer credentials),
+	whether this process is in the first PID namespace, a host's; where /proc cannot tell, yes, as 1.78 took it."""
 	peercred = getattr(socket, 'SO_PEERCRED', None)
 	for fd in (1, 2) if peercred is not None else ():
 		try:
@@ -3535,12 +3535,12 @@ class _OwnEntries(object):
 	the boot id because PIDs repeat across boots, the process name because a container's PID 1 would otherwise take the
 	host's systemd[1], the start because PIDs repeat within a boot and a resume reads the entries of every process since the
 	saved one (__MONOTONIC_TIMESTAMP, when journald received the entry, on its CLOCK_MONOTONIC in microseconds, from this boot
-	as the boot id says), the PID only where journald numbers as here because in a container with its own PID namespace
-	journald records this process under the host's PID, and a host process can have the number this process sees, and the
-	command line because journald reads it alike from every PID namespace: a second way in, never a way out, as journald can
-	still show the command line of a program that exec'd this one (a wrapper that logged just before). It is compared where
-	the entry has a _CMDLINE with something in it and this process's is printable ASCII read whole (journald versions show
-	other bytes differently);
+	as the boot id says), the PID only where journald numbers as here because where journald runs outside this PID namespace
+	(a container given the host's journal or socket) it records this process under the host's PID, and a host process can
+	have the number this process sees, and the command line because journald reads it alike from every PID namespace: a
+	second way in, never a way out, as journald can still show the command line of a program that exec'd this one (a
+	wrapper that logged just before). It is compared where the entry has a _CMDLINE with something in it and this
+	process's is printable ASCII read whole (journald versions show other bytes differently);
 	(R3) the name is the one this process was started under and _EXE
 	is its executable, or saved_exe, the one the position file records for the run that saved it (an interpreter upgraded
 	in between): an earlier run of a copy that systemd started under another name, where a program by that name has
