@@ -88,7 +88,11 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   other than `-S` (not looked at). It refuses what `env` would run: `#!/usr/bin/env -S 'python3 -u'` (the quote is
   read as part of the name). A PATH set for the service outside the unit the install writes (a drop-in's
   `Environment=PATH`, the manager's `DefaultEnvironment`) is not read, so a script whose `env` interpreter only that
-  PATH finds is refused (exit 2) where 1.76 installed it; `--no-enable` installs it with a warning.
+  PATH finds is refused (exit 2) where 1.76 installed it; `--no-enable` installs it with a warning. The six folders are
+  a superset of systemd's own search (257 never searches `/sbin` or `/bin`), so where those are not links into `/usr`, an
+  interpreter found only there passes the check and fails at every start. The refusal of a module file tells the
+  operator to install with pip, which does not help where pip already installed it but sudo's PATH leaves out its
+  folder.
 - Why: the check was written as a word split over a list of folders, not as the kernel's rule and the service's real
   PATH. It is deferred, not patched in 1.77, because the design look below may remove the parse: a fix of it now could
   be thrown away.
