@@ -37,7 +37,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
     way, so a capture that a later match opens can also mark such a line `->` where it falls within `--capture-time`
     before that entry. The executable test holds only where journald recorded the executable: an earlier run of a copy
     killed before journald read it has its echo read back. Where journald runs outside firewatcher's PID namespace (a
-    container given the host's journal or its socket), journald records the host's PID,
+    container given the host's journal or its socket, or a unit with `PrivatePIDs=yes`), journald records the host's PID,
     not the one this process sees, so the PID test does not hold there (firewatcher reads that once at start); from 1.79
     the command line test does, where the entry has one (an empty one counts as none) and this process's command line is
     printable ASCII and ended by its NUL (a command line cut short is not): where the two cannot be compared, its own
@@ -71,6 +71,8 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Widened: chief's decision C808, 2026-12-15 (not the user's words; the user may reverse it): option (A), a first start
   among the starts that read an earlier run's lines back (1.77 and 1.78 the same). Undo: "leave a first start's read-back
   of an earlier run's lines an open finding".
+- Widened: chief's decision C830, 2026-12-15 (not the user's words; the user may reverse it): option (A), a unit with
+  `PrivatePIDs=yes` named beside a container (1.79 the same). Undo: "leave the PrivatePIDs unit an open finding".
 
 ### firewatcher's own lines written to the journal by another process are read back unless tagged
 - Kind: known limitation
