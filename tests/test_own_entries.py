@@ -3,6 +3,7 @@ the fields journald and the writer give it, never by its text; text sources keep
 capture marks each line by that answer (1.78), and the position file records the executable of the run that saved it
 (1.78). R2 takes the PID only where journald numbers processes as this process does, and journald's command line
 everywhere, as a second way in (1.80; 1.79 took the command line in place of the PID where it could)."""
+import errno
 import io
 import json
 import os
@@ -402,8 +403,8 @@ FULL_QUEUE_LIMIT = 5
 
 @needs_peercred
 def test_a_journald_that_accepts_nothing_more_is_not_waited_for(stdout_path, monkeypatch):
-    # its queue of connections full (journald stopped reading): the connect is refused at once, and the PID namespace
-    # decides
+    # its queue of connections full (journald stopped reading): the connect is refused at once (EAGAIN); journald is there
+    # but cannot be asked, so the PID counts, as 1.78 took it, in another PID namespace too
     listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     listener.bind(stdout_path)
     listener.listen(0)
@@ -418,12 +419,45 @@ def test_a_journald_that_accepts_nothing_more_is_not_waited_for(stdout_path, mon
     before = signal.signal(signal.SIGALRM, alarm)
     signal.setitimer(signal.ITIMER_REAL, FULL_QUEUE_LIMIT)
     try:
-        assert REAL_JOURNALD_NUMBERS_AS_HERE() is False
+        assert REAL_JOURNALD_NUMBERS_AS_HERE() is True
     finally:
         signal.setitimer(signal.ITIMER_REAL, 0)
         signal.signal(signal.SIGALRM, before)
         waiting.close()
         listener.close()
+
+
+@needs_peercred
+@pytest.mark.parametrize('step, refusal', [
+    ('socket', errno.EAFNOSUPPORT), ('socket', errno.EPERM), ('connect', errno.EACCES), ('connect', errno.EPERM),
+    ('connect', errno.ENOTDIR), ('getsockopt', errno.ENOPROTOOPT),
+], ids=['AF_UNIX not allowed', 'socket refused', 'connect denied', 'connect refused by a filter', 'a file in the path',
+        'no credentials'])
+def test_a_socket_that_cannot_be_asked_counts_the_pid_as_1_78(journald_stdout, monkeypatch, step, refusal):
+    # journald's socket is there, but this process may not ask it: a unit's sandbox (RestrictAddressFamilies= without
+    # AF_UNIX gives EAFNOSUPPORT, measured on systemd 257; a seccomp filter EPERM; a socket this user may not write,
+    # EACCES), or the answer cannot be read. journald may number processes as here (a unit in a system container, which is
+    # not the first PID namespace), so the PID counts, as 1.78 took it; only "no socket" (ENOENT) and "nobody
+    # listening" (ECONNREFUSED) go on to the PID namespace
+    def refuse(*args, **kwargs):
+        raise OSError(refusal, os.strerror(refusal))
+
+    if step == 'socket':
+        monkeypatch.setattr(fw.socket, 'socket', refuse)
+    else:
+        monkeypatch.setattr(socket.socket, step, refuse)
+    # in another PID namespace than the first, where "no socket" would answer no
+    pid_namespace(monkeypatch, OTHER_PID_NS)
+    assert REAL_JOURNALD_NUMBERS_AS_HERE() is True
+
+
+@needs_peercred
+@pytest.mark.skipif(hasattr(os, 'geteuid') and os.geteuid() == 0, reason='root may connect whatever the mode')
+def test_a_socket_this_user_may_not_write_counts_the_pid(journald_stdout, stdout_path, monkeypatch):
+    # the real refusal: connecting needs write access to the socket (EACCES without it)
+    os.chmod(stdout_path, 0)
+    pid_namespace(monkeypatch, OTHER_PID_NS)
+    assert REAL_JOURNALD_NUMBERS_AS_HERE() is True
 
 
 @pytest.mark.skipif(not os.path.exists('/proc/self/ns/pid'), reason='needs /proc')

@@ -2966,8 +2966,10 @@ def _journald_numbers_as_here():
 	Where journald's stream socket answers, the kernel tells: a socket's peer credentials give the PID of the process that
 	made the listening socket (journald, or the systemd that made it for journald) as this process sees it, 0 where that
 	process is outside this PID namespace (a container given the host's socket, a unit with PrivatePIDs=yes). With no
-	socket to ask (none here, a journald that does not answer, a system without peer credentials), whether this process is
-	in the first PID namespace, a host's. Where neither can be read, yes, as 1.78 took it."""
+	socket to ask (none there, or nobody listening at it; a system without peer credentials), whether this process is in
+	the first PID namespace, a host's. Where the socket is there but cannot be asked (refused to this process by a unit's
+	sandbox, such as RestrictAddressFamilies= without AF_UNIX; a journald whose queue of connections is full), or neither
+	can be read, yes, as 1.78 took it."""
 	peercred = getattr(socket, 'SO_PEERCRED', None)
 	if peercred is not None:
 		try:
@@ -2977,8 +2979,9 @@ def _journald_numbers_as_here():
 				sock.connect(JOURNALD_STDOUT)
 				# struct ucred: pid, uid, gid, each 4 bytes
 				return int.from_bytes(sock.getsockopt(socket.SOL_SOCKET, peercred, 12)[:4], sys.byteorder, signed=True) != 0
-		except OSError:
-			pass
+		except OSError as e:
+			if e.errno not in (errno.ENOENT, errno.ECONNREFUSED):
+				return True
 	try:
 		return os.stat('/proc/self/ns/pid').st_ino == _PROC_PID_INIT_INO
 	except OSError:
