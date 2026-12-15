@@ -36,8 +36,9 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
     before that entry. The executable test holds only where journald recorded the executable: an earlier run of a copy
     killed before journald read it has its echo read back. In a container with its own PID namespace, journald records
     the host's PID, not the one this process sees, so the PID test does not hold there; from 1.79 the command line
-    test does, where the entry has one and this process's command line is printable ASCII (the executable test there is
-    not measured). A service's children carry their own `_PID` on systemd 257 (the 1.77 design check, 2026-12-14, on
+    test does, where the entry has one and this process's command line is printable ASCII and ended by its NUL (a command line cut
+    short is not): where the two cannot be compared, the PID decides, as in 1.78 (the executable test there is not
+    measured). A service's children carry their own `_PID` on systemd 257 (the 1.77 design check, 2026-12-14, on
     journald 257: parent and child on one stream got different `_PID`) and 247 (measured 2026-12-15), so a child's
     error line that holds a pattern is matched (1.76 took it as the copy's own under the copy's name); on 219 a child's
     output on the service's stream carries the service's `_PID`, process name and command line (measured 2026-12-15;
