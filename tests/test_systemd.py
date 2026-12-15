@@ -1079,7 +1079,7 @@ def test_every_unit_this_version_writes_is_one_to_put_back(tmp_path):
     for path in (str(tmp_path / 'fw.conf'), str(tmp_path / 'a b "c" 100% $x \\ d.conf')):
         with open(path, 'w') as config:
             config.write('[watch]\npatterns = %s\n' % P)
-        # (every interpreter resolve_command can name: python*, pypy*, platform-python*, as sys.executable or the kernel's
+        # (the interpreter names the rule knows: python*, pypy*, platform-python*, as sys.executable or the kernel's
         # link gives it; and a word that is only a ;, which is quoted)
         for command in (['/usr/local/bin/firewatcher'], ['/opt/my "fw" 100% $dir/firewatcher'], [';'],
                         ['/usr/local/bin/python3.11', '/opt/my "fw" 100% $dir/-firewatcher'],
