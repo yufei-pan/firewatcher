@@ -59,8 +59,9 @@ MAX_READ_ERRORS = 100
 # journald's socket, there while journald runs, and the folders it keeps journal files in.
 JOURNALD_SOCKET = '/run/systemd/journal/socket'
 JOURNAL_DIRS = ('/var/log/journal', '/run/log/journal')
-# journald's stream socket (what a service's output is written to), asked once at start whether journald gives processes
-# the PID numbers this process sees (_journald_numbers_as_here).
+# journald's stream socket (what a service's output is written to): when this process's stdout or stderr is connected to it,
+# its peer credentials tell at start whether journald gives processes the PID numbers this process sees
+# (_journald_numbers_as_here).
 JOURNALD_STDOUT = '/run/systemd/journal/stdout'
 # Where firewatcher remembers how far it read the journal, so a restart resumes there.
 DEFAULT_POSITION_FILE = '/var/lib/firewatcher/journal.position'
@@ -2963,25 +2964,24 @@ _PROC_PID_INIT_INO = 0xEFFFFFFC
 
 def _journald_numbers_as_here():
 	"""Whether journald gives processes the PID numbers this process sees (R2 takes the PID only then), read once at start.
-	Where journald's stream socket answers, the kernel tells: a socket's peer credentials give the PID of the process that
-	made the listening socket (journald, or the systemd that made it for journald) as this process sees it, 0 where that
-	process is outside this PID namespace (a container given the host's socket, a unit with PrivatePIDs=yes). With no
-	socket to ask (none there, or nobody listening at it; a system without peer credentials), whether this process is in
-	the first PID namespace, a host's. Where the socket is there but cannot be asked (refused to this process by a unit's
-	sandbox, such as RestrictAddressFamilies= without AF_UNIX; a journald whose queue of connections is full), or neither
-	can be read, yes, as 1.78 took it."""
+	Where this process's stdout or stderr (fd 1, then fd 2) is the stream journald made for it (what a unit's output is by
+	default: systemd connected it before it started this process, whatever the unit's sandbox then cuts off), the kernel
+	tells: the socket's peer credentials give the PID of the process that made the listening socket (journald, or the
+	systemd that made it for journald) as this process sees it, 0 where that process is outside this PID namespace (a
+	container given the host's socket, a unit with PrivatePIDs=yes). The socket is not connected to: that needs the
+	sandbox's leave. Where neither is journald's stream (run by hand, a pipe, a terminal, a file, a closed fd; a system
+	without peer credentials), whether this process is in the first PID namespace, a host's; where /proc cannot tell,
+	yes, as 1.78 took it."""
 	peercred = getattr(socket, 'SO_PEERCRED', None)
-	if peercred is not None:
+	for fd in (1, 2) if peercred is not None else ():
 		try:
-			with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
-				# Not blocking: a journald whose queue of connections is full answers at once (EAGAIN), not when it reads.
-				sock.setblocking(False)
-				sock.connect(JOURNALD_STDOUT)
-				# struct ucred: pid, uid, gid, each 4 bytes
-				return int.from_bytes(sock.getsockopt(socket.SOL_SOCKET, peercred, 12)[:4], sys.byteorder, signed=True) != 0
-		except OSError as e:
-			if e.errno not in (errno.ENOENT, errno.ECONNREFUSED):
-				return True
+			with socket.fromfd(fd, socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+				if sock.getpeername() == JOURNALD_STDOUT:
+					# struct ucred: pid, uid, gid, each 4 bytes
+					return int.from_bytes(sock.getsockopt(socket.SOL_SOCKET, peercred, 12)[:4], sys.byteorder, signed=True) != 0
+		except OSError:
+			# not a socket (ENOTSOCK), closed (EBADF), or no answer: the next fd, then the PID namespace
+			pass
 	try:
 		return os.stat('/proc/self/ns/pid').st_ino == _PROC_PID_INIT_INO
 	except OSError:
@@ -3545,7 +3545,8 @@ class _OwnEntries(object):
 	is its executable, or saved_exe, the one the position file records for the run that saved it (an interpreter upgraded
 	in between): an earlier run of a copy that systemd started under another name, where a program by that name has
 	another executable (a script run by the same interpreter has the same _EXE: docs/limitations.md). A field that is
-	missing, or a fact of this process that cannot be read, makes its rule not hold."""
+	missing, or a fact of this process that cannot be read, makes its rule not hold; the one exception is pid_counts, which
+	is yes where neither journald's stream nor /proc can say (_journald_numbers_as_here: as 1.78 took it)."""
 
 	NAMES = frozenset(name.encode('ascii') for name in _FIREWATCHER_IDENTS)
 

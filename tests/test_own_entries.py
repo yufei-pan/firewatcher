@@ -3,14 +3,14 @@ the fields journald and the writer give it, never by its text; text sources keep
 capture marks each line by that answer (1.78), and the position file records the executable of the run that saved it
 (1.78). R2 takes the PID only where journald numbers processes as this process does, and journald's command line
 everywhere, as a second way in (1.80; 1.79 took the command line in place of the PID where it could)."""
-import errno
+import contextlib
 import io
 import json
 import os
 import re
 import shutil
-import signal
 import socket
+import subprocess
 import sys
 import tempfile
 import time
@@ -303,7 +303,7 @@ def test_command_lines_that_read_alike_are_the_same_to_r2(args, shown, alike):
     '\0',
     None,
 ], ids=['not ASCII', 'a control character', 'not ended by its NUL', 'empty', 'unknown'])
-def test_where_its_command_line_cannot_be_compared_only_the_pid_tells(cmdline):
+def test_where_its_command_line_cannot_be_compared_only_a_pid_that_counts_tells(cmdline):
     # 219 shows each byte that is not printable ASCII as a space, 257 a character as it is and a control character
     # escaped; a command line cut short (or changed by the process) has no NUL at its end, and 219 shows one byte less
     shown = '' if cmdline is None else cmdline.rstrip('\0').replace('\0', ' ')
@@ -317,17 +317,25 @@ def test_where_its_command_line_cannot_be_compared_only_the_pid_tells(cmdline):
 
 # --- whether journald numbers processes as this process does, asked once at start (1.80) ---
 
-# the inode of the first PID namespace (a host's), and of another (a container's)
-FIRST_PID_NS = 0xEFFFFFFC
+# the inode of a PID namespace that is not the first (a container's): any value but the first's
 OTHER_PID_NS = 4026532836
 needs_peercred = pytest.mark.skipif(not hasattr(socket, 'SO_PEERCRED'),
                                     reason='no peer credentials here (macOS): the gate asks no socket')
+
+# A child that makes journald's stream socket (binds and listens) and waits until its stdin ends: a socket made by
+# another process, as journald's (or the systemd's that made it for journald) is.
+STREAM_MAKER = ('import socket, sys\n'
+                's = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n'
+                's.bind(sys.argv[1])\n'
+                's.listen(5)\n'
+                'print("listening", flush=True)\n'
+                'sys.stdin.read()\n')
 
 
 @pytest.fixture
 def stdout_path(monkeypatch):
     """A path for journald's stream socket, set as JOURNALD_STDOUT, in a folder of its own with a short name: a socket's
-    path holds 104 bytes on macOS and 108 on Linux, which a test's own folder can pass on macOS."""
+    path holds 104 bytes on macOS and 108 on Linux, which a test's own folder can pass."""
     folder = tempfile.mkdtemp(prefix='fw-')
     path = os.path.join(folder, 'stdout')
     monkeypatch.setattr(fw, 'JOURNALD_STDOUT', path)
@@ -337,12 +345,60 @@ def stdout_path(monkeypatch):
 
 @pytest.fixture
 def journald_stdout(stdout_path):
-    """A stream socket listening at JOURNALD_STDOUT, made by this process: a journald in this PID namespace."""
-    listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    listener.bind(stdout_path)
-    listener.listen(1)
-    yield listener
-    listener.close()
+    """The child that listens at JOURNALD_STDOUT: a journald (or the systemd that made its socket) in this PID namespace,
+    a process other than this one."""
+    child = subprocess.Popen([sys.executable, '-c', STREAM_MAKER, stdout_path], stdin=subprocess.PIPE,
+                             stdout=subprocess.PIPE, universal_newlines=True)
+    try:
+        assert child.stdout.readline() == 'listening\n'
+        yield child
+    finally:
+        child.stdin.close()
+        child.stdout.close()
+        # it ends at once when its stdin ends; the bound is for a hung child (the waits in test_real_journal.py take 20 s)
+        child.wait(20)
+
+
+@pytest.fixture
+def journald_stream(journald_stdout, stdout_path):
+    """This process connected to that socket, as systemd connects a unit's output before it starts the process."""
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    sock.connect(stdout_path)
+    yield sock
+    sock.close()
+
+
+@pytest.fixture
+def a_pipe():
+    """The write end of a pipe: what fd 1 or fd 2 is when the process was started from a shell, or a container's runtime."""
+    read_end, write_end = os.pipe()
+    yield write_end
+    os.close(read_end)
+    os.close(write_end)
+
+
+@contextlib.contextmanager
+def standard_fds(out, err):
+    """This process's fd 1 and fd 2 made the given descriptors for a moment (None: closed), as a unit's are what systemd
+    connected before it started the process; what they were is back after."""
+    saved = (os.dup(1), os.dup(2))
+    try:
+        for fd, given in ((1, out), (2, err)):
+            if given is None:
+                os.close(fd)
+            else:
+                os.dup2(given, fd)
+        yield
+    finally:
+        for fd, old in zip((1, 2), saved):
+            os.dup2(old, fd)
+            os.close(old)
+
+
+def asked_with(out, err):
+    """What the real gate answers with fd 1 and fd 2 made those descriptors."""
+    with standard_fds(out, err):
+        return REAL_JOURNALD_NUMBERS_AS_HERE()
 
 
 def pid_namespace(monkeypatch, inode):
@@ -359,111 +415,132 @@ def pid_namespace(monkeypatch, inode):
     monkeypatch.setattr(fw.os, 'stat', stat)
 
 
+def peer_pid(sock):
+    """The PID the kernel gives the process that made the socket this one is connected to."""
+    return int.from_bytes(sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)[:4], sys.byteorder, signed=True)
+
+
+PID_NAMESPACES = pytest.mark.parametrize('inode', [fw._PROC_PID_INIT_INO, OTHER_PID_NS, None],
+                                         ids=['first', 'another', 'no /proc'])
+
+
 @needs_peercred
-@pytest.mark.parametrize('inode', [FIRST_PID_NS, OTHER_PID_NS, None], ids=['first', 'another', 'no /proc'])
-def test_where_journalds_socket_answers_the_pid_of_its_maker_decides(journald_stdout, monkeypatch, inode):
-    # the socket's maker is this process, so in this PID namespace, whichever namespace this is (journald in a system
-    # container, numbering its processes as they see themselves)
+@PID_NAMESPACES
+@pytest.mark.parametrize('fd', [1, 2])
+def test_where_stdout_or_stderr_is_journalds_stream_its_makers_pid_decides(journald_stdout, journald_stream, a_pipe,
+                                                                           monkeypatch, fd, inode):
+    # a unit's output is journald's stream by default, and the maker of that socket is another process of this PID
+    # namespace (journald in a system container, numbering as it sees itself): its PID is not this process's, so a gate that
+    # compared the two would say no; whichever namespace this is, the socket decides, not /proc. (Run alone, or with a pipe
+    # or a file for the output, the other tests below.)
+    assert peer_pid(journald_stream) == journald_stdout.pid != os.getpid()
     pid_namespace(monkeypatch, inode)
-    assert REAL_JOURNALD_NUMBERS_AS_HERE() is True
-    # a maker outside this PID namespace (the host's journald, or the systemd that made its socket, seen from a container
-    # given that socket or from a unit with PrivatePIDs=yes), whose PID the kernel gives as 0 (measured on systemd 219, 239
-    # and 257); the uid and gid after it are this process's
+    stream = journald_stream.fileno()
+    assert asked_with(stream if fd == 1 else a_pipe, a_pipe if fd == 1 else stream) is True
+
+
+@needs_peercred
+@pytest.mark.parametrize('fd', [1, 2])
+def test_a_socket_hidden_from_this_process_is_still_told_by_the_stream_it_was_given(journald_stream, stdout_path, a_pipe,
+                                                                                    monkeypatch, fd):
+    # a unit that cuts journald's folder off (InaccessiblePaths=, TemporaryFileSystem=) cannot connect to the socket, but its
+    # output was connected before the cut (measured on systemd 257, fr180fw): in a system container, which is not the first
+    # PID namespace, a gate that connected would find no socket and answer no, and the unit's own startup line would be
+    # read back where its command line cannot be compared (1.80 as first built did)
+    os.unlink(stdout_path)
+    pid_namespace(monkeypatch, OTHER_PID_NS)
+    stream = journald_stream.fileno()
+    assert asked_with(stream if fd == 1 else a_pipe, a_pipe if fd == 1 else stream) is True
+
+
+@needs_peercred
+@PID_NAMESPACES
+@pytest.mark.parametrize('fd', [1, 2])
+def test_a_stream_made_outside_this_pid_namespace_says_the_pid_does_not_count(journald_stream, a_pipe, monkeypatch, fd,
+                                                                              inode):
+    # the kernel gives the maker of a socket that is outside this PID namespace as PID 0 (the host's journald seen from a
+    # container given the host's socket, or the systemd that made it for a unit with PrivatePIDs=yes: measured on systemd
+    # 257, fr180fw); the uid and gid after it are this process's. The socket beats /proc here too.
     real = socket.socket.getsockopt
     monkeypatch.setattr(socket.socket, 'getsockopt', lambda self, *args: bytes(4) + real(self, *args)[4:])
-    assert REAL_JOURNALD_NUMBERS_AS_HERE() is False
-
-
-@pytest.mark.parametrize('socket_there', [False, True], ids=['no socket', 'nobody listening'])
-@pytest.mark.parametrize('inode, answer', [(FIRST_PID_NS, True), (OTHER_PID_NS, False), (None, True)],
-                         ids=['first', 'another', 'no /proc'])
-def test_with_no_socket_to_ask_the_pid_namespace_decides(stdout_path, monkeypatch, socket_there, inode, answer):
-    # no journald here (a journal folder mounted into a container), or its socket left by a journald that ended: the first
-    # PID namespace is a host's, whose journald numbers processes as it does; where /proc cannot tell, as 1.78 took it
-    if socket_there:
-        left = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        left.bind(stdout_path)
-        left.close()
     pid_namespace(monkeypatch, inode)
-    assert REAL_JOURNALD_NUMBERS_AS_HERE() is answer
+    stream = journald_stream.fileno()
+    assert asked_with(stream if fd == 1 else a_pipe, a_pipe if fd == 1 else stream) is False
 
 
-def test_without_peer_credentials_the_socket_is_not_asked(journald_stdout, monkeypatch):
+@PID_NAMESPACES
+@pytest.mark.parametrize('kind', ['pipes', 'closed', 'an unnamed stream', 'a stream of another service'])
+def test_where_neither_is_journalds_stream_the_pid_namespace_decides(stdout_path, a_pipe, monkeypatch, kind, inode):
+    # run by hand, from a container's runtime, with the output in a file or closed, or on a socket that is not journald's
+    # stream (here one made by this process: its PID counts as the peer's, so a gate that took any stream, whatever its
+    # name, would say yes where the namespace says no): the first PID namespace is a host's, whose journald numbers processes
+    # as it does; where /proc cannot tell, as 1.78 took it
+    keep = []
+    if kind == 'pipes':
+        out = err = a_pipe
+    elif kind == 'closed':
+        out = err = None
+    elif kind == 'an unnamed stream':
+        keep = list(socket.socketpair())
+        out = err = keep[0].fileno()
+    else:
+        other = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        other.bind(stdout_path + '-other')
+        other.listen(1)
+        client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        client.connect(stdout_path + '-other')
+        keep = [other, client]
+        out = err = client.fileno()
+    pid_namespace(monkeypatch, inode)
+    try:
+        answer = asked_with(out, err)
+    finally:
+        for sock in keep:
+            sock.close()
+    assert answer is (inode != OTHER_PID_NS)
+
+
+@PID_NAMESPACES
+def test_without_peer_credentials_the_streams_are_not_asked(journald_stream, monkeypatch, inode):
     # macOS has no SO_PEERCRED (and reads no journal): the gate goes on to the PID namespace, and fails nowhere
     monkeypatch.delattr(socket, 'SO_PEERCRED', raising=False)
-    for inode, answer in ((FIRST_PID_NS, True), (OTHER_PID_NS, False), (None, True)):
-        pid_namespace(monkeypatch, inode)
-        assert REAL_JOURNALD_NUMBERS_AS_HERE() is answer
+    pid_namespace(monkeypatch, inode)
+    assert asked_with(journald_stream.fileno(), journald_stream.fileno()) is (inode != OTHER_PID_NS)
 
 
-# A connect to a journald that accepts nothing more would otherwise wait while it hangs: a bound far above the
-# microseconds a refused connect takes
-FULL_QUEUE_LIMIT = 5
+def in_the_first_pid_namespace():
+    """True where the kernel's own threads show in /proc (PID 2 is kthreadd, which no other PID namespace shows), False
+    where /proc shows PID 1 but not them, None where /proc cannot say (no /proc, or hidepid)."""
+    def comm(pid):
+        try:
+            with open('/proc/%d/comm' % pid) as handle:
+                return handle.read().strip()
+        except OSError:
+            return None
 
-
-@needs_peercred
-def test_a_journald_that_accepts_nothing_more_is_not_waited_for(stdout_path, monkeypatch):
-    # its queue of connections full (journald stopped reading): the connect is refused at once (EAGAIN); journald is there
-    # but cannot be asked, so the PID counts, as 1.78 took it, in another PID namespace too
-    listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    listener.bind(stdout_path)
-    listener.listen(0)
-    # the one connection a queue of 0 holds (the kernel takes one more than the backlog)
-    waiting = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    waiting.connect(stdout_path)
-    pid_namespace(monkeypatch, OTHER_PID_NS)
-
-    def alarm(signum, frame):
-        pytest.fail('the gate waited %d s for journald' % FULL_QUEUE_LIMIT, pytrace=False)
-
-    before = signal.signal(signal.SIGALRM, alarm)
-    signal.setitimer(signal.ITIMER_REAL, FULL_QUEUE_LIMIT)
-    try:
-        assert REAL_JOURNALD_NUMBERS_AS_HERE() is True
-    finally:
-        signal.setitimer(signal.ITIMER_REAL, 0)
-        signal.signal(signal.SIGALRM, before)
-        waiting.close()
-        listener.close()
-
-
-@needs_peercred
-@pytest.mark.parametrize('step, refusal', [
-    ('socket', errno.EAFNOSUPPORT), ('socket', errno.EPERM), ('connect', errno.EACCES), ('connect', errno.EPERM),
-    ('connect', errno.ENOTDIR), ('getsockopt', errno.ENOPROTOOPT),
-], ids=['AF_UNIX not allowed', 'socket refused', 'connect denied', 'connect refused by a filter', 'a file in the path',
-        'no credentials'])
-def test_a_socket_that_cannot_be_asked_counts_the_pid_as_1_78(journald_stdout, monkeypatch, step, refusal):
-    # journald's socket is there, but this process may not ask it: a unit's sandbox (RestrictAddressFamilies= without
-    # AF_UNIX gives EAFNOSUPPORT, measured on systemd 257; a seccomp filter EPERM; a socket this user may not write,
-    # EACCES), or the answer cannot be read. journald may number processes as here (a unit in a system container, which is
-    # not the first PID namespace), so the PID counts, as 1.78 took it; only "no socket" (ENOENT) and "nobody
-    # listening" (ECONNREFUSED) go on to the PID namespace
-    def refuse(*args, **kwargs):
-        raise OSError(refusal, os.strerror(refusal))
-
-    if step == 'socket':
-        monkeypatch.setattr(fw.socket, 'socket', refuse)
-    else:
-        monkeypatch.setattr(socket.socket, step, refuse)
-    # in another PID namespace than the first, where "no socket" would answer no
-    pid_namespace(monkeypatch, OTHER_PID_NS)
-    assert REAL_JOURNALD_NUMBERS_AS_HERE() is True
-
-
-@needs_peercred
-@pytest.mark.skipif(hasattr(os, 'geteuid') and os.geteuid() == 0, reason='root may connect whatever the mode')
-def test_a_socket_this_user_may_not_write_counts_the_pid(journald_stdout, stdout_path, monkeypatch):
-    # the real refusal: connecting needs write access to the socket (EACCES without it)
-    os.chmod(stdout_path, 0)
-    pid_namespace(monkeypatch, OTHER_PID_NS)
-    assert REAL_JOURNALD_NUMBERS_AS_HERE() is True
+    if comm(2) == 'kthreadd':
+        return True
+    return False if comm(1) is not None else None
 
 
 @pytest.mark.skipif(not os.path.exists('/proc/self/ns/pid'), reason='needs /proc')
-def test_the_pid_namespace_is_read_from_proc():
-    # no journald socket (the fixture's path): the answer is whether the tests run in the first PID namespace
-    assert REAL_JOURNALD_NUMBERS_AS_HERE() is (os.stat('/proc/self/ns/pid').st_ino == FIRST_PID_NS)
+def test_the_first_pid_namespace_is_the_inode_the_kernel_gives_it():
+    # fd 1 and fd 2 are pytest's here, and JOURNALD_STDOUT is a path nobody listens at: the gate reads /proc. The constant
+    # is checked against the real inode of a namespace known to be the first (a host's, or a container's with --pid=host:
+    # its kernel threads are in /proc), not against a copy of itself; in another namespace it is only not that inode
+    first = in_the_first_pid_namespace()
+    if first is None:
+        pytest.skip('/proc does not show which PID namespace this is')
+    assert (os.stat('/proc/self/ns/pid').st_ino == fw._PROC_PID_INIT_INO) is first
+    assert REAL_JOURNALD_NUMBERS_AS_HERE() is first
+
+
+def test_a_loaded_copy_is_pinned_as_the_module_is(tmp_path, monkeypatch):
+    # conftest pins firewatcher's gate to a host's, so no test depends on the machine it runs on; loaded_as makes a copy of
+    # the module, which would run the real gate, and answer no in another PID namespace
+    pid_namespace(monkeypatch, OTHER_PID_NS)
+    assert fw._journald_numbers_as_here() is True
+    assert loaded_as(tmp_path, monkeypatch, ['/opt/site/firewatch'])._journald_numbers_as_here() is True
 
 
 # --- the reader ---
@@ -652,6 +729,7 @@ def test_on_a_host_its_pid_is_its_own_whatever_command_line_journald_shows(tmp_p
     # and then exec'd it (journald keeps a process's command line about a second: measured on 239 to 257), or none. 1.79
     # took such an entry for another program's after this process's first second. Its own command line under another PID
     # is its own too (a second way in).
+    monkeypatch.setattr(fw, '_journald_numbers_as_here', lambda: True)
     pid, boot, comm, exe = this_process()
     same = dict(SYSLOG_IDENTIFIER='python3', _BOOT_ID=boot, _COMM=comm, _EXE=exe)
     wrapper = '/usr/bin/python3 /usr/local/bin/wrapper'
@@ -675,17 +753,19 @@ def test_on_a_host_its_pid_is_its_own_whatever_command_line_journald_shows(tmp_p
 @needs_proc
 @pytest.mark.parametrize('answer', [True, False])
 def test_the_gate_is_asked_once_a_run_and_its_answer_kept(tmp_path, monkeypatch, answer):
-    # one connect to journald's socket at start, not one per entry, whatever R2 has to judge: entries of another PID in
-    # this process's boot, under its process name, since its start
+    # asked once at start, not once per entry, and every entry is judged by that answer: entries of this process's PID, boot
+    # and process name since its start, with no command line, are its own where the PID counts (a host's journald) and
+    # another process's where it does not (a PID namespace's)
     asked = []
     monkeypatch.setattr(fw, '_journald_numbers_as_here', lambda: asked.append(answer) or answer)
     assert fw._OwnEntries.of_this_process().pid_counts is answer
     del asked[:]
     pid, boot, comm, exe = this_process()
     openers, marked = watch(tmp_path, monkeypatch, *[
-        export(k, 'HIT %d' % k, SYSLOG_IDENTIFIER='python3', _PID=other(pid), _BOOT_ID=boot, _COMM=comm,
+        export(k, 'HIT %d' % k, SYSLOG_IDENTIFIER='python3', _PID=pid, _BOOT_ID=boot, _COMM=comm,
                __MONOTONIC_TIMESTAMP=str(fw._STARTED_MONOTONIC + k)) for k in range(1, 30)])
-    assert openers == ['HIT 1'] and len(marked) == 28 and asked == [answer]
+    assert (openers, len(marked)) == (([], 0) if answer else (['HIT 1'], 28))
+    assert asked == [answer]
 
 
 @needs_proc
