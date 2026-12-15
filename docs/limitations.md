@@ -7,13 +7,15 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - What the operator sees: on the journal read from a saved position (the default), firewatcher tells its own entries by
   their journal fields. Where it reads text instead (`--log-file`, a syslog file, and the journal with
   `--position-file ''`, `--filter-only`, a position file another firewatcher holds, or a journalctl that cannot resume),
-  it goes by the identifier, as 1.76 did, but no longer by the path text (a line holding `/` and the script's file
-  name, which 1.76 took as its own): (a) a unit that starts the interpreter, `env` or a wrapper
+  it goes by the identifier, as 1.76 did, but no longer by the path text (on a line with no syslog prefix, one holding
+  `/` and the script's file name, which 1.76 took as its own): (a) a unit that starts the interpreter, `env` or a wrapper
   (`ExecStart=/usr/bin/python3 /path/firewatch`) is tagged by systemd with that program's file name (`python3`, `env`),
   which is not firewatcher's own, so its startup lines (`Monitoring ... for patterns: ...`) are read back as an incident
   when a pattern occurs in them, and a capture that one opens is pushed (with notifications on) at every start when the
   line also holds an `always_notify` pattern; (b) a copy named after another program (`sshd`) takes that program's lines
-  for its own and never matches them.
+  for its own and never matches them; (c) a line with no syslog prefix (a continuation line of a multi-line message, a
+  plain log line) that holds `firewatcher-self` or `NAME[PID]:` for one of those names is taken as firewatcher's own,
+  whoever wrote it, and is not matched (1.76 the same).
   - What the unit's `SyslogIdentifier=firewatcher` covers: the unit `--install-service` writes sets it. It ends (a) in
     every mode, and an earlier run's lines (they carry the same tag). The service's children (`journalctl`, `tar`)
     carry it too, so their lines are firewatcher's own, and a child's error line that holds a pattern gives no incident
@@ -28,15 +30,16 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
     program's, so its startup line and its `Matched line:` echo are read again by a start from a position before them
     (after a hard kill, a stop within the journal's delivery delay, or a journal that lost the saved entry) and open one
     more capture. The executable test holds only where journald recorded the executable: an earlier run of a copy killed
-    before journald read it has its echo read back. In a PID or mount namespace (firewatcher in a container), where
-    journald records the host's PID and paths, not the ones this process sees, neither the PID test nor the executable
-    test holds, and only the tag does. A service's children carry their own `_PID` on systemd 257 (the 1.77 design
+    before journald read it has its echo read back. In a container with its own PID namespace, journald records the
+    host's PID, not the one this process sees, so the PID test does not hold there (the executable test there is not
+    measured). A service's children carry their own `_PID` on systemd 257 (the 1.77 design
     check, 2026-12-14, on journald 257: parent and child on one stream got different `_PID`), so a child's error line
     that holds a pattern is matched (1.76 took it as the copy's own under the copy's name); before 257 a child's output
     may carry the service's `_PID` (not measured on 219), and then the PID test takes it as its own, and an
     interpreter-tagged unit does not match it (1.76 matched it). Reinstalling with `--install-service` tags the lines
-    the new unit writes; older lines keep their tag, and a later start that reads back over them still takes them as
-    another program's.
+    the new unit writes; older lines keep their tag: one tagged `python3` is another program's to a later start that
+    reads back over it, and one tagged with the copy's name is firewatcher's own where journald recorded this process's
+    executable, as above.
 - Why: a line of text has no boot id, process name or executable beside its PID, and on a central syslog file
   identical nodes share boot-time PIDs, so a PID rule there would hide one node's lines on every node. On the journal,
   an earlier run's lines and a child's are told only by the tag, by a copy's name with its executable, or (a child's,
@@ -60,27 +63,43 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   file, so the excerpt the LLM and the events receiver get includes them (1.76 the same).
   (b) a copy that systemd starts under its own file name (the tag is that name) has its earlier run's lines told by
   the tag and journald's executable, so after the interpreter's path changed they are read as another program's, as
-  under any other tag in the entry above (1.76 took them by the name). (c) the install's check of a script's `#!` line
-  splits it at every whitespace character, the kernel only at the first space or tab, so a script with
-  `#!/usr/bin/env python3\r` (a CRLF copy), `#!/bin/sh\r` or `#!/usr/bin/env python3 -u` (no `-S`) passes the check and
-  fails at every start (1.76 had no check).
-- Why: the reader hands the capture loop one verdict for the entry just read, not one for each buffered line, a
-  copy's earlier run is told from a program of the same name only by its executable, and the `#!` check was written
-  as a word split, not as the kernel's rule.
+  under any other tag in the entry above (1.76 took them by the name).
+- Why: the reader hands the capture loop one verdict for the entry just read, not one for each buffered line, and a
+  copy's earlier run is told from a program of the same name only by its executable.
 - Plan (1.78): the reader keeps each buffered line's own flag with the line, and the marks use it; the text rule stays
   for text sources. For (b), the position file records the executable of the run that saved it, and the executable test
-  also accepts that one; reinstalling, which sets the tag, ends it for later runs. Three more, from the 1.77
-  re-review, in this order: a design look first at running `ExecStart` as `<the install's interpreter> <file>`, which
-  would remove the `#!` parse, the install's three refusals (a copy without the execute bit that is started by path,
-  `python3 -c`, an interpreter systemd cannot find) and the gap that the service may run another Python than the one
-  that ran the install, at the cost of the process showing as `python3.x`; the `#!` line parsed as the kernel does
-  (split once at the first space or tab, a CR kept), where the current parse lets `#!/usr/bin/env python3\r`,
-  `#!/bin/sh\r` and `#!/usr/bin/env python3 -u` without `-S` pass a check they fail at every start; and R1's trust of
-  an identifier a writer chooses (RULES principle 9: outside text never decides), weighed with the self-capture it
-  prevents: the identifier is what keeps an earlier run's lines and the service's children own.
+  also accepts that one; reinstalling, which sets the tag, ends it for later runs. One more, from the 1.77 re-review:
+  R1's trust of an identifier a writer chooses (RULES principle 9: outside text never decides), weighed with the
+  self-capture it prevents: the identifier is what keeps an earlier run's lines and the service's children own.
 - Revisit when: 1.78, started right after 1.77 is released.
 - Noted: 2026-12-14, the 1.77 final review (every reviewer found the marks; two found (b)) and its re-review (the plan
-  for (b), the `#!` parse, R1); a deferral, not asked.
+  for (b), R1); a deferral, not asked.
+
+### The install's `#!` check is not the kernel's, and it reads only systemd's built-in PATH
+- Kind: deferred (1.78)
+- What the operator sees: `--install-service` reads the `#!` line of the script it installs, to refuse one whose
+  interpreter systemd cannot find. It splits the line at every whitespace character, where the kernel splits at the
+  first space or tab and hands the rest to the interpreter as one argument, and it searches only systemd's built-in
+  PATH (`/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`). So it passes scripts that fail at every start
+  (1.76 had no check): a CR at the end of the line (a CRLF copy: `#!/usr/bin/env python3\r`, `#!/bin/sh\r`),
+  `env NAME ARG` without `-S` (`#!/usr/bin/env python3 -u`), `env NAME -S` (`#!/usr/bin/env python3 -S`: the check drops
+  the `-S`, the kernel gives `env` the one name `python3 -S`), a relative interpreter (`#!python3`, not looked at),
+  `env ./name` (tested against the folder the install runs in, where systemd starts the unit in `/`) and `env` options
+  other than `-S` (not looked at). It refuses what `env` would run: `#!/usr/bin/env -S 'python3 -u'` (the quote is
+  read as part of the name). A PATH set for the service outside the unit the install writes (a drop-in's
+  `Environment=PATH`, the manager's `DefaultEnvironment`) is not read, so a script whose `env` interpreter only that
+  PATH finds is refused (exit 2) where 1.76 installed it; `--no-enable` installs it with a warning.
+- Why: the check was written as a word split over a list of folders, not as the kernel's rule and the service's real
+  PATH. It is deferred, not patched in 1.77, because the design look below may remove the parse: a fix of it now could
+  be thrown away.
+- Plan (1.78), in this order: a design look first at running `ExecStart` as `<the install's interpreter> <file>`, which
+  would remove the `#!` parse, two of the install's refusals (a copy without the execute bit that is started by path,
+  an interpreter systemd cannot find; `python3 -c` stays refused, as there is no file to name) and the gap that the
+  service may run another Python than the one that ran the install, at the cost of the process showing as `python3.x`.
+  Then, if the parse stays, the `#!` line read as the kernel reads it (split once at the first space or tab, a CR
+  kept) and the PATH as the service gets it.
+- Revisit when: 1.78, started right after 1.77 is released.
+- Noted: 2026-12-14, the 1.77 re-reviews (the split in the first, the PATH in the second); a deferral, not asked.
 
 ### On systemd 229 and older, some mount paths are written wrong
 - Kind: known limitation
