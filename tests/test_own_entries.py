@@ -491,6 +491,46 @@ def test_a_send_buffer_refused_leaves_the_stream_as_the_kernel_gives_it(fake_jou
     assert capsys.readouterr().err == '' and fw._output_untagged is False
 
 
+@pytest.mark.parametrize('cgroup, unit', [
+    # cgroup v1 (systemd 219 on EL7): systemd's own hierarchy names the unit; the controllers' lines are not read
+    ('11:cpuset:/\n4:cpu,cpuacct:/system.slice/other.service\n1:name=systemd:/system.slice/fw.service\n', b'fw.service'),
+    # cgroup v2, and the hybrid layout, which has both (its unified line at the root where systemd tracks in v1)
+    ('0::/system.slice/fw.service\n', b'fw.service'),
+    ('1:name=systemd:/system.slice/fw@a.service\n0::/system.slice/fw@a.service\n', b'fw@a.service'),
+    ('1:name=systemd:/system.slice/fw.service\n0::/\n', b'fw.service'),
+    # not a service: a scope (systemd-run --scope, a login session), a slice, the root (a container's), a cgroup the
+    # service made below its own (Delegate=yes), a line with no path, an empty file, no file
+    ('0::/user.slice/user-0.slice/session-3.scope\n', b''),
+    ('0::/system.slice\n', b''),
+    ('0::/\n', b''),
+    ('0::/system.slice/fw.service/payload\n', b''),
+    ('0:\n', b''),
+    ('', b''),
+    (None, b''),
+], ids=['v1', 'v2', 'hybrid', 'hybrid, v2 at the root', 'a scope', 'a slice', 'the root', 'below the service', 'no path',
+        'empty', 'no file'])
+def test_its_streams_header_names_the_service_it_runs_as(tmp_path, monkeypatch, fake_journald, cgroup, unit):
+    # as systemd's header for a unit's stream does: journald 219 takes it (from root) for the lines it reads after the
+    # process is gone, whose cgroup it can no longer read, so journalctl -u still finds firewatcher's last lines there
+    path = tmp_path / 'cgroup-of-this-process'
+    if cgroup is not None:
+        path.write_text(cgroup)
+    monkeypatch.setattr(fw, '_PROC_SELF_CGROUP', str(path))
+    assert fw._own_service() == unit
+    client, given = connected(fake_journald)
+    try:
+        with standard_fds(client.fileno(), client.fileno()):
+            fw._tag_own_output()
+        own = next_connection(fake_journald)
+        assert own is not None
+        expected = b'firewatcher\n' + unit + b'\n30\n1\n0\n0\n0\n'
+        assert received(own, len(expected)) == expected and nothing_waiting(own)
+        own.close()
+    finally:
+        client.close()
+        given.close()
+
+
 def test_main_opens_its_stream_before_anything_else(monkeypatch):
     # first in main, before the options are read, so that every line of the run carries the identifier: --version's and
     # a refused option's included

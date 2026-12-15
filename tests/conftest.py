@@ -68,6 +68,8 @@ def isolated_firewatcher_config(tmp_path, monkeypatch):
     # no journald unless a test says so, whatever runs on the machine running the tests
     monkeypatch.setattr(fw, 'JOURNALD_SOCKET', str(tmp_path / 'journald.socket'))
     monkeypatch.setattr(fw, 'JOURNALD_STDOUT', str(tmp_path / 'journald.stdout'))
+    # in no unit, whatever cgroup the tests run in (a stream's header names none unless a test says so)
+    monkeypatch.setattr(fw, '_PROC_SELF_CGROUP', str(tmp_path / 'cgroup'))
     monkeypatch.setattr(fw, 'JOURNAL_DIRS', (str(tmp_path / 'journal'),))
     # R2 as where firewatcher's own stream could not be opened (the module's value until main() runs), whatever a main()
     # run by an earlier test left: R2 takes the PID unless a test says not

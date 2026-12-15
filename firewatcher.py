@@ -62,11 +62,13 @@ JOURNAL_DIRS = ('/var/log/journal', '/run/log/journal')
 # journald's stream socket (what a service's output is written to): when this process's stdout or stderr is connected to it,
 # firewatcher puts a stream of its own, opened under its identifier, in that place (_tag_own_output).
 JOURNALD_STDOUT = '/run/systemd/journal/stdout'
-# What journald reads at the start of a stream, the seven lines sd_journal_stream_fd(3) sends: the identifier; no unit
-# (journald takes it from the process's cgroup); priority 30, daemon.info, with a <N> prefix of a line read as its level
-# (a unit's defaults, so the stored PRIORITY and SYSLOG_FACILITY are a unit's); nothing forwarded to syslog, kmsg or the
-# console. Read alike by journald 219, 239 and 257 (measured 2026-12-15).
-_OWN_STREAM_HEADER = b'firewatcher\n\n30\n1\n0\n0\n0\n'
+# What journald reads at the start of a stream, the seven lines sd_journal_stream_fd(3) sends: the identifier; the unit,
+# as systemd sends it for a unit's stream (_own_service, %s here); priority 30, daemon.info, with a <N> prefix of a line
+# read as its level (a unit's defaults, so the stored PRIORITY and SYSLOG_FACILITY are a unit's); nothing forwarded to
+# syslog, kmsg or the console. Read alike by journald 219, 239 and 257 (measured 2026-12-15).
+_OWN_STREAM_HEADER = b'firewatcher\n%s\n30\n1\n0\n0\n0\n'
+# The file that names this process's cgroups, one ID:CONTROLLERS:PATH line for each hierarchy (cgroups(7)).
+_PROC_SELF_CGROUP = '/proc/self/cgroup'
 # The send buffer systemd gives a unit's stream (SNDBUF_SIZE, 8 MiB), so that while journald does not read (busy, stopped)
 # firewatcher's prints wait as long as a unit's would: the kernel's default (net.core.wmem_default, 212,992 bytes) took
 # about 27,600 bytes of 100-byte lines before a print blocked (measured 2026-12-15). Set with SO_SNDBUFFORCE (Linux's
@@ -2958,6 +2960,20 @@ def _own_exe():
 _output_untagged = True
 
 
+def _own_service():
+	"""The unit systemd runs this process as, for its stream's header: the last part of the path of its systemd cgroup (the
+	name=systemd line of cgroup v1, the 0:: line of v2) where that is a .service, else b''. journald takes a stream's unit
+	from root only, and only where it cannot read the process's own cgroup: on 219, for the lines it reads after the
+	process is gone, which carried no unit without it (239 and later keep what they read while it ran)."""
+	unit = b''
+	with contextlib.suppress(OSError), open(_PROC_SELF_CGROUP, 'rb') as handle:
+		for line in handle:
+			hierarchy, _, path = line.rstrip(b'\n').partition(b':')[2].partition(b':')
+			if hierarchy in (b'name=systemd', b'') and path.endswith(b'.service'):
+				unit = path.rpartition(b'/')[2]
+	return unit
+
+
 def _tag_own_output():
 	"""Where fd 1 or fd 2 is journald's stream (a unit's output by default, systemd-cat's), put a stream of this process's
 	own in its place, opened under the identifier firewatcher, as SyslogIdentifier=firewatcher in a unit tags it: what
@@ -2983,7 +2999,7 @@ def _tag_own_output():
 				with contextlib.suppress(OSError):
 					own.setsockopt(socket.SOL_SOCKET, _SO_SNDBUFFORCE, _OWN_STREAM_SNDBUF)
 				own.connect(JOURNALD_STDOUT)
-				own.sendall(_OWN_STREAM_HEADER)
+				own.sendall(_OWN_STREAM_HEADER % _own_service())
 				for fd in streams:
 					os.dup2(own.fileno(), fd)
 		_output_untagged = False
