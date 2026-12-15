@@ -60,9 +60,13 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   file, so the excerpt the LLM and the events receiver get includes them (1.76 the same).
   (b) a copy that systemd starts under its own file name (the tag is that name) has its earlier run's lines told by
   the tag and journald's executable, so after the interpreter's path changed they are read as another program's, as
-  under any other tag in the entry above (1.76 took them by the name).
-- Why: the reader hands the capture loop one verdict for the entry just read, not one for each buffered line, and a
-  copy's earlier run is told from a program of the same name only by its executable.
+  under any other tag in the entry above (1.76 took them by the name). (c) the install's check of a script's `#!` line
+  splits it at every whitespace character, the kernel only at the first space or tab, so a script with
+  `#!/usr/bin/env python3\r` (a CRLF copy), `#!/bin/sh\r` or `#!/usr/bin/env python3 -u` (no `-S`) passes the check and
+  fails at every start (1.76 had no check).
+- Why: the reader hands the capture loop one verdict for the entry just read, not one for each buffered line, a
+  copy's earlier run is told from a program of the same name only by its executable, and the `#!` check was written
+  as a word split, not as the kernel's rule.
 - Plan (1.78): the reader keeps each buffered line's own flag with the line, and the marks use it; the text rule stays
   for text sources. For (b), the position file records the executable of the run that saved it, and the executable test
   also accepts that one; reinstalling, which sets the tag, ends it for later runs. Three more, from the 1.77
