@@ -7,34 +7,42 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - What the operator sees: on the journal read from a saved position (the default), firewatcher tells its own entries by
   their journal fields. Where it reads text instead (`--log-file`, a syslog file, and the journal with
   `--position-file ''`, `--filter-only`, a position file another firewatcher holds, or a journalctl that cannot resume),
-  it goes by the identifier, as 1.76 did: (a) a unit that starts the interpreter, `env` or a wrapper
+  it goes by the identifier, as 1.76 did, but no longer by the path text (a line holding `/` and the script's file
+  name, which 1.76 took as its own): (a) a unit that starts the interpreter, `env` or a wrapper
   (`ExecStart=/usr/bin/python3 /path/firewatch`) is tagged by systemd with that program's file name (`python3`, `env`),
   which is not firewatcher's own, so its startup lines (`Monitoring ... for patterns: ...`) are read back as an incident
-  when a pattern occurs in them, and a capture that one opens is pushed at every start when the line also holds an
-  `always_notify` pattern; (b) a copy named after another program (`sshd`) takes that program's lines for its own and
-  never matches them.
+  when a pattern occurs in them, and a capture that one opens is pushed (with notifications on) at every start when the
+  line also holds an `always_notify` pattern; (b) a copy named after another program (`sshd`) takes that program's lines
+  for its own and never matches them.
   - What the unit's `SyslogIdentifier=firewatcher` covers: the unit `--install-service` writes sets it. It ends (a) in
     every mode, and an earlier run's lines (they carry the same tag). The service's children (`journalctl`, `tar`)
     carry it too, so their lines are firewatcher's own, and a child's error line that holds a pattern gives no incident
-    (1.76 the same). It does not end (b) in a text read (the copy's name stays among the names taken as its own), and on
-    the journal it does not end a Python program run by the same interpreter under a copy's name, which counts as that
-    copy's own. The README says to set the tag in a unit written by hand; a unit 1.76 installed has it only when
-    `--install-service` runs again.
+    (1.76 the same). That is how it works, not a limit: a capture's own `tar` error naming a capture file whose slug
+    holds `panic` would otherwise open another capture. It does not end (b) in a text read (the copy's name stays among
+    the names taken as its own), and on the journal it does not end a Python program run by the same interpreter under
+    a copy's name, which counts as that copy's own. The README says to set the tag in a unit written by hand; a unit
+    1.76 installed has it only when `--install-service` runs again.
   - Under any other tag, on the journal: an earlier run's lines are firewatcher's own only when the tag is the copy's name
     and journald's executable is this process's. An earlier run tagged `python3` (1.76 the same), or a copy's earlier run
     from before the interpreter's path changed (an upgrade, another Python; 1.76 took it by its name), is another
     program's, so its startup line and its `Matched line:` echo are read again by a start from a position before them
     (after a hard kill, a stop within the journal's delivery delay, or a journal that lost the saved entry) and open one
-    more capture. A service's children carry their own `_PID` on systemd 257 (measured), so a child's error line that
-    holds a pattern is matched (1.76 took it as the copy's own under the copy's name); before 257 a child's output may
-    carry the service's `_PID` (not measured on 219), and then an interpreter-tagged unit counts it as its own and does
-    not match it (1.76 matched it). Reinstalling with `--install-service` adds the tag and ends all of these for later
-    runs.
+    more capture. The executable test holds only where journald recorded the executable: an earlier run of a copy killed
+    before journald read it has its echo read back. In a PID or mount namespace (firewatcher in a container), where
+    journald records the host's PID and paths, not the ones this process sees, neither the PID test nor the executable
+    test holds, and only the tag does. A service's children carry their own `_PID` on systemd 257 (the 1.77 design
+    check, 2026-12-14, on journald 257: parent and child on one stream got different `_PID`), so a child's error line
+    that holds a pattern is matched (1.76 took it as the copy's own under the copy's name); before 257 a child's output
+    may carry the service's `_PID` (not measured on 219), and then the PID test takes it as its own, and an
+    interpreter-tagged unit does not match it (1.76 matched it). Reinstalling with `--install-service` tags the lines
+    the new unit writes; older lines keep their tag, and a later start that reads back over them still takes them as
+    another program's.
 - Why: a line of text has no boot id, process name or executable beside its PID, and on a central syslog file
   identical nodes share boot-time PIDs, so a PID rule there would hide one node's lines on every node. On the journal,
-  an earlier run's lines and a child's are told only by the tag, or by a copy's name with its executable. The entry's
-  `_SYSTEMD_UNIT` would tell a unit's own too, but it names the whole unit and would hide every other program that
-  shares it (cron's jobs run in one unit); the code does not read it.
+  an earlier run's lines and a child's are told only by the tag, by a copy's name with its executable, or (a child's,
+  before 257) by this process's PID, process name and boot id. The entry's `_SYSTEMD_UNIT` would tell a unit's own too,
+  but it names the whole unit and would hide every other program that shares it (cron's jobs run in one unit); the code
+  does not read it.
 - Plan (1.78): the user's answer to the question in docs/progress.md decides: a known limitation, or reading every
   journal source through `journalctl -o export`, which ends the journal cases and leaves a log file with the name rule.
 - Revisit when: that answer is given; started right after 1.77 is released.
@@ -44,20 +52,31 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 ### A capture's context lines are marked by their text, and a copy's earlier run is told by its interpreter's path
 - Kind: deferred (1.78)
 - What the operator sees: (a) on the journal read from a saved position, the line that opens a capture is judged by
-  its fields, but the `->` marks the capture file puts on its lines before it (its context) are chosen by the text
-  rule. A line the fields call firewatcher's own and the text does not (a `python3`-tagged startup line) is marked `->`
-  as if it matched; a line the fields call another program's and the text calls own (the real sshd's line, for a copy
-  named `sshd`), including the line that opened the capture, is not marked. The marks are display only (1.76 the same).
+  its fields, but the `->` marks the capture file puts on the lines before it (its context) and on that opener are
+  chosen by the text rule; the lines matched after it are marked by their own verdict. A context line the fields call
+  firewatcher's own and the text does not (a `python3`-tagged startup line) is marked `->` as if it matched; a line the
+  fields call another program's and the text calls own (the real sshd's line, for a copy named `sshd`), including the
+  line that opened the capture, is not marked. The marks decide no match or push, but they are written into the capture
+  file, so the excerpt the LLM and the events receiver get includes them (1.76 the same).
   (b) a copy that systemd starts under its own file name (the tag is that name) has its earlier run's lines told by
   the tag and journald's executable, so after the interpreter's path changed they are read as another program's, as
   under any other tag in the entry above (1.76 took them by the name).
 - Why: the reader hands the capture loop one verdict for the entry just read, not one for each buffered line, and a
   copy's earlier run is told from a program of the same name only by its executable.
 - Plan (1.78): the reader keeps each buffered line's own flag with the line, and the marks use it; the text rule stays
-  for text sources. For (b), revisit once the flag is in: it was built without a cheaper way to tell a copy's earlier
-  run from a program of its name; reinstalling, which adds the tag, ends it.
+  for text sources. For (b), the position file records the executable of the run that saved it, and the executable test
+  also accepts that one; reinstalling, which sets the tag, ends it for later runs. Three more, from the 1.77
+  re-review, in this order: a design look first at running `ExecStart` as `<the install's interpreter> <file>`, which
+  would remove the `#!` parse, the install's three refusals (a copy without the execute bit that is started by path,
+  `python3 -c`, an interpreter systemd cannot find) and the gap that the service may run another Python than the one
+  that ran the install, at the cost of the process showing as `python3.x`; the `#!` line parsed as the kernel does
+  (split once at the first space or tab, a CR kept), where the current parse lets `#!/usr/bin/env python3\r`,
+  `#!/bin/sh\r` and `#!/usr/bin/env python3 -u` without `-S` pass a check they fail at every start; and R1's trust of
+  an identifier a writer chooses (RULES principle 9: outside text never decides), weighed with the self-capture it
+  prevents: the identifier is what keeps an earlier run's lines and the service's children own.
 - Revisit when: 1.78, started right after 1.77 is released.
-- Noted: 2026-12-14, the 1.77 final review (every reviewer found the marks; two found (b)); a deferral, not asked.
+- Noted: 2026-12-14, the 1.77 final review (every reviewer found the marks; two found (b)) and its re-review (the plan
+  for (b), the `#!` parse, R1); a deferral, not asked.
 
 ### On systemd 229 and older, some mount paths are written wrong
 - Kind: known limitation

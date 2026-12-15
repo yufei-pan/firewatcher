@@ -37,7 +37,7 @@ def fields(**values):
     (dict(SYSLOG_IDENTIFIER='firewatcher', _PID='9', _BOOT_ID='d' * 32, _COMM='tar', _EXE='/usr/bin/tar'), True),
     (dict(SYSLOG_IDENTIFIER='firewatcher.py', _PID='9'), True),
     (dict(SYSLOG_IDENTIFIER='firewatcher'), True),
-    # R2: this process, under any name, logged since it started (at its start, or after)
+    # R2: this process, under any name, received by journald since it started (at its start, or after)
     (dict(SYSLOG_IDENTIFIER='python3', _PID='4242', _BOOT_ID='c' * 32, _COMM='python3', _EXE='/usr/bin/python3.11',
           __MONOTONIC_TIMESTAMP=AFTER), True),
     (dict(SYSLOG_IDENTIFIER='env', _PID='4242', _BOOT_ID='c' * 32, _COMM='python3', __MONOTONIC_TIMESTAMP=AFTER), True),
@@ -236,7 +236,7 @@ def test_its_own_entry_under_the_interpreters_name_is_not_matched(tmp_path, monk
 
 @needs_proc
 def test_its_pid_in_another_boot_or_with_another_process_name_or_a_field_missing_is_matched(tmp_path, monkeypatch):
-    # each entry is logged since this process started, so that the field it differs in is what makes it another's
+    # each entry is received since this process started, so that the field it differs in is what makes it another's
     pid, boot, comm, exe = this_process()
     later = str(fw._STARTED_MONOTONIC + 1)
     openers, marked = watch(

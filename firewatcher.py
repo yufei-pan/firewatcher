@@ -2907,9 +2907,10 @@ def _check_new_unit_name(base):
 
 def resolve_executable():
 	"""What the unit runs: the file this process was started as (a copy or install under any name, the pip command), so
-	the service runs the code whose checks the install ran; and when the install refuses that file (it has no execute
+	the service runs the file whose checks the install ran; and when the install refuses that file (it has no execute
 	bit), it does not run another one in its place. The exception is the module run with python3 -m firewatcher (the main
-	module has a spec; its file is no program to start): PATH's firewatcher, else that file."""
+	module has a spec; its file is usually no program to start, as the wheel's is not executable): PATH's firewatcher, else
+	that file."""
 	if getattr(sys.modules.get('__main__'), '__spec__', None) is not None:
 		found = shutil.which('firewatcher')
 		if found:
