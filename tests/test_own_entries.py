@@ -4,6 +4,7 @@ capture marks each line by that answer (1.78), and the position file records the
 (1.78). R2 takes the PID only where journald numbers processes as this process does, and journald's command line
 everywhere, as a second way in (1.80; 1.79 took the command line in place of the PID where it could)."""
 import contextlib
+import errno
 import io
 import json
 import os
@@ -334,9 +335,9 @@ STREAM_MAKER = ('import socket, sys\n'
 
 @pytest.fixture
 def stdout_path(monkeypatch):
-    """A path for journald's stream socket, set as JOURNALD_STDOUT, in a folder of its own with a short name: a socket's
-    path holds 104 bytes on macOS and 108 on Linux, which a test's own folder can pass."""
-    folder = tempfile.mkdtemp(prefix='fw-')
+    """A path for journald's stream socket, set as JOURNALD_STDOUT, in a folder of its own under /tmp, whatever TMPDIR is:
+    a socket's path holds 104 bytes on macOS and 108 on Linux, which a long TMPDIR passes (this one is about 30)."""
+    folder = tempfile.mkdtemp(prefix='fw-', dir='/tmp')
     path = os.path.join(folder, 'stdout')
     monkeypatch.setattr(fw, 'JOURNALD_STDOUT', path)
     yield path
@@ -377,6 +378,18 @@ def a_pipe():
     os.close(write_end)
 
 
+def another_stream(path):
+    """(listener, client): a stream socket that is not journald's, listening at path, and this process connected to it,
+    for the one connection made here. This process made the socket, so the kernel gives its PID as the peer's. The
+    caller closes both."""
+    listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    listener.bind(path)
+    listener.listen(1)  # the one connection made below
+    client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    client.connect(path)
+    return listener, client
+
+
 @contextlib.contextmanager
 def standard_fds(out, err):
     """This process's fd 1 and fd 2 made the given descriptors for a moment (None: closed), as a unit's are what systemd
@@ -395,10 +408,24 @@ def standard_fds(out, err):
             os.close(old)
 
 
+def identity(fd):
+    """What fd is, as the kernel tells it (device and inode), or None where it is closed."""
+    try:
+        info = os.fstat(fd)
+    except OSError:
+        return None
+    return info.st_dev, info.st_ino
+
+
 def asked_with(out, err):
-    """What the real gate answers with fd 1 and fd 2 made those descriptors."""
+    """What the real gate answers with fd 1 and fd 2 made those descriptors. They are the same files after the gate as
+    before it, checked here before standard_fds puts the old ones back (a gate that closed the socket it looked at would
+    close the unit's own stdout, which the restore would hide)."""
     with standard_fds(out, err):
-        return REAL_JOURNALD_NUMBERS_AS_HERE()
+        before = identity(1), identity(2)
+        answer = REAL_JOURNALD_NUMBERS_AS_HERE()
+        assert (identity(1), identity(2)) == before, 'the gate changed fd 1 or fd 2'
+    return answer
 
 
 def pid_namespace(monkeypatch, inode):
@@ -431,8 +458,8 @@ def test_where_stdout_or_stderr_is_journalds_stream_its_makers_pid_decides(journ
                                                                            monkeypatch, fd, inode):
     # a unit's output is journald's stream by default, and the maker of that socket is another process of this PID
     # namespace (journald in a system container, numbering as it sees itself): its PID is not this process's, so a gate that
-    # compared the two would say no; whichever namespace this is, the socket decides, not /proc. (Run alone, or with a pipe
-    # or a file for the output, the other tests below.)
+    # compared the two would say no; whichever namespace this is, the socket decides, not /proc. (The tests below take
+    # output that is not journald's stream.)
     assert peer_pid(journald_stream) == journald_stdout.pid != os.getpid()
     pid_namespace(monkeypatch, inode)
     stream = journald_stream.fileno()
@@ -460,7 +487,8 @@ def test_a_stream_made_outside_this_pid_namespace_says_the_pid_does_not_count(jo
                                                                               inode):
     # the kernel gives the maker of a socket that is outside this PID namespace as PID 0 (the host's journald seen from a
     # container given the host's socket, or the systemd that made it for a unit with PrivatePIDs=yes: measured on systemd
-    # 257, fr180fw); the uid and gid after it are this process's. The socket beats /proc here too.
+    # 257, fr180fw); the uid and gid after it are the maker's (here the same user as this process). The socket beats /proc
+    # here too.
     real = socket.socket.getsockopt
     monkeypatch.setattr(socket.socket, 'getsockopt', lambda self, *args: bytes(4) + real(self, *args)[4:])
     pid_namespace(monkeypatch, inode)
@@ -468,13 +496,51 @@ def test_a_stream_made_outside_this_pid_namespace_says_the_pid_does_not_count(jo
     assert asked_with(stream if fd == 1 else a_pipe, a_pipe if fd == 1 else stream) is False
 
 
+@needs_peercred
+@pytest.mark.parametrize('outside', [False, True], ids=['journald in this namespace', 'journald outside it'])
+@pytest.mark.parametrize('fd', [1, 2])
+def test_a_socket_that_is_not_journalds_does_not_end_the_look_at_the_other_fd(journald_stream, stdout_path, monkeypatch,
+                                                                             fd, outside):
+    # a service's own socket on one of fd 1 and fd 2 and journald's stream on the other, in both orders: the stream decides,
+    # as /proc says the opposite here (a gate that went to /proc at the first socket it did not know would be wrong in both)
+    if outside:
+        real = socket.socket.getsockopt
+        monkeypatch.setattr(socket.socket, 'getsockopt', lambda self, *args: bytes(4) + real(self, *args)[4:])
+    pid_namespace(monkeypatch, fw._PROC_PID_INIT_INO if outside else OTHER_PID_NS)
+    listener, client = another_stream(stdout_path + '-other')
+    try:
+        stream, other = journald_stream.fileno(), client.fileno()
+        answer = asked_with(stream if fd == 1 else other, other if fd == 1 else stream)
+    finally:
+        client.close()
+        listener.close()
+    assert answer is (not outside)
+
+
+@needs_peercred
+@PID_NAMESPACES
+@pytest.mark.parametrize('fd', [1, 2])
+def test_a_stream_whose_credentials_cannot_be_read_is_no_answer_and_the_pid_namespace_decides(journald_stream, a_pipe,
+                                                                                            monkeypatch, fd, inode):
+    # the kernel refuses the peer credentials (a unit's system call filter, say): the gate neither fails nor takes the
+    # stream for an answer, but goes on, past the other fd, to the PID namespace as for any output that is not journald's
+    # stream (in another PID namespace that is no, where the stream itself would have said yes)
+    def refused(self, *args):
+        raise OSError(errno.EPERM, 'Operation not permitted')
+
+    monkeypatch.setattr(socket.socket, 'getsockopt', refused)
+    pid_namespace(monkeypatch, inode)
+    stream = journald_stream.fileno()
+    assert asked_with(stream if fd == 1 else a_pipe, a_pipe if fd == 1 else stream) is (inode != OTHER_PID_NS)
+
+
 @PID_NAMESPACES
 @pytest.mark.parametrize('kind', ['pipes', 'closed', 'an unnamed stream', 'a stream of another service'])
 def test_where_neither_is_journalds_stream_the_pid_namespace_decides(stdout_path, a_pipe, monkeypatch, kind, inode):
-    # run by hand, from a container's runtime, with the output in a file or closed, or on a socket that is not journald's
-    # stream (here one made by this process: its PID counts as the peer's, so a gate that took any stream, whatever its
-    # name, would say yes where the namespace says no): the first PID namespace is a host's, whose journald numbers processes
-    # as it does; where /proc cannot tell, as 1.78 took it
+    # the output is a pipe (run by hand, or from a container's runtime), closed, a socket with no name, or a socket that is
+    # not journald's stream (here one made by this process: its PID counts as the peer's, so a gate that took any stream,
+    # whatever its name, would say yes where the namespace says no): the first PID namespace is a host's, whose journald
+    # numbers processes as it does; where /proc cannot tell, as 1.78 took it
     keep = []
     if kind == 'pipes':
         out = err = a_pipe
@@ -484,13 +550,8 @@ def test_where_neither_is_journalds_stream_the_pid_namespace_decides(stdout_path
         keep = list(socket.socketpair())
         out = err = keep[0].fileno()
     else:
-        other = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        other.bind(stdout_path + '-other')
-        other.listen(1)  # the one connection made below
-        client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        client.connect(stdout_path + '-other')
-        keep = [other, client]
-        out = err = client.fileno()
+        keep = list(another_stream(stdout_path + '-other'))
+        out = err = keep[1].fileno()
     pid_namespace(monkeypatch, inode)
     try:
         answer = asked_with(out, err)
@@ -509,35 +570,36 @@ def test_without_peer_credentials_the_streams_are_not_asked(journald_stream, mon
 
 
 def in_the_first_pid_namespace():
-    """True where the kernel's own threads show in /proc (PID 2 is kthreadd, which no other PID namespace shows), False
-    where /proc shows PID 1 but not them, None where /proc cannot say (no /proc, or hidepid)."""
-    def comm(pid):
-        try:
-            with open('/proc/%d/comm' % pid) as handle:
-                return handle.read().strip()
-        except OSError:
-            return None
+    """Whether this process is in the first PID namespace, told by /proc and nothing the code under test knows: PID 2 there
+    is kthreadd (the kernel's own thread, which no other PID namespace shows), and /proc numbers this process as getpid()
+    does, so it is the /proc of this process's own namespace and not a host's mounted into a child. False where /proc
+    cannot say. (The kernel's own link, /proc/2/ns/pid, is readable only with CAP_SYS_PTRACE: not by a CI user, nor by
+    root in a container with Docker's default capabilities.)"""
+    try:
+        with open('/proc/2/comm') as handle:
+            kernel_thread = handle.read().strip() == 'kthreadd'
+        return kernel_thread and os.readlink('/proc/self') == str(os.getpid())
+    except OSError:
+        return False
 
-    if comm(2) == 'kthreadd':
-        return True
-    return False if comm(1) is not None else None
 
-
-@pytest.mark.skipif(not os.path.exists('/proc/self/ns/pid'), reason='needs /proc')
-def test_the_first_pid_namespace_is_the_inode_the_kernel_gives_it():
-    # fd 1 and fd 2 are pytest's here, and JOURNALD_STDOUT is a path nobody listens at: the gate reads /proc. The constant
-    # is checked against the real inode of a namespace known to be the first (a host's, or a container's with --pid=host:
-    # its kernel threads are in /proc), not against a copy of itself; in another namespace it is only not that inode
-    first = in_the_first_pid_namespace()
-    if first is None:
-        pytest.skip('/proc does not show which PID namespace this is')
-    assert (os.stat('/proc/self/ns/pid').st_ino == fw._PROC_PID_INIT_INO) is first
-    assert REAL_JOURNALD_NUMBERS_AS_HERE() is first
+def test_the_first_pid_namespace_is_the_inode_the_kernel_gives_it(a_pipe):
+    # The constant is checked against the real inode of a namespace that /proc shows to be the first (a host's, or a
+    # container's with --pid=host), not against a copy of itself. In another PID namespace (a container's) this
+    # namespace's inode says nothing of the constant, so the test skips there; the gate's answer in each namespace is
+    # tested above with the inode given. fd 1 and fd 2 are pipes here, so the gate reads /proc and no run's capture or
+    # unit decides.
+    if not in_the_first_pid_namespace():
+        pytest.skip("/proc does not show this process to be in the first PID namespace (kthreadd as PID 2, and this "
+                    "process's own PID): run on a host, or in Docker with --pid=host")
+    assert os.stat('/proc/self/ns/pid').st_ino == fw._PROC_PID_INIT_INO
+    assert asked_with(a_pipe, a_pipe) is True
 
 
 def test_a_loaded_copy_is_pinned_as_the_module_is(tmp_path, monkeypatch):
-    # conftest pins firewatcher's gate to a host's, so no test depends on the machine it runs on; loaded_as makes a copy of
-    # the module, which would run the real gate, and answer no in another PID namespace
+    # conftest pins firewatcher's gate to a host's, so no test but the one on the real /proc above depends on the PID
+    # namespace it runs in; loaded_as makes a copy of the module, which would run the real gate, and answer no in another
+    # PID namespace
     pid_namespace(monkeypatch, OTHER_PID_NS)
     assert fw._journald_numbers_as_here() is True
     assert loaded_as(tmp_path, monkeypatch, ['/opt/site/firewatch'])._journald_numbers_as_here() is True
