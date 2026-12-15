@@ -20,8 +20,10 @@ if str(ROOT) not in sys.path:
 
 import firewatcher as fw  # noqa: E402
 
-# the real default, before the fixture below points it into each test's directory
+# the real defaults, before the fixture below points them into each test's directory
 REAL_OUTPUT_FOLDER = fw.DEFAULT_OUTPUT_FOLDER
+REAL_JOURNALD_STDOUT = fw.JOURNALD_STDOUT
+REAL_PROC_SELF_CGROUP = fw._PROC_SELF_CGROUP
 
 # P and Q: two pattern files, each with one line, in a folder of their own (made by pytest_configure, before the test files
 # are imported, and removed when the run ends; not in a test's tmp_path, which a test lists). Absolute paths, as the service

@@ -2962,16 +2962,23 @@ _output_untagged = True
 
 
 def _own_service():
-	"""The unit systemd runs this process as, for its stream's header: the last part of the path of its systemd cgroup (the
-	name=systemd line of cgroup v1, the 0:: line of v2) where that is a .service, else b''. journald takes a stream's unit
-	from root only, and only where it cannot read the process's own cgroup: on 219, for the lines it reads after the
-	process is gone, which carried no unit without it (239 and later keep what they read while it ran)."""
+	"""The unit systemd runs this process as, for its stream's header, as systemd's cg_path_get_unit reads it from the path
+	of its systemd cgroup (the name=systemd line of cgroup v1, the 0:: line of v2): the first part after the .slice parts,
+	with one leading _ dropped (cg_unescape: cg_escape puts one before a name like _watch.service), where that ends in
+	.service, else b''. So a cgroup the service made below its own (Delegate=) or a nested other.service still names the
+	service. journald takes a stream's unit from root only, and only where it cannot read the process's own cgroup: on
+	219, for the lines it reads after the process is gone, which carried no unit without it (239 and later keep what they
+	read while it ran)."""
 	unit = b''
 	with contextlib.suppress(OSError), open(_PROC_SELF_CGROUP, 'rb') as handle:
 		for line in handle:
 			hierarchy, _, path = line.rstrip(b'\n').partition(b':')[2].partition(b':')
-			if hierarchy in (b'name=systemd', b'') and path.endswith(b'.service'):
-				unit = path.rpartition(b'/')[2]
+			if hierarchy in (b'name=systemd', b''):
+				# skip_slices: the parts that end in .slice (and are longer than that), as systemd skips them
+				part = next((p for p in path.split(b'/') if p and not (p.endswith(b'.slice') and len(p) > 6)), b'')
+				part = part[1:] if part.startswith(b'_') else part
+				if part.endswith(b'.service'):
+					unit = part
 	return unit
 
 
@@ -2988,11 +2995,14 @@ def _tag_own_output():
 	streams = []
 	for fd in (1, 2):
 		try:
+			# fromfd() dups the fd and, on Python 3.7 and later, leaves the dup open when the fd is no socket (ENOTSOCK)
+			if not stat.S_ISSOCK(os.fstat(fd).st_mode):
+				continue
 			with socket.fromfd(fd, socket.AF_UNIX, socket.SOCK_STREAM) as given:
 				if given.getpeername() == JOURNALD_STDOUT:
 					streams.append(fd)
 		except OSError:
-			# not a socket (ENOTSOCK), or closed (EBADF)
+			# closed (EBADF), or a socket with no peer
 			pass
 	try:
 		if streams:
