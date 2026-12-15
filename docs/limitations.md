@@ -2,31 +2,30 @@
 
 Approved known limitations and deferrals. Reviewers: read this first, and don't raise these again.
 
-### firewatcher tells its own lines by name and by path text, which fails in three cases
+### Where firewatcher reads text, it tells its own lines by name
 - Kind: deferred (1.77)
-- What the operator sees:
-  (a) A unit whose ExecStart starts something other than the script (the interpreter, `env`, a wrapper:
-  `ExecStart=/usr/bin/python3 /path/firewatch`) is tagged with that program's file name (`python3[PID]`, `env[PID]`) by
-  systemd, a name firewatcher does not take for its own. Its startup lines (`Monitoring ...
-  for patterns: ...`, `Always notify for patterns: ...`) hold the patterns' text, so they are read back as an incident
-  when a pattern occurs in them, and an `always_notify` pattern pushes at every start. 1.75 and 1.76 the same, whatever
-  the file's name. The README says to set `SyslogIdentifier=firewatcher` in such a unit, or to start the script itself;
-  the unit `--install-service` writes starts `firewatcher` from PATH or the script itself and is covered since 1.76.
-  (b) A copy named after another program (`sshd`) is tagged with that program's name, so since 1.76 that program's
-  lines count as the copy's own and never match (1.75 captured them, and read the copy's own startup line back). The
-  README says not to name a copy so.
-  (c) A line with no syslog or journal prefix is taken as firewatcher's own when it holds `/` followed by the script's
-  file name (`_OWN_FILE_NEEDLE`), anywhere in the text: for a copy named `fw`, `ERROR write failed on /fwdata/db:
-  Input/output error` is never captured. 1.75 the same.
-- Why: firewatcher tells its own lines only by a name or path text in them, and another program, or the interpreter,
-  can carry the same text. Adding or removing a name only moves which lines are taken or missed wrongly.
-- Plan (1.77): a design check by a fresh agent that reads the user's words, GitHub issue #3 and these findings, on telling
-  own lines by this process's PID and this host (a unit that starts `env` or a wrapper carries neither the script's
-  name nor the interpreter's),
-  which may replace the name set and the needle. A bare PID check would hide the host's `systemd[1]:` lines when
-  firewatcher runs as PID 1 in a container that reads the host's journal.
-- Revisit when: 1.77, started right after 1.76 is released.
-- Noted: 2026-12-14, the final review and second opinions of 1.76; a deferral, not asked.
+- What the operator sees: on the journal read from a saved position (the default), 1.77 tells firewatcher's own
+  entries by their journal fields. Where it reads text instead (`--log-file`, a syslog file, and the journal with
+  `--position-file ''`, `--filter-only`, a position file another firewatcher holds, or a journalctl that cannot resume),
+  it goes by the identifier, as 1.76 did: (a) a unit that starts the interpreter, `env` or a wrapper
+  (`ExecStart=/usr/bin/python3 /path/firewatch`) without `SyslogIdentifier=firewatcher` is tagged `python3`, so its
+  startup lines (`Monitoring ... for patterns: ...`) are read back as an incident when a pattern occurs in them; (b) a
+  copy named after another program (`sshd`) takes that program's lines for its own and never matches them. On the
+  journal too, the fields tell another run apart only by firewatcher's identifier, or by a copy's name with its
+  executable: an earlier run of a unit tagged `python3`, and a service's children (`journalctl`, `tar`) under any tag
+  but `firewatcher`, where journald records their own PID (systemd 257 does), count as other programs. So after a
+  hard kill during a capture, or a restart after the journal lost the saved entry, such a run's `Matched line:` echo
+  is read again and opens one more capture (1.76 the same), and a child's error line that holds a pattern is matched
+  (1.76 took it as a copy's own under the copy's name). And a Python program run by the same interpreter under a
+  copy's name counts as that copy's own. The unit `--install-service` writes sets `SyslogIdentifier=firewatcher`,
+  which covers all of these; the README says to set it in a unit written by hand.
+- Why: a line of text has no boot id, process name or executable beside its PID, and on a central syslog file
+  identical nodes share boot-time PIDs, so a PID rule there would hide one node's lines on every node. On the journal,
+  an earlier run under the interpreter's name has nothing of its own that another program under that name lacks.
+- Revisit when: the user answers the 1.77 question in docs/progress.md (a known limitation, or reading every journal
+  source through `journalctl -o export`).
+- Noted: 2026-12-14, the 1.77 design check and build (1.76's three cases: the path text is gone everywhere, the name
+  rule stays for text only); a deferral, not asked.
 
 ### On systemd 229 and older, some mount paths are written wrong
 - Kind: known limitation
