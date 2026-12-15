@@ -336,18 +336,22 @@ def test_the_command_line_tells_a_process_with_its_pid_number_from_its_own_entri
         host = {'SYSLOG_IDENTIFIER': 'python3', '_COMM': comm, '_PID': str(proc.pid + 7)}
         other = {'SYSLOG_IDENTIFIER': 'python3', '_COMM': comm, '_PID': str(proc.pid),
                  '_CMDLINE': '/usr/bin/python3 /usr/local/bin/other'}
+        # the PID alone tells in the process's first second (journald looks at a process again once a second, and can show
+        # the command line of the program that exec'd it until then: test_own_entries.py): the host process's entries are
+        # received after it, the process's own before
         entries = [
             ("Monitoring ['journalctl'] for patterns: HIT as 257 shows it", dict(host, _CMDLINE=shown_by_257(args))),
             ("Monitoring ['journalctl'] for patterns: HIT as 219 shows it", dict(host, _CMDLINE=' '.join(args))),
             # 239 folds the run of NULs an empty argument makes into one space (1.79's first version took this line for
             # another program's: issue #3 back on EL8)
             ("Monitoring ['journalctl'] for patterns: HIT as 239 shows it", dict(host, _CMDLINE=' '.join(a for a in args if a))),
-            ('HIT from a host process with its PID number', other),
+            ('HIT from a host process with its PID number', dict(other)),
             ('Matched line:    HIT from a host process with its PID number', dict(host, _CMDLINE=shown_by_257(args))),
-            ('HIT again from the host process', other),
+            ('HIT again from the host process', dict(other)),
             ('the last line', {})]
         for number, (text, fields) in enumerate(entries):
-            fields['__MONOTONIC_TIMESTAMP'] = str(after + 1000 * (number + 1))
+            # (after is taken after the process started, so after + 1 s is past its first second)
+            fields['__MONOTONIC_TIMESTAMP'] = str(after + 1000 * (number + 1) + (1000000 if number >= 3 else 0))
         journal.write('system.journal', *[(now + 0.001 * k, text, boot, fields) for k, (text, fields) in enumerate(entries)])
         journal.wait_for_the_end(proc, nudge=True)
     finally:
