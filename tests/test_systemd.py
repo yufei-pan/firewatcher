@@ -12,7 +12,7 @@ import types
 import pytest
 
 import firewatcher as fw
-from conftest import (P, Q, exec_start_words, file_size_limit, install_over, parse_cli, ok_systemctl, service_settings,
+from conftest import (P, Q, ROOT, exec_start_words, file_size_limit, install_over, parse_cli, ok_systemctl, service_settings,
                       systemctl_recorder)
 
 def no_warning(capsys):
@@ -177,36 +177,33 @@ def test_python3_m_firewatcher_runs_the_firewatcher_on_path_else_its_file(tmp_pa
 @pytest.mark.parametrize('how, mode, on_path, runs', [
     ('copy', 0o755, True, 'copy'),
     ('copy', 0o644, True, 'copy'),
-    ('-m', 0o644, True, 'path'),
-    ('-m', 0o644, False, 'copy'),
+    ('-m', None, True, 'path'),
+    ('-m', None, False, 'module'),
 ])
 def test_the_unit_the_real_command_prints_names_what_the_install_resolves(tmp_path, how, mode, on_path, runs):
-    # the real command with the real file mode, in its own process: the 0755 and 0644 copies started by path, and
-    # python3 -m firewatcher with firewatcher on PATH and without
-    copy = tmp_path / 'firewatch'
-    shutil.copyfile(fw.__file__, str(copy))
-    copy.chmod(mode)
+    # the real command in its own process, with the real file mode: a 0755 and a 0644 copy started by path, and
+    # python3 -m firewatcher (this repo's firewatcher.py, whose mode is 0755 in git) with firewatcher on PATH and without
     bin_dir = tmp_path / 'bin'
     bin_dir.mkdir()
     stub = bin_dir / 'firewatcher'
     stub.write_text('#!/bin/sh\n')
     stub.chmod(0o755)
-    env = dict(os.environ, PATH=str(bin_dir) if on_path else str(tmp_path / 'nothing'), PYTHONPATH=str(tmp_path))
+    env = dict(os.environ, PATH=str(bin_dir) if on_path else str(tmp_path / 'nothing'), PYTHONPATH=str(ROOT))
     if how == '-m':
-        # the module under its own name, as the wheel installs it
-        module = tmp_path / 'firewatcher.py'
-        copy.rename(module)
-        copy = module
         command = [sys.executable, '-m', 'firewatcher']
+        file = ROOT / 'firewatcher.py'
     else:
-        command = [sys.executable, str(copy)]
+        file = tmp_path / 'firewatch'
+        shutil.copyfile(fw.__file__, str(file))
+        file.chmod(mode)
+        command = [sys.executable, str(file)]
     conf = tmp_path / 'empty.conf'
     conf.write_text('')
     result = subprocess.run(command + ['--print-unit', '--config', str(conf), P], cwd=str(tmp_path), env=env,
                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                             universal_newlines=True, timeout=60)
     assert result.returncode == 0, result.stderr
-    assert exec_start_words(result.stdout)[0] == (str(stub) if runs == 'path' else str(copy))
+    assert exec_start_words(result.stdout)[0] == (str(stub) if runs == 'path' else str(file))
 
 
 def test_a_copy_that_is_not_executable_is_refused_not_replaced_by_firewatcher_on_path(tmp_path, monkeypatch, capsys):
