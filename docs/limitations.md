@@ -36,15 +36,16 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
     entry is judged the same
     way, so a capture that a later match opens can also mark such a line `->` where it falls within `--capture-time`
     before that entry. The executable test holds only where journald recorded the executable: an earlier run of a copy
-    killed before journald read it has its echo read back. In a container with its own PID namespace, journald records
-    the host's PID, not the one this process sees, so the PID test does not hold there; from 1.79 the command line
-    test does, where the entry has one (an empty one counts as none) and this process's command line is printable ASCII
-    and ended by its NUL (a command line cut short is not): where the two cannot be compared, its own lines there are
-    another program's, as in 1.78 (the executable test there is not measured). The PID also counts in this process's
-    first second: journald looks at a process again only once a second, so a wrapper on the same interpreter that logs
-    and then execs firewatcher leaves its own command line on firewatcher's first entries (journald's cache measured on
-    239 to 257; 219 kept none), which the PID tells outside a PID namespace; inside one, such a line is another program's, as in 1.78. A
-    service's children
+    killed before journald read it has its echo read back. Where journald runs outside firewatcher's PID namespace (a
+    container given the host's journal or its socket), journald records the host's PID,
+    not the one this process sees, so the PID test does not hold there (firewatcher reads that once at start); from 1.79
+    the command line test does, where the entry has one (an empty one counts as none) and this process's command line is
+    printable ASCII and ended by its NUL (a command line cut short is not): where the two cannot be compared, its own
+    lines there are another program's, as in 1.78 (the executable test there is not measured). A wrapper on the same
+    interpreter that logs and then execs firewatcher leaves its own command line on firewatcher's first entries
+    (journald's cache measured on 239 to 257; 219 kept none), which the PID tells where journald numbers processes as
+    firewatcher does; where it does not, such a line is another
+    program's, as in 1.78. A service's children
     carry their own `_PID` on systemd 257 (the 1.77 design check, 2026-12-14, on journald 257: parent and child on one
     stream got different `_PID`) and 247 (measured 2026-12-15), so a child's error line that holds a pattern is matched
     (1.76 took it as the copy's own under the copy's name); on 219 a child's output on the service's stream carries the
@@ -79,32 +80,18 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   back as an incident when a pattern occurs in it, unless the tag is `firewatcher` (`--log-opt tag=firewatcher`). So
   does a wrapper of another process name that logs within about a second before it execs firewatcher (`sh -c 'echo ...;
   exec python3 firewatcher.py'`): journald's cached name and command line are on firewatcher's first entries (measured
-  on 239 and 257), unless the unit sets `SyslogIdentifier=firewatcher`. 1.76 to 1.78 the same.
+  on 239 and 257), unless the unit sets `SyslogIdentifier=firewatcher`. 1.76 to 1.78 the same. So does systemd's own child
+  that prepares the exec (`(python3)`) in a container where a unit's `PrivateNetwork=yes` cannot be honoured: it logs a
+  warning, so journald shows that process name on firewatcher's first entries, and a unit without the tag reads its
+  startup line back. 1.78 to 1.80 the same.
 - Why: the entry is that other process's (its PID, process name and command line), so no field tells firewatcher's text
   from that process's own; the tag (R1) is the one the operator sets.
 - Revisit when: an operator reports it with a runtime that cannot set the tag.
 - Approved: chief's decision C806, 2026-12-15 (not the user's words; the user may reverse it): option (A), a known
   limitation with the README line naming `--log-opt tag=firewatcher`. Undo: "leave firewatcher's lines written by another
   process an open finding".
-
-### In a PID namespace, the PID decides where command lines cannot be compared, and in the first second
-- Kind: known limitation
-- What the operator sees: a firewatcher in a container with its own PID namespace that reads the host's journal takes
-  a host process with its PID number, process name and boot for itself, so that process's lines that hold a pattern
-  are missed, where the two command lines cannot be compared: the entry has no `_CMDLINE` (a writer that exited right
-  after writing; an empty one counts as none), or firewatcher's own command line holds a byte that is not printable
-  ASCII (`--llm-notes "café"`, a non-ASCII path) or is cut short. The same for every entry journald received from such a
-  process in firewatcher's first second (its own lines there are still told by the command line first). Where the
-  command lines cannot be compared, its own lines there are another program's, as the entry "Where firewatcher reads
-  text, it tells its own lines by name" says. Outside such a container these cases are as in 1.78, and 1.78 took such a
-  process for itself everywhere in it.
-- Why: an absent field is no evidence, so the PID is the only test left there; journald renders bytes that are not
-  printable differently by version (219 blanks them), so comparing them needs a rendering rule per version; and in the
-  first second journald can still show the command line of the program that exec'd firewatcher, so a matching PID must
-  count then.
-- Revisit when: an operator reports it.
-- Approved: chief's decision C807, 2026-12-15 (not the user's words; the user may reverse it): option (A), a known
-  limitation. Undo: "add a rendering rule for non-ASCII command lines per journald version".
+- Widened: chief's decision C817, 2026-12-15 (not the user's words; the user may reverse it): option (A), systemd's own
+  child before the exec. Undo: "leave the case of systemd's own child before the exec an open finding".
 
 ### On systemd 229 and older, some mount paths are written wrong
 - Kind: known limitation

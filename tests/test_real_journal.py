@@ -95,11 +95,14 @@ class Journal(object):
         """The position file a stop after that entry leaves."""
         self.position.write_text(json.dumps({'cursor': next(c for c, m in self.entries() if m == message), 'time': self.T}))
 
-    def start(self, program=None):
-        """firewatcher, or program (a script that runs it, given the same arguments)."""
+    def start(self, program=None, pid_counts=True):
+        """firewatcher, or program (a script that runs it, given the same arguments). journald numbers processes as it
+        does (a host's), or with pid_counts False not (a PID namespace's), whatever runs on the machine running the tests
+        (a program sets that itself)."""
         head = [str(program)] if program else [
             sys.executable, '-c', 'import sys; sys.path.insert(0, sys.argv[1]); import firewatcher as fw; '
-            'fw._journald_present = lambda: True; sys.exit(fw.main(sys.argv[2:]))', str(ROOT)]
+            'fw._journald_present = lambda: True; fw._journald_numbers_as_here = lambda: %s; '
+            'sys.exit(fw.main(sys.argv[2:]))' % pid_counts, str(ROOT)]
         return subprocess.Popen(
             head + ['--config', str(self.conf), '-o', str(self.out), '-t', '300', '--fallback-folder', '',
                     '--position-file', str(self.position), str(self.pat)],
@@ -242,7 +245,8 @@ def test_a_restart_after_the_clock_was_set_back_takes_no_later_line_as_context(j
         [('HIT post %d' if k % 100 == 7 else 'post %d') % k for k in range(400)]
 
 
-COPY = '#!%s\nimport sys\nsys.path.insert(0, %r)\nimport firewatcher as fw\nfw._journald_present = lambda: True\nsys.exit(fw.main(sys.argv[1:]))\n'
+COPY = ('#!%s\nimport sys\nsys.path.insert(0, %r)\nimport firewatcher as fw\nfw._journald_present = lambda: True\n'
+        'fw._journald_numbers_as_here = lambda: True\nsys.exit(fw.main(sys.argv[1:]))\n')
 
 
 @pytest.mark.skipif(not os.path.exists('/proc/self/comm'), reason='needs /proc')
@@ -311,15 +315,16 @@ def shown_by_257(args):
 
 @pytest.mark.skipif(not os.path.exists('/proc/self/comm'), reason='needs /proc')
 def test_the_command_line_tells_a_process_with_its_pid_number_from_its_own_entries_under_another(journal):
-    # A firewatcher in a container with its own PID namespace that reads the host's journal: journald records host PIDs.
-    # A host process with the number firewatcher sees, its process name and its boot is matched (1.78 never matched it),
-    # and firewatcher's own entries under the host's number are its own (1.78 read its startup line back as a match), by
-    # _CMDLINE as journald 257, 239 and 219 show it. The command line started here holds spaces, shell characters and an
-    # empty argument (no quote or backslash: test_own_entries.py has those).
+    # A firewatcher in a container with its own PID namespace that reads the host's journal: journald records host PIDs,
+    # and does not number processes as firewatcher does, so its PID does not count. A host process with the number
+    # firewatcher sees, its process name and its boot is matched from the first entry (1.78 never matched it, 1.79 not in
+    # firewatcher's first second), and firewatcher's own entries under the host's number are its own (1.78 read its
+    # startup line back as a match), by _CMDLINE as journald 257, 239 and 219 show it. The command line started here holds
+    # spaces, shell characters and an empty argument (no quote or backslash: test_own_entries.py has those).
     with open('/proc/sys/kernel/random/boot_id') as handle:
         boot = handle.read().strip().replace('-', '')
     journal.write('system.journal', (-10, 'before the start', boot))
-    proc = journal.start()
+    proc = journal.start(pid_counts=False)
     try:
         read_until(proc, 'Monitoring')
         with open('/proc/%d/comm' % proc.pid) as handle:
@@ -336,10 +341,8 @@ def test_the_command_line_tells_a_process_with_its_pid_number_from_its_own_entri
         host = {'SYSLOG_IDENTIFIER': 'python3', '_COMM': comm, '_PID': str(proc.pid + 7)}
         other = {'SYSLOG_IDENTIFIER': 'python3', '_COMM': comm, '_PID': str(proc.pid),
                  '_CMDLINE': '/usr/bin/python3 /usr/local/bin/other'}
-        # in the process's first second a matching PID counts whatever the command line (journald looks at a process again
-        # once a second, and can show the command line of the program that exec'd it until then: test_own_entries.py), so
-        # the host process's entries, under this PID, are received after that second; the process's own, under the host's
-        # number, fall inside it and are told by the command line (the first-second clause itself: test_own_entries.py)
+        # all received right after the process printed its startup line (1.79 took the host process's entries for its own
+        # where that was within a second of its start: the first second itself is in test_own_entries.py)
         entries = [
             ("Monitoring ['journalctl'] for patterns: HIT as 257 shows it", dict(host, _CMDLINE=shown_by_257(args))),
             ("Monitoring ['journalctl'] for patterns: HIT as 219 shows it", dict(host, _CMDLINE=' '.join(args))),
@@ -351,8 +354,7 @@ def test_the_command_line_tells_a_process_with_its_pid_number_from_its_own_entri
             ('HIT again from the host process', dict(other)),
             ('the last line', {})]
         for number, (text, fields) in enumerate(entries):
-            # (after is taken after the process started, so after + 1 s is past its first second)
-            fields['__MONOTONIC_TIMESTAMP'] = str(after + 1000 * (number + 1) + (1000000 if number >= 3 else 0))
+            fields['__MONOTONIC_TIMESTAMP'] = str(after + 1000 * (number + 1))
         journal.write('system.journal', *[(now + 0.001 * k, text, boot, fields) for k, (text, fields) in enumerate(entries)])
         journal.wait_for_the_end(proc, nudge=True)
     finally:
