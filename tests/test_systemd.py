@@ -736,7 +736,7 @@ def test_a_restart_that_fails_and_a_start_that_fails_too_says_the_service_is_sto
 
 
 # the program, or the interpreter and the file, of a unit 1.74 to 1.77 wrote, and of one 1.78 writes (a space in the file's
-# folder, quoted), under the other interpreters resolve_command can name too
+# folder, quoted), under the other interpreter names the rule knows too
 COMMANDS = {'1.74': ('/usr/local/bin/firewatcher',), '1.78': ('/usr/local/bin/python3.11', '/opt/fw tools/firewatch'),
             '1.78-pypy': ('/usr/bin/pypy3', '/opt/fw tools/firewatch'),
             '1.78-platform-python': ('/usr/libexec/platform-python3.6', '/opt/fw tools/firewatch')}
@@ -984,7 +984,7 @@ def test_a_put_back_that_is_refused_says_so_and_what_to_run(tmp_path, capsys, mo
     'ExecStart="/opt/my tools/python3.11" /opt/clone/firewatcher.py --config /etc/fw.conf',
     r'ExecStart="/opt/my \"py\" 100%% $dir/python3" /opt/clone/firewatcher.py --config /etc/fw.conf',
     'ExecStart=/opt/venv/bin/python /opt/clone/firewatcher.py --config /etc/fw.conf',
-    # the other interpreters resolve_command can name: PyPy, and EL8's platform-python (1.77 put these back, as a program
+    # the other interpreter names the rule knows: PyPy, and EL8's platform-python (1.77 put these back, as a program
     # with --config alone, and 1.78 writes the file after them)
     'ExecStart=/usr/bin/pypy3 /opt/clone/firewatcher.py --config /etc/fw.conf',
     'ExecStart=/usr/libexec/platform-python3.6 /opt/clone/firewatcher.py --config /etc/fw.conf',

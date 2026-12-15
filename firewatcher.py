@@ -2982,9 +2982,10 @@ def _quote_unit_arg(value, program=False):
 	return '"' + value + '"'
 
 
-# ExecStart= with a program, --config PATH and nothing else; after an interpreter (a program whose base name starts with
-# python, pypy or platform-python, the usual names of CPython, PyPy and EL8's system Python, so a unit under an interpreter of another name is not put back; as 1.78
-# writes it), one more word that is no flag, the file it runs. Each word as _quote_unit_arg writes it, and never empty:
+# ExecStart= with a program, --config PATH and nothing else; after an interpreter, as 1.78 writes it (a base name starting
+# with python, pypy or platform-python, the usual names of CPython, PyPy and EL8's system Python; a unit under another
+# name is not put back), one more word that is no flag, the file it runs. Each word as _quote_unit_arg writes it, and
+# never empty:
 # bare (no whitespace, quote or backslash, and not the lone ; it quotes, which ends a command in systemd) or in double
 # quotes, with a backslash before each escaped character
 _UNIT_WORD = r'(?:(?!;(?: |\Z))[^\s"\'\\]+|"(?:[^"\\\r]|\\.)+")'

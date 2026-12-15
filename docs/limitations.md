@@ -156,7 +156,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   service came back. A running service whose unit has no flag but `--config` on its `ExecStart` (the program, then the
   file it runs where the program's name starts with `python`, `pypy` or `platform-python`, then `--config PATH`) is put
   back, and comes back as with 1.74. A hand-written unit with a word of its own after a program whose name starts with
-  none of those is not, nor is a 1.78 unit written under an interpreter of another name (GraalPy's, say).
+  none of those is not.
 - Why: put back, such a unit brings its settings, the ntfy URL among them, back onto `ExecStart`, where every local user
   reads them; 1.74 took them off.
 - Revisit when: an operator meets it.
