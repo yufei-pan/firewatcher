@@ -201,16 +201,18 @@ def test_the_pip_command_is_the_program_alone(tmp_path, monkeypatch, text, mode,
     ('/opt/my venv/bin/python3', 'space'),
     ('/opt/my\tvenv/bin/python3', 'tab'),
     ('/opt/my\nvenv/bin/python3', 'newline'),
-    # the longest line (#!, the path and the newline) the kernel reads is 127 bytes (_SHEBANG_LINE_MAX: 124 for the path)
+    # the longest line (#!, the path and the newline) pip and uv write as #!INTERPRETER is 127 bytes (distlib's rule,
+    # _SHEBANG_LINE_MAX: 124 for the path); the kernel reads 128 bytes on EL7's 3.10 and 256 since Linux 5.1
     ('/' + 'a' * 123, 'longest'),
     ('/' + 'a' * 124, 'one byte too long'),
     ('/' + 'a' * 300, 'far too long'),
 ], ids=['space', 'tab', 'newline', 'longest', 'one-byte-too-long', 'far-too-long'])
 def test_a_first_line_the_kernel_cannot_run_is_no_pip_command(tmp_path, monkeypatch, interpreter, how):
-    # An executable file whose first line is exactly #! and the interpreter is the pip command only where systemd, which
-    # execs the file as it is, gets that interpreter from the line: pip and uv write their #!/bin/sh form in these cases, so
-    # only a hand-written file can have such a first line, and a unit that ran it alone would fail with 203/EXEC at every
-    # start. The interpreter form always runs.
+    # An executable file whose first line is exactly #! and the interpreter is the pip command only where the kernel reads
+    # that interpreter from the line, which systemd's exec of the file needs. A space, or a line over 127 bytes, gets pip's
+    # and uv's #!/bin/sh form instead; a tab or a newline in the path gets distlib's plain line (it checks only for a
+    # space), which the kernel splits, and a unit that ran that alone would fail at every start. The interpreter form runs
+    # while its interpreter is there.
     command = tmp_path / 'firewatcher'
     command.write_bytes(b'#!' + os.fsencode(interpreter) + b'\nimport firewatcher\n')
     command.chmod(0o755)
@@ -219,17 +221,18 @@ def test_a_first_line_the_kernel_cannot_run_is_no_pip_command(tmp_path, monkeypa
 
 
 @pytest.mark.parametrize('interpreter', ['', None])
-def test_with_no_interpreter_path_an_executable_file_is_the_program_alone(tmp_path, monkeypatch, interpreter):
-    # sys.executable is empty where Python cannot tell its own path: there is no interpreter to put before the file, so an
-    # executable one (whatever its first line says) runs through its own #! line, as 1.77 ran it, and one that is not
-    # executable has nothing to run it (the install refuses it)
-    for mode, expected in ((0o755, lambda path: [path]), (0o644, lambda path: ['', path])):
+def test_with_no_interpreter_path_nothing_is_the_pip_command(tmp_path, monkeypatch, interpreter):
+    # sys.executable is empty where Python cannot tell its own path (`env -i python3 FILE`, measured on 3.6, 3.11 and 3.14):
+    # a '#!' line alone is no pip command, an executable file included. Running it alone would leave its own #! line the
+    # only thing that says what runs it, and the install no longer reads that line (a #! naming a missing interpreter
+    # failed at every start)
+    for mode in (0o755, 0o644):
         command = tmp_path / ('firewatcher-%o' % mode)
         command.write_text('#!\nimport firewatcher\n')
         command.chmod(mode)
         started_as(monkeypatch, [str(command)], interpreter)
         monkeypatch.setattr(fw.sys, 'executable', interpreter)
-        assert fw.resolve_command() == expected(str(command)), mode
+        assert fw.resolve_command() == ['', str(command)], mode
 
 
 @pytest.fixture(scope='module')
@@ -262,8 +265,8 @@ def test_the_unit_the_real_command_prints_runs_what_the_install_ran(tmp_path, ve
     python, command, module = venv
     line = '#!%s3\n' % python
     if how in ('pip command', 'pip command by its #! interpreter') and (len(line) > 127 or any(c.isspace() for c in python)):
-        # the kernel cannot run this #! line (it splits at a space, and reads 127 bytes of it at most), so the unit names the
-        # interpreter and the file (the tests above) and these rows have no command to run by itself
+        # pip and uv write their #!/bin/sh form here (a space, or a line over 127 bytes), so the unit names the interpreter
+        # and the file (the tests above) and these rows have no command to run by itself
         pytest.skip('the temp path (%s) is too long or holds whitespace for a #! line' % python)
     bin_dir = tmp_path / 'bin'
     bin_dir.mkdir()
@@ -326,25 +329,19 @@ def test_a_copy_installs_through_the_installs_interpreter_whatever_its_mode_and_
     assert [call[0] for call in calls] == ['daemon-reload', 'enable']
 
 
-def test_with_no_interpreter_path_an_executable_copy_installs_as_the_file_alone(tmp_path, monkeypatch, capsys):
-    # 1.77 installed an executable file whatever sys.executable said, and it runs through its own #! line
-    copy = a_copy(tmp_path / 'firewatch')
-    started_as(monkeypatch, [str(copy), '--install-service'], '')
-    unit_dir = tmp_path / 'system'
-    calls = []
-    args = parse_cli(['--install-service', '-o', str(tmp_path / 'captures'), P])
-    assert fw.install_service(args, systemd_available=True, unit_dir=str(unit_dir), systemctl=systemctl_recorder(calls)) == 0
-    no_warning(capsys)
-    assert exec_start_words((unit_dir / 'firewatcher.service').read_text()) == [str(copy), '--config', fw.DEFAULT_CONFIG_PATH]
-    assert [call[0] for call in calls] == ['daemon-reload', 'enable']
-
-
-def test_an_interpreter_whose_path_is_not_known_refuses_the_install_of_a_file_that_is_not_executable(
-        tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize('mode, first_line', [
+    (0o644, None),
+    (0o755, None),
+    # what `env -i python3 FILE` does to a copy that says #!/usr/bin/env python3 where no python3 is found: with the file
+    # alone in the unit it would fail at every start (1.77 refused it by reading the #! line)
+    (0o755, b'#!/usr/bin/env fw-no-such-interpreter\n'),
+], ids=['not-executable', 'executable', 'executable-with-a-missing-interpreter'])
+def test_an_interpreter_whose_path_is_not_known_refuses_the_install_of_any_copy(
+        tmp_path, monkeypatch, capsys, mode, first_line):
     # (the folder's name has a space, which the hint's command line quotes)
     folder = tmp_path / 'a dir'
     folder.mkdir()
-    copy = a_copy(folder / 'firewatch', 0o644)
+    copy = a_copy(folder / 'firewatch', mode, first_line)
     started_as(monkeypatch, [str(copy), '--install-service'], '')
     unit_dir = tmp_path / 'system'
     calls = []
@@ -686,7 +683,8 @@ def over_a_174_unit(tmp_path, mode=0o640, form='1.74'):
 
 
 # what the line says of a unit that is put back: what its command line holds, the config it runs, and what it lacks
-PUT_BACK = "(no flags on its ExecStart: it runs the config it names, without this run's unit settings)"
+PUT_BACK = ("(its ExecStart has no flag but --config, so it runs the config it names and any pattern path it gives, without "
+            "this run's unit settings)")
 
 
 @pytest.mark.parametrize('form', ['1.74', '1.78'])
@@ -899,7 +897,8 @@ def test_a_put_back_that_is_refused_says_so_and_what_to_run(tmp_path, capsys, mo
     # 1.78: the interpreter and the file it runs, one word that is no flag
     'ExecStart=/usr/local/bin/python3.11 /usr/local/bin/firewatcher --config /etc/firewatcher/firewatcher.conf',
     'ExecStart=/usr/bin/python3 "/opt/a dir/fire$$watch%%1" --config /etc/fw.conf',
-    # a pattern folder there, as a hand-written unit may have it: no setting, no secret
+    # a pattern folder there, as a hand-written unit may have it: the patterns setting (it replaces the config's), but a path
+    # holds no secret, so the rule puts such a unit back as it was
     'ExecStart=/usr/bin/firewatcher /etc/firewatcher/patterns.d --config /etc/fw.conf',
 ], ids=['bare', 'quoted', 'dollar', 'commented-out', 'as-1.74-wrote-it', 'interpreter-and-file', 'quoted-file',
         'a-word-before'])

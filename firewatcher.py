@@ -2126,7 +2126,8 @@ class ContextBuffer(object):
 	block goes first; the newest block (or open block) always stays. Each line has a sequence number (lines read so far; at a
 	restart, the lines read back that the buffer keeps, numbered from 1), so a capture can leave out what an earlier capture
 	already holds, and keeps the reader's answer to whether it is firewatcher's own, so a capture marks it by the judgement
-	that decided it. A text source's answer is always False: its lines are marked by the text rule (the pattern's match).
+	that decided it. A text source's answer is always False: its lines are marked by the text rule (the matcher's find: the
+	pattern's match, which also skips firewatcher's own text lines).
 	"""
 
 	def __init__(self, max_age, max_bytes):
@@ -2925,16 +2926,14 @@ _SHEBANG_LINE_MAX = 127
 
 
 def _runs_itself(path):
-	"""Whether the unit runs path alone: an executable file that systemd can exec as it is. With this process's interpreter
-	path known, that is a file whose first line is exactly #! and that path, the form pip and uv write for the firewatcher
-	command, where the kernel can read that line (no space, tab or newline in the path, which the kernel splits a #! line
-	at, and the whole line within _SHEBANG_LINE_MAX bytes): then it is the same exec as the interpreter given the file, and
-	the process keeps the file's name (ps, pgrep -x, journald's _COMM). With it not known (sys.executable is empty), any
-	executable file: there is no interpreter to put before it, and 1.77 ran it through its own #! line."""
-	if not (os.path.isfile(path) and os.access(path, os.X_OK)):
+	"""Whether the unit runs path alone: an executable file whose first line is exactly #! and this process's interpreter,
+	the form pip and uv write for the firewatcher command, where the kernel can read that line (no space, tab or newline in
+	the path, which the kernel splits a #! line at, and the whole line within _SHEBANG_LINE_MAX bytes): then it is the same
+	exec as the interpreter given the file, and the process keeps the file's name (ps, pgrep -x, journald's _COMM). With the
+	interpreter's path not known (sys.executable is empty; `env -i python3 FILE` does it) nothing is, and the install
+	refuses (_command_problem): the file's own #! line would be the only thing that says what runs it, unread."""
+	if not sys.executable or not (os.path.isfile(path) and os.access(path, os.X_OK)):
 		return False
-	if not sys.executable:
-		return True
 	first = b'#!' + os.fsencode(sys.executable) + b'\n'
 	if len(first) > _SHEBANG_LINE_MAX or any(char in first[2:-1] for char in b' \t\n'):
 		return False
@@ -2950,7 +2949,7 @@ def resolve_command():
 	runs the pip command where the file it links to does not) and the file this process was started as (a copy under any
 	name, the module file of python3 -m firewatcher), so the service runs the code and the Python whose checks the install
 	ran, whatever the file's mode and #! line. The pip or uv command (_runs_itself) is the program alone: the same exec,
-	under its own name; so is an executable file when the interpreter's path is not known."""
+	under its own name."""
 	started = os.path.abspath(sys.argv[0] if sys.argv else '')
 	if _runs_itself(started):
 		return [started]
@@ -3140,8 +3139,7 @@ def _render_install(args, raw=None, command=None):
 
 def _command_problem(command):
 	"""Why the unit's command (resolve_command's words) could not run (it would fail at every start), or None: the file
-	this process was started as is not one (python3 -c), or the interpreter's path is not known (sys.executable is empty)
-	and the file is not an executable one, which resolve_command would have run alone."""
+	this process was started as is not one (python3 -c), or the interpreter's path is not known."""
 	started = command[-1]
 	if not os.path.isfile(started):
 		return (f"the unit would run {started}, which is not a file (start the install from the file the service is to "
@@ -3214,9 +3212,9 @@ def install_service(args, systemd_available=None, unit_dir=None, systemctl=None,
 		print(f"Warning: cannot make the output folder {resolved.output_folder}: {exc.strerror or exc}; each capture tries "
 			  f"again", file=sys.stderr)
 	# Each file is written whole (a new config by an exclusive create, the others by a rename) and is valid by itself (the
-	# config was read back, the unit names only the config), and the same command, run again, writes the same two files
-	# and runs the same steps: so a step that fails leaves what is written, and its line says what is there and what to
-	# run. The one file put back is the old unit of a service that was running, where its ExecStart has no flags, after
+	# config was read back, the unit's command line holds no setting), and the same command, run again, writes the same two
+	# files and runs the same steps: so a step that fails leaves what is written, and its line says what is there and what to
+	# run. The one file put back is the old unit of a service that was running, where its ExecStart has no flag but --config, after
 	# enable --now, or a restart and its start, failed over it (put_back below).
 	try:
 		if old_config is None:
@@ -3276,13 +3274,13 @@ def install_service(args, systemd_available=None, unit_dir=None, systemctl=None,
 
 	def put_back():
 		"""After enable --now, or a restart and its start, failed over a service that was running: the unit this run replaced,
-		back by the same rename and reloaded, where its ExecStart has no flags (_names_only_config). A crash then starts the service with that
-		unit, as 1.74 brought it back, and with what its own config path holds (another path's settings where this install
-		changed --config, as 1.74 did), without the unit settings this run added (a RequiresMountsFor=) until the same
-		command is run again. A service that was not running gains nothing from it: enable made the link, and a boot would
-		start the old unit with the new config and without those settings. A unit with settings on its ExecStart, as 1.73 and
-		earlier wrote it, is not put back: they would be readable by every local user again. (the failure line's words for
-		the files, whether the old unit is back, whether systemd loaded it)"""
+		back by the same rename and reloaded, where its ExecStart has no flag but --config (_names_only_config). A crash then
+		starts the service with that unit, as 1.74 brought it back, and with what its own config path holds (another path's
+		settings where this install changed --config, as 1.74 did), without the unit settings this run added (a
+		RequiresMountsFor=) until the same command is run again. A service that was not running gains nothing from it: enable
+		made the link, and a boot would start the old unit with the new config and without those settings. A unit with
+		settings on its ExecStart, as 1.73 and earlier wrote it, is not put back: they would be readable by every local user
+		again. (the failure line's words for the files, whether the old unit is back, whether systemd loaded it)"""
 		if not (wrote and existed and was_active):
 			return written, False, False
 		if old_unit is None or not _names_only_config(old_unit):
@@ -3292,8 +3290,8 @@ def install_service(args, systemd_available=None, unit_dir=None, systemctl=None,
 			replace_file(unit_path, old_unit)
 		except OSError as exc:
 			return f"{written} (the old unit cannot be put back: {exc})", False, False
-		back = (f"{config_path} is written, {unit_path} is put back as it was (no flags on its ExecStart: it runs the config it "
-				f"names, without this run's unit settings)")
+		back = (f"{config_path} is written, {unit_path} is put back as it was (its ExecStart has no flag but --config, so it "
+				f"runs the config it names and any pattern path it gives, without this run's unit settings)")
 		reload = step('daemon-reload')
 		if reload:
 			return f"{back} but not loaded (systemctl daemon-reload exited {reload})", True, False
@@ -3423,7 +3421,7 @@ def build_parser():
 	svc.add_argument('--uninstall-service', action='store_true', help='Disable and remove the systemd unit. Warns and exits if systemd is not available.')
 	parser.add_argument('--unit-name', type=str, default=DEFAULT_UNIT_NAME, help='systemd unit name (default: firewatcher).')
 	parser.add_argument('--requires-mounts-for', action='append', default=[], metavar='PATH', help='Add RequiresMountsFor= to the unit (repeatable). Use when -o is on NFS or another remote filesystem. The path is made absolute and normalized (symlinks are not followed), with any whitespace at either end dropped; one with a newline inside it or not in UTF-8 is refused.')
-	parser.add_argument('--no-enable', action='store_true', help='With --install-service, write the settings into the config and the unit (whose command line holds no settings), and daemon-reload, but do not enable, start or restart it. A pattern file, or the file the unit runs, that is not there yet is then a warning, not a refusal.')
+	parser.add_argument('--no-enable', action='store_true', help='With --install-service, write the settings into the config and the unit (whose ExecStart has no flag but --config), and daemon-reload, but do not enable, start or restart it. A pattern file, or the file the unit runs, that is not there yet is then a warning, not a refusal.')
 
 	parser.add_argument('--config', default=None, help='INI config file. Default: /etc/firewatcher/firewatcher.conf when that file exists. An explicit path must exist. CLI flags override the file.')
 	llm = parser.add_mutually_exclusive_group()
