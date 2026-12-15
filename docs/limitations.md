@@ -30,8 +30,9 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
     An earlier run tagged `python3` (1.76 the same), or a copy's earlier run whose interpreter's path is neither (a run
     before the one that saved the position, or a position file 1.77 wrote, across an upgrade or a change of Python; 1.76
     took it by its name), is another program's, so its startup line and its `Matched line:` echo are read again by a
-    start from a position before them (after a hard kill, a stop within the journal's delivery delay, or a journal that
-    lost the saved entry) and open one more capture. The context read back from before the saved
+    start that reads from before them (a first start, with no position file, which reads the last `--tail-lines` entries,
+    where R2 cannot judge entries from before this process started; after a hard kill, a stop within the journal's
+    delivery delay, or a journal that lost the saved entry) and open one more capture. The context read back from before the saved
     entry is judged the same
     way, so a capture that a later match opens can also mark such a line `->` where it falls within `--capture-time`
     before that entry. The executable test holds only where journald recorded the executable: an earlier run of a copy
@@ -66,6 +67,42 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Approved: chief's decision C763, 2026-12-14 (not the user's words; the user may reverse it): option (A), a known limitation
   with the README line to set `SyslogIdentifier=firewatcher`. Undo: "read every journal source through journalctl's export
   format".
+- Widened: chief's decision C808, 2026-12-15 (not the user's words; the user may reverse it): option (A), a first start
+  among the starts that read an earlier run's lines back (1.77 and 1.78 the same). Undo: "leave a first start's read-back
+  of an earlier run's lines an open finding".
+
+### firewatcher's own lines written to the journal by another process are read back unless tagged
+- Kind: known limitation
+- What the operator sees: a firewatcher whose output another process writes to the journal, such as docker's journald
+  log driver (which tags a container's lines with the container id by default) or, on systemd 219, a stream connected
+  outside its container (journald credits the stream's process), reads its own `Monitoring ... for patterns: ...` line
+  back as an incident when a pattern occurs in it, unless the tag is `firewatcher` (`--log-opt tag=firewatcher`). So
+  does a wrapper of another process name that logs within about a second before it execs firewatcher (`sh -c 'echo ...;
+  exec python3 firewatcher.py'`): journald's cached name and command line are on firewatcher's first entries (measured
+  on 239 and 257), unless the unit sets `SyslogIdentifier=firewatcher`. 1.76 to 1.78 the same.
+- Why: the entry is that other process's (its PID, process name and command line), so no field tells firewatcher's text
+  from that process's own; the tag (R1) is the one the operator sets.
+- Revisit when: an operator reports it with a runtime that cannot set the tag.
+- Approved: chief's decision C806, 2026-12-15 (not the user's words; the user may reverse it): option (A), a known
+  limitation with the README line naming `--log-opt tag=firewatcher`. Undo: "leave firewatcher's lines written by another
+  process an open finding".
+
+### In a PID namespace, the PID decides where command lines cannot be compared, and in the first second
+- Kind: known limitation
+- What the operator sees: a firewatcher in a container with its own PID namespace that reads the host's journal takes
+  a host process with its PID number, process name and boot for itself, so that process's lines that hold a pattern
+  are missed, where the two command lines cannot be compared: the entry has no `_CMDLINE` (a writer that exited right
+  after writing; an empty one counts as none), or firewatcher's own command line holds a byte that is not printable
+  ASCII (`--llm-notes "café"`, a non-ASCII path) or is cut short. The same for every entry journald received from such a
+  process in firewatcher's first second (its own lines there are still told by the command line first). Outside such a
+  container nothing changes from 1.78, and 1.78 took such a process for itself everywhere in it.
+- Why: an absent field is no evidence, so the PID is the only test left there; journald renders bytes that are not
+  printable differently by version (219 blanks them), so comparing them needs a rendering rule per version; and in the
+  first second journald can still show the command line of the program that exec'd firewatcher, so a matching PID must
+  count then.
+- Revisit when: an operator reports it, or the design check of R2's command-line test planned for 1.80 changes the rule.
+- Approved: chief's decision C807, 2026-12-15 (not the user's words; the user may reverse it): option (A), a known
+  limitation. Undo: "add a rendering rule for non-ASCII command lines per journald version".
 
 ### On systemd 229 and older, some mount paths are written wrong
 - Kind: known limitation
