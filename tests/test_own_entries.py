@@ -207,8 +207,8 @@ def test_r2_compares_the_command_line_in_place_of_the_pid(entry, own):
     assert judge()(fields(**entry)) is own
 
 
-# The arguments of one writer and the _CMDLINE journald stored for it (the 1.79 measurement, 2026-12-15, on systemd 257
-# and 219; 243 to 248, from their sources, drop the trailing spaces 219 keeps)
+# The arguments of one writer and the _CMDLINE journald stored for it (the 1.79 measurement, 2026-12-15, on systemd 257,
+# 219 and 247: 243 to 248 drop the trailing spaces 219 keeps)
 ODD = ['/usr/bin/python3', '/opt/w.py', 'a b', '', 'x$y"z\\w', '*.txt', "it's", '(p)|q;r!', 'tail ']
 TRAILING = ['/usr/bin/python3', '/opt/w.py', 'trailing', '', '']
 
@@ -219,7 +219,7 @@ TRAILING = ['/usr/bin/python3', '/opt/w.py', 'trailing', '', '']
     (ODD, '/usr/bin/python3 /opt/w.py a b  x$y"z\\w *.txt it\'s (p)|q;r! tail'),
     (TRAILING, '/usr/bin/python3 /opt/w.py trailing'),
     (TRAILING, '/usr/bin/python3 /opt/w.py trailing  '),
-], ids=['257', '219', '243', 'trailing empty 257', 'trailing empty 219'])
+], ids=['257', '219', '247', 'trailing empty 257', 'trailing empty 219'])
 def test_r2_reads_the_command_line_as_each_journald_shows_it(args, shown):
     this = judge(cmdline=''.join(arg + '\0' for arg in args))
     assert this(fields(**dict(SAME, _PID='77', _CMDLINE=shown))) is True

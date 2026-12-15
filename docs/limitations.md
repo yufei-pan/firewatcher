@@ -37,20 +37,20 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
     killed before journald read it has its echo read back. In a container with its own PID namespace, journald records
     the host's PID, not the one this process sees, so the PID test does not hold there; from 1.79 the command line
     test does, where the entry has one and this process's command line is printable ASCII (the executable test there is
-    not measured). A service's children carry their own `_PID` on systemd 257 (the 1.77 design
-    check, 2026-12-14, on journald 257: parent and child on one stream got different `_PID`), so a child's error line
-    that holds a pattern is matched (1.76 took it as the copy's own under the copy's name); before 257 a child's output
-    may carry the service's `_PID` (on 219 it does, with the service's process name and command line: measured
-    2026-12-15), and then R2 takes it as its own, and an interpreter-tagged unit does not match it (1.76 matched it).
-    Reinstalling with `--install-service` tags the lines the new unit writes; older lines keep their tag: one tagged `python3` is another program's to a later start that
-    reads back over it, and one tagged with the copy's name is firewatcher's own where journald recorded this process's
-    executable or the saved one, as above.
+    not measured). A service's children carry their own `_PID` on systemd 257 (the 1.77 design check, 2026-12-14, on
+    journald 257: parent and child on one stream got different `_PID`) and 247 (measured 2026-12-15), so a child's
+    error line that holds a pattern is matched (1.76 took it as the copy's own under the copy's name); on 219 a child's
+    output on the service's stream carries the service's `_PID`, process name and command line (measured 2026-12-15;
+    the versions between 219 and 247 are not measured), and then R2 takes it as its own, and an interpreter-tagged unit
+    does not match it (1.76 matched it). Reinstalling with `--install-service` tags the lines the new unit writes; older lines keep their tag: one tagged `python3` is
+    another program's to a later start that reads back over it, and one tagged with the copy's name is firewatcher's own
+    where journald recorded this process's executable or the saved one, as above.
 - Why: a line of text has no boot id, process name or executable beside its PID, and on a central syslog file
   identical nodes share boot-time PIDs, so a PID rule there would hide one node's lines on every node. On the journal,
   an earlier run's lines and a child's are told only by the tag, by a copy's name with its executable, or (a child's,
-  before 257) by this process's command line or PID, process name and boot id. The entry's `_SYSTEMD_UNIT` would tell a unit's own too,
-  but it names the whole unit and would hide every other program that shares it (cron's jobs run in one unit); the code
-  does not read it.
+  on 219) by R2, this process's boot id, process name and command line or PID. The entry's `_SYSTEMD_UNIT` would tell a
+  unit's own too, but it names the whole unit and would hide every other program that shares it (cron's jobs run in one
+  unit); the code does not read it.
 - Revisit when: an operator hits it, or reading every journal source through `journalctl -o export` is wanted (it would end
   the journal cases and leave a log file with the name rule).
 - Noted: 2026-12-14, the 1.77 design check and build (1.76's three cases: the path text is gone everywhere, the name

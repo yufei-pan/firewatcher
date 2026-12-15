@@ -2945,8 +2945,8 @@ def _plain_cmdline(shown):
 	"""A command line as journald shows it (_CMDLINE), or the arguments joined with spaces, with what journald versions
 	add taken out: 249 and later put an argument that holds a space, a shell character or nothing in double quotes, with a
 	backslash before "\\`$; 219 to 248 join the arguments as they are, 219 keeping trailing spaces, 243 to 248 dropping them
-	(from the systemd sources; 219 and 257 measured 2026-12-15). For printable ASCII the result is the same on all of them;
-	other bytes differ (219 shows each as a space, later versions escape a control character)."""
+	(from the systemd sources; 219, 247 and 257 measured 2026-12-15). For printable ASCII the result is the same on all of
+	them; other bytes differ (219 shows each as a space, 257 escapes a control character that 247 keeps)."""
 	return shown.replace(b'"', b'').replace(b'\\', b'').rstrip(b' ')
 
 
