@@ -336,9 +336,10 @@ def test_the_command_line_tells_a_process_with_its_pid_number_from_its_own_entri
         host = {'SYSLOG_IDENTIFIER': 'python3', '_COMM': comm, '_PID': str(proc.pid + 7)}
         other = {'SYSLOG_IDENTIFIER': 'python3', '_COMM': comm, '_PID': str(proc.pid),
                  '_CMDLINE': '/usr/bin/python3 /usr/local/bin/other'}
-        # the PID alone tells in the process's first second (journald looks at a process again once a second, and can show
-        # the command line of the program that exec'd it until then: test_own_entries.py): the host process's entries are
-        # received after it, the process's own before
+        # in the process's first second a matching PID counts whatever the command line (journald looks at a process again
+        # once a second, and can show the command line of the program that exec'd it until then: test_own_entries.py), so
+        # the host process's entries, under this PID, are received after that second; the process's own, under the host's
+        # number, fall inside it and are told by the command line (the first-second clause itself: test_own_entries.py)
         entries = [
             ("Monitoring ['journalctl'] for patterns: HIT as 257 shows it", dict(host, _CMDLINE=shown_by_257(args))),
             ("Monitoring ['journalctl'] for patterns: HIT as 219 shows it", dict(host, _CMDLINE=' '.join(args))),

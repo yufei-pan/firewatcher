@@ -30,20 +30,20 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
     An earlier run tagged `python3` (1.76 the same), or a copy's earlier run whose interpreter's path is neither (a run
     before the one that saved the position, or a position file 1.77 wrote, across an upgrade or a change of Python; 1.76
     took it by its name), is another program's, so its startup line and its `Matched line:` echo are read again by a
-    start that reads from before them (a first start, with no position file, which reads the last `--tail-lines` entries,
-    and R2 cannot judge entries from before this process started; after a hard kill, a stop within the journal's delivery
-    delay, or a journal that lost the saved entry) and open one more capture. The context read back from before the saved
+    start from a position before them (after a hard kill, a stop within the journal's delivery delay, or a journal that
+    lost the saved entry) and open one more capture. The context read back from before the saved
     entry is judged the same
     way, so a capture that a later match opens can also mark such a line `->` where it falls within `--capture-time`
     before that entry. The executable test holds only where journald recorded the executable: an earlier run of a copy
     killed before journald read it has its echo read back. In a container with its own PID namespace, journald records
     the host's PID, not the one this process sees, so the PID test does not hold there; from 1.79 the command line
     test does, where the entry has one (an empty one counts as none) and this process's command line is printable ASCII
-    and ended by its NUL (a command line cut short is not): where the two cannot be compared, the PID decides, as in 1.78
-    (the executable test there is not measured). The PID also counts in this process's first second: journald looks at a
-    process again only once a second, so a wrapper on the same interpreter that logs and then execs firewatcher leaves its
-    own command line on firewatcher's first entries (measured on 239 to 257, not on 219), which the PID still tells, as in
-    1.78. A service's children
+    and ended by its NUL (a command line cut short is not): where the two cannot be compared, its own lines there are
+    another program's, as in 1.78 (the executable test there is not measured). The PID also counts in this process's
+    first second: journald looks at a process again only once a second, so a wrapper on the same interpreter that logs
+    and then execs firewatcher leaves its own command line on firewatcher's first entries (measured on 239 to 257, not on
+    219), which the PID tells outside a PID namespace; inside one, such a line is another program's, as in 1.78. A
+    service's children
     carry their own `_PID` on systemd 257 (the 1.77 design check, 2026-12-14, on journald 257: parent and child on one
     stream got different `_PID`) and 247 (measured 2026-12-15), so a child's error line that holds a pattern is matched
     (1.76 took it as the copy's own under the copy's name); on 219 a child's output on the service's stream carries the
