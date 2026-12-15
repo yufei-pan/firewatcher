@@ -611,6 +611,180 @@ def test_a_loaded_copy_is_pinned_as_the_module_is(tmp_path, monkeypatch):
     assert loaded_as(tmp_path, monkeypatch, ['/opt/site/firewatch'])._journald_numbers_as_here() is True
 
 
+# --- its own journal stream, opened under its identifier where its output is journald's stream (1.81) ---
+
+# the seven lines a stream begins with (sd_journal_stream_fd(3)): the identifier, no unit, priority 30 (daemon.info),
+# level prefixes read, nothing forwarded to syslog, kmsg or the console
+HEADER = b'firewatcher\n\n30\n1\n0\n0\n0\n'
+
+
+@pytest.fixture
+def fake_journald(stdout_path):
+    """A socket listening at JOURNALD_STDOUT, as journald's: the test accepts each connection made to it."""
+    listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    listener.bind(stdout_path)
+    listener.listen(4)  # the given stream and firewatcher's own, and room for a wrong extra one to be seen
+    yield listener
+    listener.close()
+
+
+def connected(listener):
+    """(client, server): this process connected to listener, as systemd connects a unit's output before it starts it."""
+    client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    client.connect(listener.getsockname())
+    server = listener.accept()[0]
+    return client, server
+
+
+def next_connection(listener):
+    """The server end of the next connection made to listener, or None where none was made."""
+    listener.settimeout(0)
+    try:
+        return listener.accept()[0]
+    except (BlockingIOError, socket.timeout):
+        return None
+    finally:
+        listener.settimeout(None)
+
+
+def received(sock, size):
+    """What sock received, up to size bytes, waiting at most 10 s for them (far past a loaded machine's delivery)."""
+    sock.settimeout(10)
+    data = b''
+    try:
+        while len(data) < size:
+            more = sock.recv(size - len(data))
+            if not more:
+                break
+            data += more
+    except socket.timeout:
+        pass
+    return data
+
+
+def nothing_waiting(sock):
+    sock.settimeout(0)
+    try:
+        return sock.recv(1) == b''
+    except BlockingIOError:
+        return True
+
+
+@pytest.mark.parametrize('on', ['stdout', 'stderr', 'both'])
+def test_where_its_output_is_journalds_stream_a_stream_of_its_own_takes_its_place(fake_journald, a_pipe, capsys, on):
+    # a unit's output (fd 1 and fd 2 on one stream, as systemd gives it, or either alone): one new stream to journald,
+    # opened under firewatcher's identifier, is put on the fds that were journald's, and everything printed there after,
+    # this process's and a child's (which inherits the fd: journalctl's errors, tar's), goes on it; the stream the unit was
+    # given gets nothing more, and a pipe on the other fd stays as it is
+    client, given = connected(fake_journald)
+    fds = (1, 2) if on == 'both' else (1,) if on == 'stdout' else (2,)
+    out = client.fileno() if 1 in fds else a_pipe
+    err = client.fileno() if 2 in fds else a_pipe
+    try:
+        with standard_fds(out, err):
+            before = identity(1), identity(2)
+            fw._tag_own_output()
+            after = identity(1), identity(2)
+            for fd in fds:
+                os.write(fd, b'printed on fd %d\n' % fd)
+                subprocess.run(['sh', '-c', 'echo from a child on fd %d >&%d' % (fd, fd)], check=True)
+        own = next_connection(fake_journald)
+        assert own is not None
+        try:
+            expected = HEADER + b''.join(b'printed on fd %d\nfrom a child on fd %d\n' % (fd, fd) for fd in fds)
+            assert received(own, len(expected)) == expected
+            # and no more: fd 1 and fd 2 are back as they were, so the stream has ended
+            assert nothing_waiting(own)
+            assert next_connection(fake_journald) is None
+        finally:
+            own.close()
+        for fd in (1, 2):
+            assert (after[fd - 1] != before[fd - 1]) is (fd in fds)
+        if on == 'both':
+            assert after[0] == after[1]
+        assert nothing_waiting(given)
+    finally:
+        client.close()
+        given.close()
+    assert capsys.readouterr().err == ''
+
+
+@pytest.mark.parametrize('kind', ['pipes', 'closed', 'an unnamed stream', 'a stream of another service'])
+def test_any_other_output_stays_as_it_is(fake_journald, stdout_path, a_pipe, capsys, kind):
+    # run by hand or from a container's runtime (a pipe, a terminal), closed, or a socket that is not journald's stream:
+    # nothing is opened, nothing said, and fd 1 and fd 2 are the same files after as before
+    keep = []
+    if kind == 'pipes':
+        out = err = a_pipe
+    elif kind == 'closed':
+        out = err = None
+    elif kind == 'an unnamed stream':
+        keep = list(socket.socketpair())
+        out = err = keep[0].fileno()
+    else:
+        keep = list(another_stream(stdout_path + '-other'))
+        out = err = keep[1].fileno()
+    try:
+        with standard_fds(out, err):
+            before = identity(1), identity(2)
+            fw._tag_own_output()
+            assert (identity(1), identity(2)) == before
+    finally:
+        for sock in keep:
+            sock.close()
+    assert next_connection(fake_journald) is None
+    assert capsys.readouterr().err == ''
+
+
+class _NoUnixSockets(socket.socket):
+    """A new AF_UNIX socket refused, as a unit's RestrictAddressFamilies= refuses it; an existing fd taken as before."""
+
+    def __init__(self, family=socket.AF_INET, type=socket.SOCK_STREAM, proto=0, fileno=None):
+        if fileno is None and family == socket.AF_UNIX:
+            raise OSError(errno.EAFNOSUPPORT, 'Address family not supported by protocol')
+        super().__init__(family, type, proto, fileno)
+
+
+@pytest.mark.parametrize('why', ['hidden', 'refused', 'no AF_UNIX'])
+def test_where_its_own_stream_cannot_be_opened_the_output_stays_and_one_line_says_so(fake_journald, stdout_path, capsys,
+                                                                                    monkeypatch, why):
+    # a unit that hides journald's folder (InaccessiblePaths=, TemporaryFileSystem=: the path is not there), a socket no one
+    # listens at, or a unit that allows no AF_UNIX socket (RestrictAddressFamilies=): fd 1 and fd 2 stay the stream the unit
+    # was given, which gets nothing from the attempt, and one line on stderr says why and names the tag, in words that
+    # hold whether or not the unit already sets it
+    client, given = connected(fake_journald)
+    try:
+        if why == 'hidden':
+            os.unlink(stdout_path)
+        elif why == 'refused':
+            fake_journald.close()
+        else:
+            monkeypatch.setattr(fw.socket, 'socket', _NoUnixSockets)
+        with standard_fds(client.fileno(), client.fileno()):
+            before = identity(1), identity(2)
+            fw._tag_own_output()
+            assert (identity(1), identity(2)) == before
+        assert nothing_waiting(given)
+    finally:
+        client.close()
+        given.close()
+    err = capsys.readouterr().err
+    assert err.count('\n') == 1 and err.startswith('firewatcher-self cannot open a journal stream of its own (')
+    assert "its lines keep the unit's tag (SyslogIdentifier=firewatcher in the unit tags them firewatcher)" in err
+
+
+def test_main_opens_its_stream_before_anything_else(monkeypatch):
+    # first in main, before the options are read, so that every line of the run carries the identifier: --version's and
+    # a refused option's included
+    calls = []
+    real_parser = fw.build_parser
+    monkeypatch.setattr(fw, '_tag_own_output', lambda: calls.append('stream'))
+    monkeypatch.setattr(fw, 'build_parser', lambda: calls.append('options') or real_parser())
+    with pytest.raises(SystemExit):
+        fw.main(['--version'])
+    assert calls == ['stream', 'options']
+
+
 # --- the reader ---
 
 def export(offset, text, **values):

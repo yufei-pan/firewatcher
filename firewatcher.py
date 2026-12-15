@@ -31,7 +31,7 @@ import syslog
 import threading
 import zlib
 
-version = '1.80'
+version = '1.81'
 __version__ = version
 
 DEFAULT_OUTPUT_FOLDER = '/var/log/captured_messages/'
@@ -60,9 +60,14 @@ MAX_READ_ERRORS = 100
 JOURNALD_SOCKET = '/run/systemd/journal/socket'
 JOURNAL_DIRS = ('/var/log/journal', '/run/log/journal')
 # journald's stream socket (what a service's output is written to): when this process's stdout or stderr is connected to it,
-# its peer credentials tell at start whether journald gives processes the PID numbers this process sees
-# (_journald_numbers_as_here).
+# firewatcher puts a stream of its own, opened under its identifier, in that place (_tag_own_output), and the peer
+# credentials tell at start whether journald gives processes the PID numbers this process sees (_journald_numbers_as_here).
 JOURNALD_STDOUT = '/run/systemd/journal/stdout'
+# What journald reads at the start of a stream, the seven lines sd_journal_stream_fd(3) sends: the identifier; no unit
+# (journald takes it from the process's cgroup); priority 30, daemon.info, with a <N> prefix of a line read as its level
+# (a unit's defaults, so the stored PRIORITY and SYSLOG_FACILITY are a unit's); nothing forwarded to syslog, kmsg or the
+# console. Read alike by journald 219, 239 and 257 (measured 2026-12-15).
+_OWN_STREAM_HEADER = b'firewatcher\n\n30\n1\n0\n0\n0\n'
 # Where firewatcher remembers how far it read the journal, so a restart resumes there.
 DEFAULT_POSITION_FILE = '/var/lib/firewatcher/journal.position'
 # At start, the most seconds of journal read back: lines logged while firewatcher was stopped, and context.
@@ -2988,6 +2993,36 @@ def _journald_numbers_as_here():
 		return True
 
 
+def _tag_own_output():
+	"""Where fd 1 or fd 2 is journald's stream (a unit's output by default, systemd-cat's), put a stream of this process's
+	own in its place, opened under the identifier firewatcher, as SyslogIdentifier=firewatcher in a unit tags it: what
+	firewatcher and the children it starts print then reaches the journal under that name (R1), in this run and to every
+	later one, whatever started it. Any other output (a terminal, a pipe, a file, a closed fd, a unit's LogNamespace=
+	stream, whose journal is not read here) stays as it is. Where the stream cannot be opened (a unit that hides journald's
+	socket or allows no AF_UNIX socket), the output stays as it is too, and one line on stderr says so. Called first in
+	main(), before anything is printed."""
+	streams = []
+	for fd in (1, 2):
+		try:
+			with socket.fromfd(fd, socket.AF_UNIX, socket.SOCK_STREAM) as given:
+				if given.getpeername() == JOURNALD_STDOUT:
+					streams.append(fd)
+		except OSError:
+			# not a socket (ENOTSOCK), or closed (EBADF)
+			pass
+	if not streams:
+		return
+	try:
+		with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as own:
+			own.connect(JOURNALD_STDOUT)
+			own.sendall(_OWN_STREAM_HEADER)
+			for fd in streams:
+				os.dup2(own.fileno(), fd)
+	except OSError as exc:
+		print(f"{SELF_MARKER} cannot open a journal stream of its own ({exc}): its lines keep the unit's tag "
+			  "(SyslogIdentifier=firewatcher in the unit tags them firewatcher)", file=sys.stderr)
+
+
 def _runs_itself(path):
 	"""Whether the unit runs path alone: an executable file whose first line is exactly #! and this process's interpreter,
 	the form pip and uv write for the firewatcher command, where the kernel can read that line (no space, tab or newline in
@@ -4247,6 +4282,8 @@ def _stops_wake_reads():
 
 
 def main(argv=None):
+	# Before anything is printed, so that every line of the run carries the identifier.
+	_tag_own_output()
 	parser = build_parser()
 	args = parser.parse_args(argv)
 	if args.uninstall_service:
