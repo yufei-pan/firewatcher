@@ -2963,23 +2963,20 @@ _output_untagged = True
 
 
 def _own_service():
-	"""The unit systemd runs this process as, for its stream's header, as systemd's cg_path_get_unit reads it from the path
-	of its systemd cgroup (the name=systemd line of cgroup v1, the 0:: line of v2): the first part after the .slice parts,
-	with one leading _ dropped (cg_unescape: cg_escape puts one before a name like _watch.service), where that ends in
-	.service, else b''. So a cgroup the service made below its own (Delegate=) or a nested other.service still names the
-	service. journald takes a stream's unit from root only, and only where it cannot read the process's own cgroup: on
-	219, for the lines it reads after the process is gone, which carried no unit without it (239 and later keep what they
-	read while it ran)."""
+	"""The unit systemd runs this process as, for its stream's header, the way the systemd that runs it names it: the last
+	part of the path of its systemd cgroup (the name=systemd line of cgroup v1, the 0:: line of v2) that ends in .service,
+	with one leading _ dropped (cg_unescape: cg_escape puts one before a name like _watch.service), else b''. The last,
+	because the path is the raw one: where systemd runs in a container that shares the host's cgroup tree, the unit is below
+	the container's own cgroups, and a cgroup the service made below its own (Delegate=) is no .service. journald takes a
+	stream's unit from root only, and only where it cannot read the process's own cgroup: on 219, for the lines it reads
+	after the process is gone, which carried no unit without it (239 and later keep what they read while it ran)."""
 	unit = b''
 	with contextlib.suppress(OSError), open(_PROC_SELF_CGROUP, 'rb') as handle:
 		for line in handle:
 			hierarchy, _, path = line.rstrip(b'\n').partition(b':')[2].partition(b':')
-			if hierarchy in (b'name=systemd', b''):
-				# skip_slices: the parts that end in .slice (and are longer than that), as systemd skips them
-				part = next((p for p in path.split(b'/') if p and not (p.endswith(b'.slice') and len(p) > 6)), b'')
-				part = part[1:] if part.startswith(b'_') else part
-				if part.endswith(b'.service'):
-					unit = part
+			services = [part for part in path.split(b'/') if part.endswith(b'.service')]
+			if services and hierarchy in (b'name=systemd', b''):
+				unit = services[-1][1:] if services[-1].startswith(b'_') else services[-1]
 	return unit
 
 

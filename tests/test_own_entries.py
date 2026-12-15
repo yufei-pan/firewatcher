@@ -159,8 +159,8 @@ def test_this_process_is_read_as_journald_reads_it(monkeypatch):
     # any uptime
     assert this.started == fw._STARTED_MONOTONIC
     assert int(time.monotonic() * 1000) < this.started <= int(time.monotonic() * 1000000)
-    # an executable replaced while it runs (a package upgrade) reads with ' (deleted)', which journald drops
-    # (get_process_exe in systemd 219 and 257)
+    # an executable replaced while it runs (a package upgrade) reads with ' (deleted)', which journald drops (the source
+    # of get_process_exe in systemd 219 and 257, read 2026-12-15, takes it off)
     real = os.readlink
     monkeypatch.setattr(fw.os, 'readlink', lambda path: b'/usr/bin/python3.11 (deleted)' if path == b'/proc/self/exe' else real(path))
     assert fw._OwnEntries.of_this_process().exe == b'/usr/bin/python3.11'
@@ -250,8 +250,7 @@ def a_pipe():
 
 def another_stream(path):
     """(listener, client): a stream socket that is not journald's, listening at path, and this process connected to it,
-    for the one connection made here. This process made the socket, so the kernel gives its PID as the peer's. The
-    caller closes both."""
+    for the one connection made here. The caller closes both."""
     listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     listener.bind(path)
     listener.listen(1)  # the one connection made below
@@ -542,36 +541,46 @@ def test_a_send_buffer_refused_leaves_the_stream_as_the_kernel_gives_it(fake_jou
 @pytest.mark.parametrize('cgroup, unit', [
     # cgroup v1 (systemd 219 on EL7): systemd's own hierarchy names the unit; the controllers' lines are not read
     ('11:cpuset:/\n4:cpu,cpuacct:/system.slice/other.service\n1:name=systemd:/system.slice/fw.service\n', b'fw.service'),
-    # cgroup v2, and the hybrid layout, which has both (its unified line at the root where systemd tracks in v1)
+    # cgroup v2
     ('0::/system.slice/fw.service\n', b'fw.service'),
+    # the hybrid layout has both: v1's line names the unit, the unified line is the root where systemd tracks in v1
+    ('1:name=systemd:/system.slice/fw.service\n0::/\n', b'fw.service'),
     # a template unit, alone and below a slice of its own
     ('1:name=systemd:/system.slice/fw@a.service\n0::/system.slice/fw@a.service\n', b'fw@a.service'),
     ('0::/system.slice/system-getty.slice/getty@tty1.service\n', b'getty@tty1.service'),
-    ('1:name=systemd:/system.slice/fw.service\n0::/\n', b'fw.service'),
-    # as systemd's cg_path_get_unit reads the path: the first part after the slices, so a cgroup the service made below its
-    # own (Delegate=yes), and one of that name below it too, still name the service
+    # the last part that ends in .service: a cgroup the service made below its own (Delegate=yes) is none, and a .service
+    # below another belongs to a systemd that runs inside it, which is the one that sends the header
     ('0::/system.slice/fw.service/payload\n', b'fw.service'),
     ('1:name=systemd:/system.slice/fw.service/payload\n0::/system.slice/fw.service/payload\n', b'fw.service'),
-    ('0::/system.slice/fw.service/other.service\n', b'fw.service'),
-    # the service a user manager runs for a user (its own slices below it are skipped too)
-    ('0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-x.service\n', b'user@1000.service'),
+    ('0::/system.slice/fw.service/other.service\n', b'other.service'),
+    # a service of a user manager (user@1000.service), which sends its own header
+    ('0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-x.service\n', b'app-x.service'),
+    # a container with systemd as PID 1 that shares the host's cgroup tree (no cgroup namespace) shows the whole path, with
+    # the container's own cgroups above its unit and, under nspawn, a .service among them: journald cuts such a path at its
+    # own systemd's root (cg_pid_get_path_shifted) and the header, sent by that systemd, names the unit
+    ('1:name=systemd:/system.slice/docker-0123abcd.scope/system.slice/fw.service\n', b'fw.service'),
+    ('1:name=systemd:/docker/0123abcd/system.slice/fw.service\n', b'fw.service'),
+    ('1:name=systemd:/machine.slice/machine-el7.scope/system.slice/fw.service\n', b'fw.service'),
+    ('1:name=systemd:/machine.slice/systemd-nspawn@el7.service/system.slice/fw.service\n', b'fw.service'),
+    ('1:name=systemd:/lxc/el7/system.slice/fw.service\n', b'fw.service'),
     # a name that starts with _ (or .) has one more _ in front of it in the path (cg_escape), which systemd takes off
     # (cg_unescape): the unit's own name is what journald looks for
     ('0::/system.slice/__watch.service\n', b'_watch.service'),
     ('0::/system.slice/_.hidden.service\n', b'.hidden.service'),
-    # not a service: a scope (systemd-run --scope, a login session), also one that runs services below it, a slice, the
-    # root (a container's own cgroup namespace shows it), a line with no path, an empty file, no file
+    # not a service: a scope (systemd-run --scope, a login session), a slice, the root (a container's own cgroup namespace
+    # shows it), a line with no path, an empty file, no file
     ('0::/user.slice/user-0.slice/session-3.scope\n', b''),
-    ('0::/machine.slice/machine-x.scope/system.slice/fw.service\n', b''),
     ('0::/system.slice\n', b''),
     ('0::/\n', b''),
     ('1:name=systemd:/\n0::/\n', b''),
     ('0:\n', b''),
     ('', b''),
     (None, b''),
-], ids=['v1', 'v2', 'hybrid', 'a template below a slice', 'hybrid, v2 at the root', 'below the service',
-        'below the service, hybrid', 'a nested other.service', 'a user manager', 'a _ name', 'a . name', 'a scope',
-        'services below a scope', 'a slice', 'the root', 'the root, hybrid', 'no path', 'empty', 'no file'])
+], ids=['v1', 'v2', 'hybrid, v2 at the root', 'a template, hybrid', 'a template below a slice', 'below the service',
+        'below the service, hybrid', 'a nested other.service', 'a user manager', 'a container, docker systemd driver',
+        'a container, docker cgroupfs driver', 'a container, nspawn scope', 'a container, nspawn service',
+        'a container, LXC', 'a _ name', 'a . name', 'a scope', 'a slice', 'the root', 'the root, hybrid', 'no path',
+        'empty', 'no file'])
 def test_its_streams_header_names_the_service_it_runs_as(tmp_path, monkeypatch, fake_journald, cgroup, unit):
     # as systemd's header for a unit's stream does: journald 219 takes it (from root) for the lines it reads after the
     # process is gone, whose cgroup it can no longer read, so journalctl -u still finds firewatcher's last lines there
@@ -668,8 +677,7 @@ needs_proc = pytest.mark.skipif(not os.path.exists('/proc/self/comm'), reason='n
 
 
 def this_process():
-    """(pid, boot id, process name, executable) of the process running the tests, as journald records them, and a pid
-    and a boot id of others"""
+    """(pid, boot id, process name, executable) of the process running the tests, as journald records them"""
     with open('/proc/sys/kernel/random/boot_id') as handle:
         boot = handle.read().strip().replace('-', '')
     with open('/proc/self/comm') as handle:
@@ -773,8 +781,8 @@ def test_where_its_output_is_tagged_a_process_with_its_pid_number_is_matched_fro
     # records the host's PID: a host process can have the number this process sees, with its process name and boot.
     # Where firewatcher opened its own stream (or its output is not journald's), R2 is off: that process is another
     # program from its first entry, and this process's own entries, under the host's number, are its own by the tag
-    # (1.78 took the host process for itself and read its own startup line back; 1.79 and 1.80 told the two apart by the
-    # command line, where it could be compared).
+    # (1.78 took the host process for itself and read its own startup line back; 1.79 told the two apart by the command
+    # line, where it could be compared; 1.80 by journald's PID numbering first, the command line a second way in).
     monkeypatch.setattr(fw, '_output_untagged', False)
     pid, boot, comm, exe = this_process()
     same = dict(_BOOT_ID=boot, _COMM=comm, _EXE=exe, __MONOTONIC_TIMESTAMP=str(fw._STARTED_MONOTONIC + 1))
