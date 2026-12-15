@@ -209,8 +209,8 @@ def test_the_unit_the_real_command_prints_names_what_the_install_resolves(tmp_pa
 def test_a_copy_that_is_not_executable_is_refused_not_replaced_by_firewatcher_on_path(tmp_path, monkeypatch, capsys):
     # 1.76 and 1.77 installed PATH's firewatcher here and said nothing
     monkeypatch.setattr(fw.shutil, 'which', lambda name: '/usr/bin/firewatcher' if name == 'firewatcher' else None)
-    # a shell script stands in for the copy: made executable, a copy of firewatcher.py (#!/usr/bin/env python3) installs only
-    # where python3 is in systemd's folders
+    # a shell script stands in for the copy, made executable at the end of this test: a copy of firewatcher.py
+    # (#!/usr/bin/env python3) installs only where python3 is in systemd's folders
     copy = tmp_path / 'firewatch'
     copy.write_text('#!/bin/sh\n')
     copy.chmod(0o644)
@@ -227,6 +227,24 @@ def test_a_copy_that_is_not_executable_is_refused_not_replaced_by_firewatcher_on
     copy.chmod(0o755)
     assert fw.install_service(args, systemd_available=True, unit_dir=str(unit_dir), systemctl=systemctl_recorder(calls)) == 0
     assert exec_start_words((unit_dir / 'firewatcher.service').read_text())[0] == str(copy)
+
+
+def test_a_module_file_that_is_not_executable_is_not_told_to_chmod(tmp_path, monkeypatch, capsys):
+    # python3 -m firewatcher with no firewatcher on PATH runs the module file, which is a file inside site-packages in the
+    # wheel's mode (0644): the remedy is the pip command or a copy run by its path, not a mode change of a package file
+    module = tmp_path / 'firewatcher.py'
+    module.write_text('#!/bin/sh\n')
+    module.chmod(0o644)
+    started_as(monkeypatch, [str(module), '--install-service'], module_run=True)
+    monkeypatch.setattr(fw.shutil, 'which', lambda name: None)
+    unit_dir = tmp_path / 'system'
+    calls = []
+    args = parse_cli(['--install-service', '-o', str(tmp_path / 'captures'), P])
+    rc = fw.install_service(args, systemd_available=True, unit_dir=str(unit_dir), systemctl=systemctl_recorder(calls))
+    assert rc == 2 and capsys.readouterr().err == (
+        'cannot install: the unit would run %s, which is not an executable file (install with pip so the firewatcher '
+        'command is on PATH, or run a copy of the file by its path)\n' % module)
+    assert calls == [] and not unit_dir.exists()
 
 
 def test_the_unit_tags_what_the_service_prints_firewatcher():
@@ -2491,11 +2509,13 @@ def test_a_pattern_refusal_makes_no_folder(tmp_path, capsys):
     assert os.listdir(str(tmp_path)) == []
 
 
-def test_under_no_enable_a_missing_pattern_file_and_an_executable_that_cannot_run_are_warnings(tmp_path, capsys):
+def test_under_no_enable_a_missing_pattern_file_and_an_executable_that_cannot_run_are_warnings(tmp_path, capsys, monkeypatch):
     # an install staged before the files are deployed: nothing starts, so nothing exits (1.73 wrote it, exit 0)
     exe = tmp_path / 'fw'
     exe.write_text('#!/bin/sh\n')
     os.chmod(str(exe), 0o644)
+    # not the module run (the test runner is, and its main module has a spec): that run is told another remedy
+    started_as(monkeypatch, [str(exe), '--install-service'])
     out = tmp_path / 'captures'
     calls = []
     later = tmp_path / 'site.regex'
@@ -2533,6 +2553,8 @@ def test_an_executable_that_cannot_be_run_refuses_the_install_before_anything_is
     # the restart stopped the running service for a unit whose ExecStart systemd cannot exec (203/EXEC); a folder has the
     # execute bit (it can be searched), and python3 FOLDER --install-service runs it (a __main__.py in it)
     exe = tmp_path / 'fw'
+    # not the module run (the test runner is, and its main module has a spec): that run is told another remedy
+    started_as(monkeypatch, [str(exe), '--install-service'])
     if how == 'no x bit':
         exe.write_text('#!/bin/sh\n')
         os.chmod(str(exe), 0o644)

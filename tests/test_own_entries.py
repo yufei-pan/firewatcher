@@ -109,10 +109,11 @@ def test_this_process_is_read_as_journald_reads_it(monkeypatch):
         assert this.boot == handle.read().strip().replace(b'-', b'') and len(this.boot) == 32
     assert this.exe == os.readlink(b'/proc/self/exe')
     assert this.started_as == os.fsencode(os.path.basename(sys.argv[0]))
-    # its start, on the clock and in the unit of journald's __MONOTONIC_TIMESTAMP (microseconds: a start in seconds or
-    # milliseconds is far more than an hour back), taken once as the module was imported
+    # its start, on the clock and in the unit of journald's __MONOTONIC_TIMESTAMP, taken once as the module was imported:
+    # in microseconds it is above the clock in milliseconds and not after now; in seconds or milliseconds it is not, at
+    # any uptime
     assert this.started == fw._STARTED_MONOTONIC
-    assert 0 <= int(time.monotonic() * 1000000) - this.started < 3600 * 1000000
+    assert int(time.monotonic() * 1000) < this.started <= int(time.monotonic() * 1000000)
     # an executable replaced while it runs (a package upgrade) reads with ' (deleted)', which journald drops
     real = os.readlink
     monkeypatch.setattr(fw.os, 'readlink', lambda path: b'/usr/bin/python3.11 (deleted)' if path == b'/proc/self/exe' else real(path))

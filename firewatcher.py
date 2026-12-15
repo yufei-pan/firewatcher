@@ -94,8 +94,8 @@ _FIREWATCHER_IDENTS = ('firewatcher', 'firewatcher.py')
 # ('firewatch') prints under that name.
 _STARTED_AS = os.path.basename(sys.argv[0]) if sys.argv else ''
 # This process's start on CLOCK_MONOTONIC in microseconds, the clock and unit of a journal entry's __MONOTONIC_TIMESTAMP
-# (when journald received the entry), taken once as the module is imported: every entry the process writes is received
-# after it.
+# (when journald received the entry), taken once as the module is imported: every entry the process writes from then on is
+# received after it.
 _STARTED_MONOTONIC = int(time.monotonic() * 1000000)
 # The identifiers this process's own lines carry in text (a log file, the journal read without a position), where the
 # text is all there is. A unit that starts the interpreter (ExecStart=/usr/bin/python3 /path/firewatch) is tagged
@@ -2905,13 +2905,18 @@ def _check_new_unit_name(base):
 						 'an instance after it')
 
 
+def _is_module_run():
+	"""True when the main module has a spec: python3 -m firewatcher, and also a directory or a zip file given to python3."""
+	return getattr(sys.modules.get('__main__'), '__spec__', None) is not None
+
+
 def resolve_executable():
 	"""What the unit runs: the file this process was started as (a copy or install under any name, the pip command), so
-	the service runs the file whose checks the install ran; and when the install refuses that file (it has no execute
-	bit), it does not run another one in its place. The exception is the module run with python3 -m firewatcher (the main
-	module has a spec; its file is usually no program to start, as the wheel's is not executable): PATH's firewatcher, else
-	that file."""
-	if getattr(sys.modules.get('__main__'), '__spec__', None) is not None:
+	the service runs the file whose checks the install ran; and when the install refuses that file (it is not an
+	executable file, or its #! interpreter is missing), it does not run another one in its place. The exception is the
+	module run with python3 -m firewatcher (its file is usually no program to start, as the wheel's is not executable):
+	PATH's firewatcher, else that file."""
+	if _is_module_run():
 		found = shutil.which('firewatcher')
 		if found:
 			return os.path.abspath(found)
@@ -3114,7 +3119,9 @@ def _interpreter_problem(executable):
 	"""Why the #! line of the script executable names an interpreter that systemd cannot find, or None: an absolute
 	interpreter that is not an executable file, or '#!/usr/bin/env NAME' (also 'env -S NAME ...') where NAME is in none of
 	systemd's folders (_SYSTEMD_PATH; given with a '/', NAME must be an executable file). Not looked at: a file with no
-	#! line, a line longer than the kernel reads, a relative interpreter, and env with options other than -S."""
+	#! line, a line longer than the kernel reads, a relative interpreter, and env with options other than -S. The line is
+	split at every whitespace character, not as the kernel splits it: docs/limitations.md lists what passes that fails at
+	every start."""
 	try:
 		with open(executable, 'rb') as handle:
 			first = handle.read(_SHEBANG_MAX)
@@ -3150,7 +3157,11 @@ def _executable_problem(executable):
 	if not _is_executable_file(executable):
 		problem = f"the unit would run {executable}, which is not an executable file"
 		if os.path.isfile(executable):
-			problem += f" (chmod +x {shlex.quote(executable)})"
+			if _is_module_run():
+				# the module file in site-packages, with no firewatcher on PATH: a file to leave as the wheel made it
+				problem += " (install with pip so the firewatcher command is on PATH, or run a copy of the file by its path)"
+			else:
+				problem += f" (chmod +x {shlex.quote(executable)})"
 		return problem
 	problem = _interpreter_problem(executable)
 	return f"the unit would run {executable}, {problem}" if problem else None
@@ -3452,8 +3463,8 @@ def build_parser():
 
 class _OwnEntries(object):
 	"""Whether a journal entry is firewatcher's own, by its fields (names and values as bytes), never by its text.
-	journald sets the fields that start with _ itself; a writer names only itself, in SYSLOG_IDENTIFIER (R1 is that name,
-	kept on purpose, as any local user could already hide their own lines so). Own when:
+	journald sets the fields that start with _ itself; a writer names itself in SYSLOG_IDENTIFIER, which journald does not
+	check (R1 is that name, kept on purpose, as any local user could already hide their own lines so). Own when:
 	(R1) that name is firewatcher's: an earlier run, another firewatcher, its children on a stream so tagged;
 	(R2) _BOOT_ID, _PID and _COMM are this process's, whatever the name (the interpreter's, env's, a wrapper's), and the
 	entry was received by journald since this process started: the boot id because PIDs repeat across boots, the process
@@ -3462,7 +3473,8 @@ class _OwnEntries(object):
 	received the entry, on its CLOCK_MONOTONIC in microseconds, from this boot as the boot id says);
 	(R3) the name is the one this process was started under and _EXE
 	is its executable: an earlier run of a copy that systemd started under another name, where a program by that name has
-	another executable. A field that is missing, or a fact of this process that cannot be read, makes its rule not hold."""
+	another executable (a script run by the same interpreter has the same _EXE: docs/limitations.md). A field that is
+	missing, or a fact of this process that cannot be read, makes its rule not hold."""
 
 	NAMES = frozenset(name.encode('ascii') for name in _FIREWATCHER_IDENTS)
 
