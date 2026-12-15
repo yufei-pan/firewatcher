@@ -4,8 +4,8 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 
 ### Where firewatcher reads text, it tells its own lines by name
 - Kind: known limitation
-- What the operator sees: on the journal read from a saved position (the default), firewatcher tells its own entries by
-  their journal fields. Where it reads text instead (`--log-file`, a syslog file, and the journal with
+- What the operator sees: on the journal read through a position file (the default, a first start included),
+  firewatcher tells its own entries by their journal fields. Where it reads text instead (`--log-file`, a syslog file, and the journal with
   `--position-file ''`, `--filter-only`, a position file another firewatcher holds, or a journalctl that cannot resume),
   it goes by the identifier, as 1.76 did, but no longer by the path text (on a line with no syslog prefix, one holding
   `/` and the script's file name, which 1.76 took as its own): (a) a unit that starts the interpreter, `env` or a wrapper
