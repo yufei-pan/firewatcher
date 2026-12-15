@@ -44,7 +44,8 @@ DEFAULT_PATTERNS_DIR = '/etc/firewatcher/patterns.d'
 DEFAULT_MIN_FREE_PERCENT = 1.0
 # Memory for the lines kept before a match (compressed), which with capture_time bounds that context.
 DEFAULT_BUFFER_MAX_MB = 16
-# Per-line cost in that buffer's open block beyond the str itself (sys.getsizeof): the tuple, the read time.
+# Per-line cost in that buffer's open block beyond the str itself (sys.getsizeof on 3.11): the tuple of three 64, the read
+# time 24, the list's pointer to the tuple 8; the own flag is a shared bool.
 BUFFER_LINE_OVERHEAD = 96
 # Text gathered before a block of that buffer is compressed, and each compressed block's own bookkeeping.
 BUFFER_BLOCK_BYTES = 64 * 1024
@@ -2124,26 +2125,28 @@ class ContextBuffer(object):
 	zlib, so a busy host keeps several times more context in the same memory. Over max_bytes, the oldest
 	block goes first; the newest block (or open block) always stays. Each line has a sequence number (lines read so far; at a
 	restart, the lines read back that the buffer keeps, numbered from 1), so a capture can leave out what an earlier capture
-	already holds.
+	already holds, and keeps the reader's answer to whether it is firewatcher's own, so a capture marks it by the judgement
+	that decided it.
 	"""
 
 	def __init__(self, max_age, max_bytes):
 		self.max_age = max_age
 		self.max_bytes = max_bytes
-		# (first_time, last_time, first_seq, count, read times, encoded lengths, compressed text, memory)
+		# (first_time, last_time, first_seq, count, read times, encoded lengths, compressed text, memory, own flags: a byte
+		# per line)
 		self.blocks = deque()
-		self.lines = []  # the open block: (read_time, line)
+		self.lines = []  # the open block: (read_time, line, own)
 		self.first_seq = None  # of self.lines[0]
 		self.text_bytes = 0  # in the open block
 		self.lines_memory = 0  # of the open block
 		self.memory = 0
 		self.dropped_until = None  # read time of the newest line a cap pushed out
 
-	def append(self, read_time, seq, line):
+	def append(self, read_time, seq, line, own):
 		lines = self.lines
 		if not lines:
 			self.first_seq = seq
-		lines.append((read_time, line))
+		lines.append((read_time, line, own))
 		self.text_bytes += len(line)
 		size = sys.getsizeof(line) + BUFFER_LINE_OVERHEAD
 		self.lines_memory += size
@@ -2159,10 +2162,10 @@ class ContextBuffer(object):
 			self._trim(read_time)
 
 	def refill(self, lines):
-		"""Fill the empty buffer from (read_time, line) pairs given newest first (the journal read back at a restart), a
-		block at a time, until they end or the next block would take the buffer past max_bytes; the newest block always
-		goes in, as in append. Returns how many lines it took, numbered from 1, the oldest. Over the cap, the pairs left
-		are not read on: they would be the oldest, which the buffer drops first."""
+		"""Fill the empty buffer from (read_time, line, own) triples given newest first (the journal read back at a
+		restart), a block at a time, until they end or the next block would take the buffer past max_bytes; the newest
+		block always goes in, as in append. Returns how many lines it took, numbered from 1, the oldest. Over the cap, the
+		triples left are not read on: they would be the oldest, which the buffer drops first."""
 		blocks = []  # newest first
 		memory = 0
 
@@ -2178,8 +2181,8 @@ class ContextBuffer(object):
 			return True
 
 		chunk, text_bytes, chunk_memory = [], 0, 0
-		for read_time, line in lines:
-			chunk.append((read_time, line))
+		for read_time, line, own in lines:
+			chunk.append((read_time, line, own))
 			text_bytes += len(line)
 			chunk_memory += sys.getsizeof(line) + BUFFER_LINE_OVERHEAD
 			if text_bytes >= BUFFER_BLOCK_BYTES or chunk_memory >= BUFFER_OPEN_MEMORY:
@@ -2190,26 +2193,29 @@ class ContextBuffer(object):
 			if chunk:
 				take(chunk)
 		count = 0
-		for times, lengths, text, size in reversed(blocks):
-			self.blocks.append((times[0], times[-1], count + 1, len(times), times, lengths, text, size))
+		for times, lengths, text, size, owns in reversed(blocks):
+			self.blocks.append((times[0], times[-1], count + 1, len(times), times, lengths, text, size, owns))
 			count += len(times)
 		self.memory += memory
 		return count
 
 	@staticmethod
 	def _pack(lines):
-		"""(read times, lengths, compressed text, memory) of a block of (read_time, line) pairs, oldest first."""
-		strings = [line for _read_time, line in lines]
-		times = array.array('d', [read_time for read_time, _line in lines])
+		"""(read times, lengths, compressed text, memory, own flags) of a block of (read_time, line, own) triples, oldest
+		first."""
+		strings = [line for _read_time, line, _own in lines]
+		times = array.array('d', [read_time for read_time, _line, _own in lines])
 		# Lengths in characters: the block is decoded whole before it is split again.
 		lengths = array.array('L', map(len, strings))
+		owns = bytes(1 if own else 0 for _read_time, _line, own in lines)
 		text = zlib.compress(''.join(strings).encode('utf-8', 'replace'), 1)
-		memory = len(text) + times.itemsize * len(times) + lengths.itemsize * len(lengths) + BUFFER_BLOCK_OVERHEAD
-		return times, lengths, text, memory
+		memory = (len(text) + times.itemsize * len(times) + lengths.itemsize * len(lengths) + len(owns)
+				  + BUFFER_BLOCK_OVERHEAD)
+		return times, lengths, text, memory, owns
 
 	def _seal(self):
-		times, lengths, text, memory = self._pack(self.lines)
-		self.blocks.append((times[0], times[-1], self.first_seq, len(times), times, lengths, text, memory))
+		times, lengths, text, memory, owns = self._pack(self.lines)
+		self.blocks.append((times[0], times[-1], self.first_seq, len(times), times, lengths, text, memory, owns))
 		self.memory += memory - self.lines_memory
 		self.lines = []
 		self.text_bytes = 0
@@ -2221,7 +2227,7 @@ class ContextBuffer(object):
 			self.memory -= self.blocks.popleft()[7]
 		while len(self.lines) > 1 and self.lines[0][0] < cutoff and not self.blocks:
 			# The open block ages out line by line; it is small, so this stays cheap.
-			read_time, line = self.lines.pop(0)
+			read_time, line, _own = self.lines.pop(0)
 			self.first_seq += 1
 			self.text_bytes -= len(line)
 			size = sys.getsizeof(line) + BUFFER_LINE_OVERHEAD
@@ -2234,11 +2240,11 @@ class ContextBuffer(object):
 			self.memory -= block[7]
 
 	def entries(self, since, skip=()):
-		"""Yields (read_time, seq, line) oldest first, for lines read at or after since whose number is in
+		"""Yields (read_time, seq, line, own) oldest first, for lines read at or after since whose number is in
 		none of the sorted, disjoint (low, high) ranges in skip; one block is decompressed at a time, and a
 		block wholly in skip is not decompressed at all."""
 		skip = list(skip)
-		for first_time, last_time, first_seq, count, times, lengths, text, _memory in self.blocks:
+		for first_time, last_time, first_seq, count, times, lengths, text, _memory, owns in self.blocks:
 			if last_time < since or _covered(skip, first_seq, first_seq + count - 1):
 				continue
 			data = zlib.decompress(text).decode('utf-8', 'replace')
@@ -2247,12 +2253,12 @@ class ContextBuffer(object):
 				end = offset + lengths[index]
 				seq = first_seq + index
 				if times[index] >= since and not _covered(skip, seq, seq):
-					yield times[index], seq, data[offset:end]
+					yield times[index], seq, data[offset:end], owns[index] == 1
 				offset = end
-		for index, (read_time, line) in enumerate(self.lines):
+		for index, (read_time, line, own) in enumerate(self.lines):
 			seq = self.first_seq + index
 			if read_time >= since and not _covered(skip, seq, seq):
-				yield read_time, seq, line
+				yield read_time, seq, line, own
 
 	def seq_span(self, since):
 		"""(first, last) sequence numbers of the lines read at or after since, or None; without decompressing."""
@@ -2262,13 +2268,13 @@ class ContextBuffer(object):
 			last = self.blocks[-1][2] + self.blocks[-1][3] - 1
 		else:
 			return None
-		for _first_time, last_time, first_seq, count, times, _lengths, _text, _memory in self.blocks:
+		for _first_time, last_time, first_seq, count, times, _lengths, _text, _memory, _owns in self.blocks:
 			if last_time < since:
 				continue
 			for index in range(count):
 				if times[index] >= since:
 					return first_seq + index, last
-		for index, (read_time, _line) in enumerate(self.lines):
+		for index, (read_time, _line, _own) in enumerate(self.lines):
 			if read_time >= since:
 				return self.first_seq + index, last
 		return None
@@ -2673,7 +2679,11 @@ def capture_messages(command_to_run, patterns, capture_time=300, output_folder=D
 									', always_notify too' if always_matcher else ''))
 
 					line_time = read_time
+					# The journal says who wrote each entry, so its fields decide there, never the text: whether the line
+					# is firewatcher's own. A text source has only the text, which matcher.find judges.
+					own = False
 					if journal_position is not None:
+						own = stream.own
 						# Before matching, so a line that crashes firewatcher is not read again after the restart.
 						journal_position.saw(stream.cursor, stream.stored, read_time)
 						# Logged while firewatcher was stopped: its own time, so a match in that backlog has the
@@ -2681,18 +2691,18 @@ def capture_messages(command_to_run, patterns, capture_time=300, output_folder=D
 						if journal_position.stamp_time is not None and journal_position.stamp_time < read_time - BACKLOG_LAG:
 							line_time = journal_position.stamp_time
 
-					# Keep capture_time seconds of context, compressed, in at most buffer_max_mb of memory
-					context.append(line_time, processed_line_counter, line)
+					# Keep capture_time seconds of context, compressed, in at most buffer_max_mb of memory, each line
+					# with that answer
+					context.append(line_time, processed_line_counter, line, own)
 
 					# A capture whose window (or capture_time_max) ran out before this line ends first,
 					# so a matching line starts a new capture instead of extending a finished one.
 					if capture and read_time > capture_until:
 						end_capture(read_time)
 
-					# if the current line matches the pattern, capture the logs for the next capture_time seconds. The
-					# journal says who wrote each entry, so its fields decide there, never the text.
+					# if the current line matches the pattern, capture the logs for the next capture_time seconds
 					if journal_position is not None:
-						matched_pattern = None if stream.own else matcher.first_match(line)
+						matched_pattern = None if own else matcher.first_match(line)
 					else:
 						matched_pattern = matcher.find(line)
 					if matched_pattern is not None:
@@ -2747,8 +2757,11 @@ def capture_messages(command_to_run, patterns, capture_time=300, output_folder=D
 									capture.write(f"{bcolors.warning}{counts[path]} lines of this window are left out: they are in {path}{bcolors.ENDC}\n")
 							header_end = capture.position()
 							written = {'path': None, 'ranges': [], 'last_time': read_time}
-							for _buffered_time, seq, buffered_line in context.entries(since, skip):
-								if matcher.find(buffered_line) is not None:
+							# Each line, the one that opened the capture among them, is marked by the judgement that
+							# decided its match: the own answer kept with it, and the text rule where text is all there is
+							mark = matcher.find if journal_position is None else matcher.first_match
+							for _buffered_time, seq, buffered_line, buffered_own in context.entries(since, skip):
+								if not buffered_own and mark(buffered_line) is not None:
 									capture.write(f'{bcolors.critical}-> {buffered_line.strip()}{bcolors.ENDC}\n')
 								else:
 									capture.write(buffered_line)
@@ -3428,19 +3441,21 @@ class _OwnEntries(object):
 	boot and a resume reads the entries of every process since the saved one (__MONOTONIC_TIMESTAMP, when journald
 	received the entry, on its CLOCK_MONOTONIC in microseconds, from this boot as the boot id says);
 	(R3) the name is the one this process was started under and _EXE
-	is its executable: an earlier run of a copy that systemd started under another name, where a program by that name has
+	is its executable, or saved_exe, the one the position file records for the run that saved it (an interpreter upgraded
+	in between): an earlier run of a copy that systemd started under another name, where a program by that name has
 	another executable (a script run by the same interpreter has the same _EXE: docs/limitations.md). A field that is
 	missing, or a fact of this process that cannot be read, makes its rule not hold."""
 
 	NAMES = frozenset(name.encode('ascii') for name in _FIREWATCHER_IDENTS)
 
-	def __init__(self, pid, boot, comm, exe, started_as, started):
+	def __init__(self, pid, boot, comm, exe, started_as, started, saved_exe=None):
 		self.pid, self.boot, self.comm, self.exe, self.started_as, self.started = pid, boot, comm, exe, started_as, started
+		self.exes = frozenset(known for known in (exe, saved_exe) if known)
 
 	@classmethod
-	def of_this_process(cls):
+	def of_this_process(cls, saved_exe=None):
 		"""This process's facts, read once and as journald reads them: the boot id without its dashes, /proc/self/comm,
-		and the link /proc/self/exe without the ' (deleted)' that a replaced executable shows."""
+		and the link /proc/self/exe without the ' (deleted)' that a replaced executable shows; and saved_exe as given."""
 		def read(path):
 			try:
 				with open(path, 'rb') as handle:
@@ -3456,7 +3471,7 @@ class _OwnEntries(object):
 			if exe.endswith(b' (deleted)'):
 				exe = exe[:-len(b' (deleted)')]
 		return cls(str(os.getpid()).encode('ascii'), boot and boot.replace(b'-', b''), read('/proc/self/comm'), exe or None,
-				   os.fsencode(_STARTED_AS) or None, _STARTED_MONOTONIC)
+				   os.fsencode(_STARTED_AS) or None, _STARTED_MONOTONIC, saved_exe)
 
 	def __call__(self, fields):
 		name = fields.get(b'SYSLOG_IDENTIFIER')
@@ -3466,7 +3481,7 @@ class _OwnEntries(object):
 		if self.boot and self.comm and fields.get(b'_PID') == self.pid and fields.get(b'_BOOT_ID') == self.boot and \
 				fields.get(b'_COMM') == self.comm and stamp is not None and stamp.isdigit() and int(stamp) >= self.started:
 			return True
-		return bool(self.started_as and self.exe) and name == self.started_as and fields.get(b'_EXE') == self.exe
+		return bool(self.started_as) and name == self.started_as and fields.get(b'_EXE') in self.exes
 
 
 class _ExportReader(object):
@@ -3668,18 +3683,19 @@ def _noted_wait(stream, what):
 		pipe.deadline, pipe.on_deadline = kept
 
 
-def _journal_before(journalctl, cursor, since, now):
-	"""Yields (time, line), newest first, for the journal entry at cursor and the ones before it that were stored at or
-	after since (it stops at the first one stored before, which it does not yield): one journalctl --cursor --reverse,
+def _journal_before(journalctl, cursor, since, now, own=None):
+	"""Yields (time, line, own), newest first, for the journal entry at cursor and the ones before it that were stored at
+	or after since (it stops at the first one stored before, which it does not yield): one journalctl --cursor --reverse,
 	ended when the caller stops taking lines. Nothing when its first entry is not the one at cursor. A line's time is the
 	second journald stored its entry, never later than now or than the time of the line after it, so the times never run
-	backwards (a clock that was ahead and was set back)."""
+	backwards (a clock that was ahead and was set back). own: whether its entry is firewatcher's own, by the given
+	_OwnEntries, as a read on from there judges it (False without one)."""
 	try:
 		proc = _journalctl_export(journalctl, '--cursor=' + cursor, '--reverse')
 	except OSError:
 		return
 	try:
-		reader = _ExportReader(_stoppable(proc.stdout))
+		reader = _ExportReader(_stoppable(proc.stdout), own=own)
 		with _noted_wait(reader.stream, 'the read back from the saved entry'):
 			entry = reader.entry()
 		if entry is None or entry[0] != cursor:
@@ -3688,7 +3704,7 @@ def _journal_before(journalctl, cursor, since, now):
 		while entry is not None and entry[1] >= since:
 			newest = min(newest, entry[1])
 			for line in reversed(entry[2]):
-				yield newest, line
+				yield newest, line, entry[3]
 			entry = reader.entry()
 	finally:
 		proc.kill()
@@ -3702,14 +3718,16 @@ class _JournalSource(object):
 	without --follow to the journal's end, which takes in every boot the journal holds (a follow shows only the newest
 	from systemd 252 on), and then follows from the last entry read. command is the follow command of a first start
 	(--lines=N, --follow). Each journalctl's output is read with deadline() and on_deadline() (_WaitingPipe). own: whether
-	the entry behind the last line is firewatcher's own, by this process's facts, read once (_OwnEntries)."""
+	the entry behind the last line is firewatcher's own, by this process's facts, read once, and the executable of the run
+	that saved the position (_OwnEntries); the position's saves record this process's."""
 
 	def __init__(self, position, command, deadline=None, on_deadline=None):
 		self.position = position
 		self.command = command
 		self.deadline = deadline
 		self.on_deadline = on_deadline
-		self.judge = _OwnEntries.of_this_process()
+		self.judge = _OwnEntries.of_this_process(position.saved_exe)
+		position.exe = self.judge.exe
 		self.proc = None
 		self.reader = None
 		self.following = False
@@ -3765,7 +3783,7 @@ class _JournalSource(object):
 				first = self.reader.entry()
 			if first is not None and first[0] == position.cursor:
 				self.last = first[0]
-				lines = _journal_before(self.command[0], position.cursor, position.context_since, time.time())
+				lines = _journal_before(self.command[0], position.cursor, position.context_since, time.time(), own=self.judge)
 				try:
 					count = context.refill(lines)
 				finally:
@@ -3825,6 +3843,10 @@ class JournalPosition(object):
 	read back once, as context, and every entry after it is matched. When the journal no longer holds that entry, the
 	journal is read from capture_time before its second, at most resume_max seconds back, and every line is matched:
 	lines are read again, never skipped. The constructor only reads the file.
+
+	The file also holds the executable of the run that saved it (exe, the path's bytes as UTF-8 with surrogateescape;
+	null where it was not known), so the next start tells that run's lines as its own after the interpreter's path
+	changed (_OwnEntries, R3). A file without it (1.77 and earlier) gives none, and 1.77 reads past it.
 	"""
 
 	def __init__(self, path, resume_max=DEFAULT_RESUME_MAX, context_time=0, tail_lines='20', now=None):
@@ -3847,9 +3869,20 @@ class JournalPosition(object):
 		# Called before every write of a changed position; capture_messages sets it to sync the open capture first.
 		self.before_save = None
 		self.save_failed = False
+		# The executable of the run that saved the file (bytes), and the one this run's saves record (_JournalSource sets it
+		# to this process's)
+		self.saved_exe = None
+		self.exe = None
 		try:
 			with open(path, 'r', encoding='utf-8') as f:
 				record = json.load(f)
+			# before the checks below: whichever way this start reads the journal, it may read that run's lines again
+			exe = record.get('exe') if isinstance(record, dict) else None
+			if isinstance(exe, str) and exe:
+				try:
+					self.saved_exe = exe.encode('utf-8', 'surrogateescape')
+				except UnicodeEncodeError:
+					pass
 			saved_time = int(record['time'])
 			shown = datetime.datetime.fromtimestamp(saved_time).isoformat()
 		except FileNotFoundError:
@@ -3909,7 +3942,8 @@ class JournalPosition(object):
 			self.before_save()
 		self.changed = False
 		import tempfile
-		record = {'cursor': self.last_cursor, 'time': self.stamp_time}
+		record = {'cursor': self.last_cursor, 'time': self.stamp_time,
+				  'exe': None if self.exe is None else self.exe.decode('utf-8', 'surrogateescape')}
 		folder = os.path.dirname(self.path) or '.'
 		unfinished = None
 		try:

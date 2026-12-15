@@ -1141,23 +1141,26 @@ def test_buffer_keeps_the_newest_line_even_when_it_alone_is_too_big(tmp_path, mo
 def test_context_buffer_memory_stays_bounded():
     buffer = fw.ContextBuffer(10 ** 9, 1024 * 1024)
     for seq in range(20000):
-        buffer.append(float(seq), seq, 'line %d %s\n' % (seq, random_text(200)))
+        buffer.append(float(seq), seq, 'line %d %s\n' % (seq, random_text(200)), seq % 5 == 0)
         assert buffer.memory <= 1024 * 1024 + fw.BUFFER_BLOCK_BYTES * 3
     newest = list(buffer.entries(0))
     assert newest[-1][1] == 19999
-    assert [seq for _t, seq, _l in newest] == list(range(newest[0][1], 20000))
+    assert [seq for _t, seq, _l, _own in newest] == list(range(newest[0][1], 20000))
+    # past the cap, each line kept still has its own answer, in the sealed blocks and the open one
+    assert buffer.blocks and buffer.lines
+    assert [own for _t, _seq, _l, own in newest] == [seq % 5 == 0 for _t, seq, _l, _own in newest]
     assert buffer.dropped_until is not None
 
 
 def test_context_buffer_ages_out_by_time_and_skips_without_decompressing(monkeypatch):
     buffer = fw.ContextBuffer(100, 64 * 1024 * 1024)
     for seq in range(5000):
-        buffer.append(float(seq) / 10, seq, 'line %05d %s\n' % (seq, 'x' * 100))
+        buffer.append(float(seq) / 10, seq, 'line %05d %s\n' % (seq, 'x' * 100), seq % 2 == 1)
     assert buffer.blocks
     entries = list(buffer.entries(400.0))
     assert entries[0][1] == 4000 and entries[-1][1] == 4999
-    assert all(line.startswith('line %05d ' % seq) for _t, seq, line in entries)
-    assert [seq for _t, seq, _l in buffer.entries(400.0, skip=[(4000, 4900)])][0] == 4901
+    assert all(line.startswith('line %05d ' % seq) and own == (seq % 2 == 1) for _t, seq, line, own in entries)
+    assert [seq for _t, seq, _l, _own in buffer.entries(400.0, skip=[(4000, 4900)])][0] == 4901
     assert buffer.seq_span(400.0) == (4000, 4999)
     assert buffer.seq_span(500.0) is None
     assert fw.ContextBuffer(100, 1024).seq_span(0) is None
@@ -1169,8 +1172,17 @@ def test_context_buffer_ages_out_by_time_and_skips_without_decompressing(monkeyp
     buffer.seq_span(0)
     assert len(calls) <= 1
     # 500 s on, everything but the newest line has aged out
-    buffer.append(1000.0, 5000, 'newest\n')
-    assert [seq for _t, seq, _l in buffer.entries(0)] == [5000]
+    buffer.append(1000.0, 5000, 'newest\n', True)
+    assert list(buffer.entries(0)) == [(1000.0, 5000, 'newest\n', True)]
+
+
+def test_the_open_block_ages_out_line_by_line_with_each_lines_answer():
+    # the open block alone (no line has been sealed yet) drops its oldest lines one at a time: the answers go with them
+    buffer = fw.ContextBuffer(10, 64 * 1024 * 1024)
+    for seq in range(30):
+        buffer.append(float(seq), seq, 'line %d\n' % seq, seq % 3 == 0)
+    assert not buffer.blocks
+    assert [(seq, own) for _t, seq, _l, own in buffer.entries(0)] == [(seq, seq % 3 == 0) for seq in range(19, 30)]
 
 def test_overlong_lines_are_read_in_pieces(tmp_path, monkeypatch):
     monkeypatch.setattr(fw, 'MAX_LINE_CHARS', 16)
@@ -1564,6 +1576,6 @@ def test_a_carriage_return_does_not_split_a_line(tmp_path):
 def test_context_buffer_compresses_many_short_lines_early():
     buffer = fw.ContextBuffer(10 ** 9, 1024 * 1024)
     for seq in range(200000):
-        buffer.append(float(seq), seq, '%d\n' % (seq % 10))
+        buffer.append(float(seq), seq, '%d\n' % (seq % 10), False)
         assert buffer.lines_memory < fw.BUFFER_OPEN_MEMORY + 200
     assert buffer.memory <= 1024 * 1024 + fw.BUFFER_OPEN_MEMORY + 64 * 1024
