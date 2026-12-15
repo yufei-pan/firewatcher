@@ -2,6 +2,32 @@
 
 Approved known limitations and deferrals. Reviewers: read this first, and don't raise these again.
 
+### firewatcher tells its own lines by name and by path text, which fails in three cases
+- Kind: deferred (1.77)
+- What the operator sees:
+  (a) A unit whose ExecStart starts something other than the script (the interpreter, `env`, a wrapper:
+  `ExecStart=/usr/bin/python3 /path/firewatch`) is tagged with that program's file name (`python3[PID]`, `env[PID]`) by
+  systemd, a name firewatcher does not take for its own. Its startup lines (`Monitoring ...
+  for patterns: ...`, `Always notify for patterns: ...`) hold the patterns' text, so they are read back as an incident
+  when a pattern occurs in them, and an `always_notify` pattern pushes at every start. 1.75 and 1.76 the same, whatever
+  the file's name. The README says to set `SyslogIdentifier=firewatcher` in such a unit, or to start the script itself;
+  the unit `--install-service` writes starts `firewatcher` from PATH or the script itself and is covered since 1.76.
+  (b) A copy named after another program (`sshd`) is tagged with that program's name, so since 1.76 that program's
+  lines count as the copy's own and never match (1.75 captured them, and read the copy's own startup line back). The
+  README says not to name a copy so.
+  (c) A line with no syslog or journal prefix is taken as firewatcher's own when it holds `/` followed by the script's
+  file name (`_OWN_FILE_NEEDLE`), anywhere in the text: for a copy named `fw`, `ERROR write failed on /fwdata/db:
+  Input/output error` is never captured. 1.75 the same.
+- Why: firewatcher tells its own lines only by a name or path text in them, and another program, or the interpreter,
+  can carry the same text. Adding or removing a name only moves which lines are taken or missed wrongly.
+- Plan (1.77): a design check by a fresh agent that reads the user's words, GitHub issue #3 and these findings, on telling
+  own lines by this process's PID and this host (a unit that starts `env` or a wrapper carries neither the script's
+  name nor the interpreter's),
+  which may replace the name set and the needle. A bare PID check would hide the host's `systemd[1]:` lines when
+  firewatcher runs as PID 1 in a container that reads the host's journal.
+- Revisit when: 1.77, started right after 1.76 is released.
+- Noted: 2026-12-14, the final review and second opinions of 1.76; a deferral, not asked.
+
 ### On systemd 229 and older, some mount paths are written wrong
 - Kind: known limitation
 - What the operator sees: on systemd 229 and older (CentOS/RHEL 7's 219, Ubuntu 16.04's 229), a

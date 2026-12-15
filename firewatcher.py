@@ -31,7 +31,7 @@ import syslog
 import threading
 import zlib
 
-version = '1.75'
+version = '1.76'
 __version__ = version
 
 DEFAULT_OUTPUT_FOLDER = '/var/log/captured_messages/'
@@ -86,11 +86,17 @@ DEFAULT_UNIT_NAME = 'firewatcher'
 SYSTEMD_RUNTIME_DIR = '/run/systemd/system'
 SYSTEMD_UNIT_DIR = '/etc/systemd/system'
 SLUG_MAX_LEN = 80
-_OWN_SYSLOG_IDENT_RE = re.compile(r'(?:^|\s)firewatcher\[\d+\]:')
+# The identifiers this process's own lines carry. openlog() sets 'firewatcher'; Python's syslog uses the name the process
+# was started as ('firewatcher.py') until it runs; and systemd tags what a service prints with the file name of its
+# executable (the default SyslogIdentifier), so a script that systemd starts itself (the unit --install-service writes,
+# systemd-run) under another name ('firewatch') prints under that name: the name this process was started as counts too,
+# taken once as it starts. A unit that starts the interpreter (ExecStart=/usr/bin/python3 /path/firewatch) is tagged
+# 'python3', which does not count: it needs SyslogIdentifier=firewatcher, or to start the script itself.
+_OWN_IDENTS = frozenset(['firewatcher', 'firewatcher.py'] + [os.path.basename(path) for path in sys.argv[:1]]) - {''}
+# The same names in the form a line with no recognizable prefix holds them: name[PID]: after whitespace.
+_OWN_SYSLOG_IDENT_RE = re.compile(r'(?:^|\s)(?:%s)\[\d+\]:' % '|'.join(re.escape(name) for name in sorted(_OWN_IDENTS)))
 # journalctl's short format and syslog files: a timestamp ("Oct 23 05:44:51" or RFC 3339), the host, then the identifier.
 _SYSLOG_PREFIX_RE = re.compile(r'(?:\S+ +\d{1,2} \d{2}:\d{2}:\d{2}|\d{4}-\d{2}-\d{2}T\S+) \S+ (\S+?)(?:\[\d+\])?: ')
-# Python's syslog uses the script name as the identifier until openlog() runs.
-_OWN_IDENTS = frozenset(('firewatcher', 'firewatcher.py'))
 _OWN_FILE_NEEDLE = '/' + os.path.basename(__file__)
 _GLOB_CHARS = frozenset('*?[')
 

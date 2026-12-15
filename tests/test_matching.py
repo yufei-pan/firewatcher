@@ -1,5 +1,9 @@
+import importlib.machinery
+import importlib.util
 import os
 import re
+import shutil
+import sys
 
 import pytest
 
@@ -154,3 +158,99 @@ def test_text_in_a_message_cannot_pass_for_our_own_line(line):
 ])
 def test_our_own_lines_are_recognized_by_identifier(line):
     assert fw._is_own_log_line(line)
+
+
+# --- a copy run under another name: systemd tags what it prints with its executable's file name (issue #3) ---
+
+def loaded_as(tmp_path, monkeypatch, argv, script='firewatcher.py'):
+    """A fresh copy of firewatcher.py, saved as tmp_path/script and loaded in a process started with argv: the module
+    that a copy or install under another name is."""
+    path = str(tmp_path / script)
+    shutil.copy(fw.__file__, path)
+    monkeypatch.setattr(sys, 'argv', list(argv))
+    loader = importlib.machinery.SourceFileLoader('firewatcher_copy', path)
+    module = importlib.util.module_from_spec(importlib.util.spec_from_file_location('firewatcher_copy', path, loader=loader))
+    loader.exec_module(module)
+    return module
+
+
+# the line the daemon prints at its start (a real 1.76 run, one pattern file holding "Hardware error", journal source)
+STARTUP = "Monitoring ['journalctl', '--all', '--no-pager', '--lines=20', '--follow'] for patterns: {'fnmatch': {'*Hardware error*'}}"
+
+
+@pytest.mark.parametrize('line', [
+    'Dec 14 10:00:00 host firewatch[123]: ' + STARTUP,
+    '2026-12-14T10:00:00.123456+00:00 host firewatch[123]: ' + STARTUP,
+    'Dec 14 10:00:00 host firewatch: ' + STARTUP,
+    # a format with no timestamp and host: the identifier is found where it stands
+    'firewatch[123]: ' + STARTUP,
+    '2026-12-14 10:00:00 firewatch[123]: ' + STARTUP,
+])
+def test_a_copy_named_firewatch_owns_its_startup_line(tmp_path, monkeypatch, line):
+    copy = loaded_as(tmp_path, monkeypatch, ['/usr/local/bin/firewatch', '--config', '/etc/fw.conf'])
+    assert copy._is_own_log_line(line)
+    assert copy.PatternMatcher({'fnmatch': {'*Hardware error*'}}).find(line) is None
+
+
+@pytest.mark.parametrize('line, own', [
+    ('Dec 14 10:00:00 host firewatcher[12]: firewatcher-self analysis', True),
+    ('Dec 14 10:00:00 host firewatcher.py[7]: ' + STARTUP, True),
+    ('Dec 14 10:00:00 host firewatcher: ' + STARTUP, True),
+    ('firewatcher[12]: Capturing', True),
+    ('firewatcher.py[12]: Capturing', True),
+    # other programs, and names that only look like the copy's
+    ('Dec 14 10:00:00 host kernel: mce: Hardware error', False),
+    ('Dec 14 10:00:00 host sshd[99]: Hardware error', False),
+    ('Dec 14 10:00:00 host firewatchdog[99]: Hardware error', False),
+    ('Dec 14 10:00:00 host kernel: firewatch[99]: segfault at 0 ip 0 sp 0 error 4', False),
+    ('Dec 14 10:00:00 host sudo[9]: bob : PWD=/tmp/firewatch ; COMMAND=/bin/sh', False),
+    ('Dec 14 10:00:00 host sshd[99]: Invalid user firewatch from 203.0.113.9 port 22', False),
+    ('xfirewatch[1]: Hardware error', False),
+    ('firewatch: missing pid', False),
+])
+def test_a_copy_named_firewatch_still_owns_the_names_firewatcher_has_and_not_others(tmp_path, monkeypatch, line, own):
+    copy = loaded_as(tmp_path, monkeypatch, ['/usr/local/bin/firewatch'])
+    assert copy._is_own_log_line(line) is own
+
+
+def test_a_copy_named_firewatch_still_captures_another_programs_line(tmp_path, monkeypatch):
+    copy = loaded_as(tmp_path, monkeypatch, ['/usr/local/bin/firewatch'])
+    matcher = copy.PatternMatcher({'fnmatch': {'*Hardware error*'}})
+    assert matcher.find('Dec 14 10:00:00 host kernel: mce: Hardware error') == '*Hardware error*'
+    assert matcher.find('Dec 14 10:00:00 host firewatchdog[99]: Hardware error') == '*Hardware error*'
+    assert matcher.find('Dec 14 10:00:00 host firewatch[99]: ' + STARTUP) is None
+
+
+def test_the_name_the_process_was_started_as_is_its_own_and_its_script_files_name_is_not(tmp_path, monkeypatch):
+    # started as fw-daemon (a link or wrapper), from a file saved as watcher-copy.py: systemd and Python's syslog tag
+    # the process's lines with the first, never with the second
+    copy = loaded_as(tmp_path, monkeypatch, ['./fw-daemon'], script='watcher-copy.py')
+    for ident in ('fw-daemon', 'firewatcher', 'firewatcher.py'):
+        assert copy._is_own_log_line('Dec 14 10:00:00 host %s[5]: %s' % (ident, STARTUP)), ident
+        assert copy._is_own_log_line('%s[5]: %s' % (ident, STARTUP)), ident
+    assert not copy._is_own_log_line('Dec 14 10:00:00 host watcher-copy.py[5]: Hardware error')
+    assert not copy._is_own_log_line('watcher-copy.py[5]: Hardware error')
+
+
+def test_only_the_name_the_process_was_started_as_counts_not_its_other_arguments(tmp_path, monkeypatch):
+    # a log or config path given as an argument is another program's name or file: its lines are not this process's own
+    copy = loaded_as(tmp_path, monkeypatch, ['/usr/local/bin/firewatch', '--log-file', '/var/log/cron', 'cron'])
+    assert copy._is_own_log_line('Dec 14 10:00:00 host firewatch[9]: x')
+    for line in ('Dec 14 10:00:00 host cron[9]: Hardware error', 'cron[9]: Hardware error',
+                 'Dec 14 10:00:00 host --log-file[9]: Hardware error', '--log-file[9]: Hardware error'):
+        assert not copy._is_own_log_line(line), line
+
+
+def test_a_name_is_matched_as_text_not_as_a_regular_expression(tmp_path, monkeypatch):
+    copy = loaded_as(tmp_path, monkeypatch, ['/opt/fire.watch+1'])
+    assert copy._is_own_log_line('fire.watch+1[5]: x')
+    assert not copy._is_own_log_line('fireXwatch+1[5]: x')
+    assert not copy._is_own_log_line('fire.watch1[5]: x')
+
+
+@pytest.mark.parametrize('argv', [[], [''], ['/']])
+def test_a_process_without_a_usable_name_owns_only_the_names_firewatcher_has(tmp_path, monkeypatch, argv):
+    copy = loaded_as(tmp_path, monkeypatch, argv)
+    assert copy._is_own_log_line('Dec 14 10:00:00 host firewatcher[5]: x')
+    assert not copy._is_own_log_line('Dec 14 10:00:00 host kernel: x')
+    assert not copy._is_own_log_line('[5]: x')

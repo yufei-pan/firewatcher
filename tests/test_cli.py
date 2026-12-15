@@ -113,7 +113,7 @@ def test_parser_rejects_conflicting_service_flags():
 def test_module_has_no_nebula_product_name():
     src = open(fw.__file__, encoding='utf-8').read().lower()
     assert 'nebula' not in src
-    assert fw.version == '1.75'
+    assert fw.version == '1.76'
     assert fw.__version__ == fw.version
 
 
@@ -249,6 +249,49 @@ def test_sigterm_finishes_the_open_capture(tmp_path):
     assert proc.returncode == 0, output
     assert 'Exiting.' in output
     assert 'End of capture' in next(out.rglob('hit_*.log')).read_text()
+
+
+def run_script(script, *args):
+    """A copy of firewatcher.py run by the interpreter (sys.executable SCRIPT, so sys.argv[0] is the copy's own path): (exit
+    status, its output)."""
+    proc = subprocess.run([sys.executable, str(script)] + [str(arg) for arg in args], stdin=subprocess.DEVNULL,
+                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True, timeout=60)
+    return proc.returncode, proc.stdout
+
+
+def test_a_copy_run_under_another_name_does_not_capture_its_own_startup_line(tmp_path):
+    # GitHub issue 3: systemd tags what a service prints with its executable's file name, so a copy named firewatch has
+    # its "Monitoring ... for patterns: ..." line in the journal as firewatch[PID]. 1.75 read it back as an incident
+    # whenever a pattern occurs in that text (the pattern text is in it). Here the copy runs as `sys.executable COPY`
+    # and the journal's tag is simulated: its output is fed back as a log file whose lines carry the tag firewatch[123].
+    copy = tmp_path / 'bin' / 'firewatch'
+    copy.parent.mkdir()
+    copy.write_bytes((ROOT / 'firewatcher.py').read_bytes())
+    pat = tmp_path / 'p.txt'
+    pat.write_text('Hardware error\n')
+    conf = tmp_path / 'empty.conf'
+    conf.write_text('')
+
+    def watch(log_text, name):
+        log = tmp_path / (name + '.log')
+        log.write_text(log_text)
+        out = tmp_path / name
+        rc, output = run_script(copy, '--config', conf, '--filter-only', '-t', '1', '--log-file', log, '-o', out,
+                                '--fallback-folder', '', pat)
+        assert rc == 0 and 'Traceback' not in output, output
+        return incident_logs(out), output
+
+    # what the copy prints at its start (its real output), then fed back with the tag systemd gives a service that starts
+    # the copy itself (a simulated tag)
+    _, startup = watch('nothing\n', 'first')
+    assert 'Monitoring' in startup and 'Hardware error' in startup
+    own = ''.join('Dec 14 10:00:00 host firewatch[123]: %s\n' % line for line in startup.splitlines())
+    logs, _ = watch(own, 'own')
+    assert logs == []
+    # another program's line is still a capture, with the copy's own lines around it
+    logs, _ = watch(own + 'Dec 14 10:00:01 host kernel: mce: Hardware error on cpu 3\n', 'other')
+    assert len(logs) == 1
+    assert 'kernel: mce: Hardware error on cpu 3' in logs[0].read_text()
 
 
 class _Stdin(object):
