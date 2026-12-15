@@ -67,6 +67,13 @@ JOURNALD_STDOUT = '/run/systemd/journal/stdout'
 # (a unit's defaults, so the stored PRIORITY and SYSLOG_FACILITY are a unit's); nothing forwarded to syslog, kmsg or the
 # console. Read alike by journald 219, 239 and 257 (measured 2026-12-15).
 _OWN_STREAM_HEADER = b'firewatcher\n\n30\n1\n0\n0\n0\n'
+# The send buffer systemd gives a unit's stream (SNDBUF_SIZE, 8 MiB), so that while journald does not read (busy, stopped)
+# firewatcher's prints wait as long as a unit's would: the kernel's default (net.core.wmem_default, 212,992 bytes) took
+# about 27,600 bytes of 100-byte lines before a print blocked (measured 2026-12-15). Set with SO_SNDBUFFORCE (Linux's
+# option 32, which Python names nowhere), as systemd does, which passes net.core.wmem_max where the process may
+# (CAP_NET_ADMIN, root's); elsewhere the kernel's default stays.
+_OWN_STREAM_SNDBUF = 8 * 1024 * 1024
+_SO_SNDBUFFORCE = 32
 # Where firewatcher remembers how far it read the journal, so a restart resumes there.
 DEFAULT_POSITION_FILE = '/var/lib/firewatcher/journal.position'
 # At start, the most seconds of journal read back: lines logged while firewatcher was stopped, and context.
@@ -2973,6 +2980,8 @@ def _tag_own_output():
 	try:
 		if streams:
 			with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as own:
+				with contextlib.suppress(OSError):
+					own.setsockopt(socket.SOL_SOCKET, _SO_SNDBUFFORCE, _OWN_STREAM_SNDBUF)
 				own.connect(JOURNALD_STDOUT)
 				own.sendall(_OWN_STREAM_HEADER)
 				for fd in streams:

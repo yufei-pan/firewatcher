@@ -434,6 +434,63 @@ def test_where_its_own_stream_cannot_be_opened_the_output_stays_and_one_line_say
     assert fw._output_untagged is True
 
 
+@pytest.mark.skipif(not sys.platform.startswith('linux'), reason="SO_SNDBUFFORCE is Linux's (and journald with it)")
+def test_its_own_stream_gets_the_send_buffer_systemd_gives_a_units_where_the_kernel_allows_it(fake_journald, capsys):
+    # systemd gives a unit's stream 8 MiB with SO_SNDBUFFORCE (32), which needs CAP_NET_ADMIN; firewatcher asks the same
+    # for its own, and keeps the kernel's default where it may not (no error, no line): what the real kernel answers here
+    # decides which this run sees (the kernel doubles a buffer it is given, for its own bookkeeping)
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
+        default = probe.getsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF)
+        try:
+            probe.setsockopt(socket.SOL_SOCKET, 32, 8 * 1024 * 1024)
+            allowed = True
+        except PermissionError:
+            allowed = False
+    client, given = connected(fake_journald)
+    try:
+        with standard_fds(client.fileno(), client.fileno()):
+            fw._tag_own_output()
+            with socket.fromfd(1, socket.AF_UNIX, socket.SOCK_STREAM) as own:
+                sndbuf = own.getsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF)
+        own = next_connection(fake_journald)
+        assert own is not None and received(own, len(HEADER)) == HEADER
+        own.close()
+    finally:
+        client.close()
+        given.close()
+    assert sndbuf == (2 * 8 * 1024 * 1024 if allowed else default)
+    assert capsys.readouterr().err == '' and fw._output_untagged is False
+
+
+def test_a_send_buffer_refused_leaves_the_stream_as_the_kernel_gives_it(fake_journald, monkeypatch, capsys):
+    # the option is asked once, on the new stream before it connects, and a refusal (EPERM, or a kernel without the option)
+    # is not a failure to open the stream
+    asked = []
+    real = socket.socket.setsockopt
+
+    def refused(self, level, option, value):
+        asked.append((level, option, value))
+        if option == 32:
+            raise OSError(errno.EPERM, 'Operation not permitted')
+        return real(self, level, option, value)
+
+    monkeypatch.setattr(socket.socket, 'setsockopt', refused)
+    client, given = connected(fake_journald)
+    try:
+        with standard_fds(client.fileno(), client.fileno()):
+            before = identity(1)
+            fw._tag_own_output()
+            assert identity(1) != before
+        own = next_connection(fake_journald)
+        assert own is not None and received(own, len(HEADER)) == HEADER
+        own.close()
+    finally:
+        client.close()
+        given.close()
+    assert asked == [(socket.SOL_SOCKET, 32, 8 * 1024 * 1024)]
+    assert capsys.readouterr().err == '' and fw._output_untagged is False
+
+
 def test_main_opens_its_stream_before_anything_else(monkeypatch):
     # first in main, before the options are read, so that every line of the run carries the identifier: --version's and
     # a refused option's included
