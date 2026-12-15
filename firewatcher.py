@@ -2983,10 +2983,14 @@ def _quote_unit_arg(value, program=False):
 
 
 # ExecStart= with a program, --config PATH and nothing else; after an interpreter (a program whose base name starts with
-# python, as 1.78 writes it), one more word that is no flag, the file it runs. Each word as _quote_unit_arg writes it, and
-# never empty: bare (no whitespace, quote or backslash) or in double quotes, with a backslash before each escaped character
-_UNIT_WORD = r'(?:[^\s"\'\\]+|"(?:[^"\\\r]|\\.)+")'
-_UNIT_PYTHON = r'(?:(?:[^\s"\'\\]*/)?python[^\s"\'\\/]*|"(?:(?:[^"\\\r]|\\.)*/)?python(?:[^"\\\r/]|\\.)*")'
+# python, pypy or platform-python, the interpreters resolve_command can name: CPython, PyPy and EL8's system Python; as 1.78
+# writes it), one more word that is no flag, the file it runs. Each word as _quote_unit_arg writes it, and never empty:
+# bare (no whitespace, quote or backslash, and not the lone ; it quotes, which ends a command in systemd) or in double
+# quotes, with a backslash before each escaped character
+_UNIT_WORD = r'(?:(?!;(?: |\Z))[^\s"\'\\]+|"(?:[^"\\\r]|\\.)+")'
+_UNIT_INTERPRETER = r'(?:python|pypy|platform-python)'
+_UNIT_PYTHON = (r'(?:(?:[^\s"\'\\]*/)?%(i)s[^\s"\'\\/]*|"(?:(?:[^"\\\r]|\\.)*/)?%(i)s(?:[^"\\\r/]|\\.)*")'
+                % {'i': _UNIT_INTERPRETER})
 _CONFIG_ONLY_EXEC_START = re.compile(r'ExecStart=(?:%s (?!"?-)%s|%s) --config %s\Z' % (_UNIT_PYTHON, _UNIT_WORD, _UNIT_WORD,
                                                                                     _UNIT_WORD))
 
@@ -2994,11 +2998,11 @@ _CONFIG_ONLY_EXEC_START = re.compile(r'ExecStart=(?:%s (?!"?-)%s|%s) --config %s
 def _names_only_config(unit):
 	"""Whether a unit file's bytes run the program with nothing but --config PATH, as 1.74 and later write it, by this
 	rule only: one line starts with ExecStart (ExecStartPre= and the like count), and it is ExecStart= with the program,
-	then, only where its base name starts with python, one word that is no flag (the file the interpreter runs, as 1.78
-	writes it), --config and the path, each word as _quote_unit_arg writes it and none empty. A unit 1.73 or earlier wrote
-	over a config holds the setting flags given (the ntfy URL among them) on its ExecStart, so it is not one; nor is one in
-	any other form (a program that is no interpreter, with a word of its own, is a hand-written unit), or that is not
-	UTF-8."""
+	then, only where its base name starts with python, pypy or platform-python, one word that is no flag (the file the
+	interpreter runs, as 1.78 writes it), --config and the path, each word as _quote_unit_arg writes it and none empty (a
+	bare ; is not a word it writes). A unit 1.73 or earlier wrote over a config holds the setting flags given (the ntfy
+	URL among them) on its ExecStart, so it is not one; nor is one in any other form (a program that is no interpreter,
+	with a word of its own, is a hand-written unit), or that is not UTF-8."""
 	try:
 		lines = unit.decode('utf-8').split('\n')
 	except UnicodeDecodeError:
@@ -3024,11 +3028,16 @@ def render_unit_file(args, command=None):
 	and then names only the config file, which holds every setting (any local user can read a unit, and the config is
 	0600). ValueError where the command has no program (resolve_command knows no interpreter): no route to a unit, the
 	install, --no-enable and --print-unit included, writes an ExecStart that systemd rejects."""
-	resolved, _raw = _prepare_unit_settings(args)
+	resolved, raw = _prepare_unit_settings(args)
 	command = list(command or resolve_command())
 	if not command[0]:
+		# the remedy names the options that were run: a bare `python3 FILE` starts the monitor, not the install
+		options = '--print-unit' if getattr(raw, 'print_unit', False) else '--install-service'
+		if resolved.no_enable and options == '--install-service':
+			options += ' --no-enable'
 		raise ValueError(f"the unit would run {command[-1]} with this process's Python, whose path is not known (sys.executable "
-						 f"is empty and /proc/self/exe cannot be read; start it as /path/to/python3 {shlex.quote(command[-1])})")
+						 f"is empty and /proc/self/exe cannot be read; start it as /path/to/python3 "
+						 f"{shlex.quote(command[-1])} {options})")
 	words = command + ['--config', resolved.config_path]
 	exec_start = ' '.join([_quote_unit_arg(words[0], program=True)] + [_quote_unit_arg(word) for word in words[1:]])
 	after = ['network-online.target']

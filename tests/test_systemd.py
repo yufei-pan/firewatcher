@@ -236,10 +236,11 @@ def kernel_exe(monkeypatch, link):
 
 @pytest.mark.parametrize('interpreter', ['', None])
 def test_with_no_interpreter_path_the_unit_names_the_executable_the_kernel_ran(tmp_path, monkeypatch, interpreter):
-    # sys.executable is empty where Python cannot tell its own path (`env -i python3 FILE`, measured on 3.6, 3.11 and 3.14),
-    # and /proc/self/exe, which _OwnEntries reads too, is the executable the kernel ran: the unit names that (without the
-    # ' (deleted)' a replaced one shows). A '#!' line alone is no pip command then, an executable file included: no
-    # interpreter is known to compare it with, and it would run alone, by whatever its own #! line names.
+    # sys.executable is empty where Python cannot tell its own path (`env -i python3 FILE`: the real-process test below
+    # runs one, and skips on a Python that finds its path anyway), and /proc/self/exe, which _OwnEntries reads too, is the
+    # executable the kernel ran: the unit names that (without the ' (deleted)' a replaced one shows). A '#!' line alone is
+    # no pip command then, an executable file included: no interpreter is known to compare it with, and it would run
+    # alone, by whatever its own #! line names.
     kernel_exe(monkeypatch, b'/usr/bin/python3.11 (deleted)')
     for mode in (0o755, 0o644):
         command = tmp_path / ('firewatcher-%o' % mode)
@@ -358,9 +359,9 @@ def test_a_copy_installs_through_the_installs_interpreter_whatever_its_mode_and_
 @pytest.mark.parametrize('mode, first_line', [
     (0o644, None),
     (0o755, None),
-    # a copy that says #!/usr/bin/env python3 on a host with only python3.11 (`env -i` finds python3 where systemd does, so
-    # this is run as `env -i python3.11 FILE`): with the file alone in the unit it would fail at every start (1.77 refused it
-    # by reading the #! line)
+    # a copy whose #! line names an interpreter this host has no file for (fw-no-such-interpreter here; in life
+    # `#!/usr/bin/env python3` on a host with only python3.11): the file alone in the unit would fail at every start, which
+    # 1.77 refused by reading the #! line, and the unit now runs it through the executable the kernel ran
     (0o755, b'#!/usr/bin/env fw-no-such-interpreter\n'),
 ], ids=['not-executable', 'executable', 'executable-with-a-missing-interpreter'])
 def test_with_no_interpreter_path_the_install_runs_any_copy_through_the_executable_the_kernel_ran(
@@ -385,7 +386,8 @@ def test_with_no_interpreter_path_the_install_runs_any_copy_through_the_executab
 def test_with_no_interpreter_known_at_all_no_route_makes_a_unit_with_an_empty_program(tmp_path, monkeypatch, capsys, route):
     # sys.executable is empty and /proc/self/exe cannot be read: nothing a later deploy brings says what runs the file, and
     # systemd rejects an ExecStart whose program is empty ("Empty path in command line"), so the install, --no-enable and
-    # --print-unit all refuse (exit 2, nothing written) with the remedy
+    # --print-unit all refuse (exit 2, nothing written) with the remedy, which names the option that was run (a bare
+    # `python3 FILE` would start the monitor, not the install)
     folder = tmp_path / 'a dir'  # (a space, which the hint's command line quotes)
     folder.mkdir()
     copy = a_copy(folder / 'firewatch', 0o755)
@@ -397,8 +399,10 @@ def test_with_no_interpreter_known_at_all_no_route_makes_a_unit_with_an_empty_pr
         unit_dir.mkdir()
         unit.write_text(OLD_UNIT)
     calls = []
+    options = {'install': '--install-service', 'no-enable': '--install-service --no-enable',
+               'no-enable-over-a-unit': '--install-service --no-enable', 'print-unit': '--print-unit'}[route]
     problem = ("the unit would run %s with this process's Python, whose path is not known (sys.executable is empty and "
-               "/proc/self/exe cannot be read; start it as /path/to/python3 %s)" % (copy, shlex.quote(str(copy))))
+               "/proc/self/exe cannot be read; start it as /path/to/python3 %s %s)" % (copy, shlex.quote(str(copy)), options))
     flags = ['--no-enable'] if route.startswith('no-enable') else []
     if route == 'print-unit':
         assert fw.main(['--print-unit', '-o', str(tmp_path / 'captures'), P]) == 2
@@ -732,8 +736,10 @@ def test_a_restart_that_fails_and_a_start_that_fails_too_says_the_service_is_sto
 
 
 # the program, or the interpreter and the file, of a unit 1.74 to 1.77 wrote, and of one 1.78 writes (a space in the file's
-# folder, quoted)
-COMMANDS = {'1.74': ('/usr/local/bin/firewatcher',), '1.78': ('/usr/local/bin/python3.11', '/opt/fw tools/firewatch')}
+# folder, quoted), under the other interpreters resolve_command can name too
+COMMANDS = {'1.74': ('/usr/local/bin/firewatcher',), '1.78': ('/usr/local/bin/python3.11', '/opt/fw tools/firewatch'),
+            '1.78-pypy': ('/usr/bin/pypy3', '/opt/fw tools/firewatch'),
+            '1.78-platform-python': ('/usr/libexec/platform-python3.6', '/opt/fw tools/firewatch')}
 
 
 def unit_174(config_path, command=COMMANDS['1.74']):
@@ -765,7 +771,7 @@ def over_a_174_unit(tmp_path, mode=0o640, form='1.74'):
 PUT_BACK = "(its ExecStart has no flag but --config, so it runs the config it names, without this run's unit settings)"
 
 
-@pytest.mark.parametrize('form', ['1.74', '1.78'])
+@pytest.mark.parametrize('form', ['1.74', '1.78', '1.78-pypy', '1.78-platform-python'])
 def test_a_failed_enable_puts_back_the_old_unit_of_a_running_service_that_names_only_the_config_and_starts_nothing(
         tmp_path, capsys, form):
     # The new unit needs a mount that cannot be made. 1.75 as first built left it, so a crash of the running service
@@ -978,8 +984,15 @@ def test_a_put_back_that_is_refused_says_so_and_what_to_run(tmp_path, capsys, mo
     'ExecStart="/opt/my tools/python3.11" /opt/clone/firewatcher.py --config /etc/fw.conf',
     r'ExecStart="/opt/my \"py\" 100%% $dir/python3" /opt/clone/firewatcher.py --config /etc/fw.conf',
     'ExecStart=/opt/venv/bin/python /opt/clone/firewatcher.py --config /etc/fw.conf',
+    # the other interpreters resolve_command can name: PyPy, and EL8's platform-python (1.77 put these back, as a program
+    # with --config alone, and 1.78 writes the file after them)
+    'ExecStart=/usr/bin/pypy3 /opt/clone/firewatcher.py --config /etc/fw.conf',
+    'ExecStart=/usr/libexec/platform-python3.6 /opt/clone/firewatcher.py --config /etc/fw.conf',
+    'ExecStart="/opt/my tools/pypy3.10" /opt/clone/firewatcher.py --config /etc/fw.conf',
+    'ExecStart="/opt/my tools/platform-python" /opt/clone/firewatcher.py --config /etc/fw.conf',
 ], ids=['bare', 'quoted', 'dollar', 'commented-out', 'as-1.74-wrote-it', 'interpreter-and-file', 'quoted-file',
-        'quoted-interpreter-with-a-space', 'quoted-interpreter-with-quotes', 'venv-python'])
+        'quoted-interpreter-with-a-space', 'quoted-interpreter-with-quotes', 'venv-python', 'pypy', 'platform-python',
+        'quoted-pypy', 'quoted-platform-python'])
 def test_a_unit_whose_exec_start_names_only_the_config_is_one_to_put_back(text):
     assert fw._names_only_config(text.encode('utf-8'))
 
@@ -1034,13 +1047,25 @@ def test_a_unit_whose_exec_start_names_only_the_config_is_one_to_put_back(text):
     # python in the folder's name, not the program's
     'ExecStart=/opt/python3/firewatcher /etc/firewatcher/patterns.d --config /etc/fw.conf',
     'ExecStart="/opt/python3/my tools/firewatcher" /etc/firewatcher/patterns.d --config /etc/fw.conf',
+    # a flag between an interpreter and --config (bare, quoted, or with its value after =) is a setting, as for any program:
+    # put back, it would bring the URL onto a line every local user reads
+    'ExecStart=/usr/bin/python3 --ntfy-url=https://ntfy.example/topic --config /etc/fw.conf',
+    'ExecStart="/usr/bin/python3" "-t" --config /etc/fw.conf',
+    'ExecStart=/usr/bin/pypy3 --ntfy-url=https://ntfy.example/topic --config /etc/fw.conf',
+    'ExecStart=/usr/libexec/platform-python3.6 -t 60 --config /etc/fw.conf',
+    # a bare ; word ends the command in systemd, and _quote_unit_arg never writes one (it quotes it): a hand-written line
+    'ExecStart=; --config /etc/fw.conf',
+    'ExecStart=/usr/bin/python3 ; --config /etc/fw.conf',
+    'ExecStart=/usr/bin/firewatcher --config ;',
 ], ids=['1.73', 'a-flag-after', 'the-topic-after', 'a-flag-before', 'no-config', 'config-equals', 'trailing-space',
         'two-spaces', 'indented', 'spaced-equals', 'windows-line-ends', 'continued', 'continued-in-a-word', 'quoted-flags',
         'open-quote', 'single-quotes', 'two-exec-starts', 'exec-start-pre', 'emptied-and-set-again', 'exec-start-post',
         'indented-second-exec-start', 'single-quote-in-a-word', 'double-quote-in-a-word', 'no-exec-start', 'empty',
         'flag-equals-before', 'quoted-flag-before', 'lone-flag-before', 'two-words-before', 'interpreter-and-a-flag-after',
         'empty-program-and-file', 'empty-program', 'empty-file', 'empty-config', 'a-word-before-a-program-that-is-no-interpreter',
-        'a-word-before-a-quoted-program-that-is-no-interpreter', 'python-in-the-folder', 'python-in-the-quoted-folder'])
+        'a-word-before-a-quoted-program-that-is-no-interpreter', 'python-in-the-folder', 'python-in-the-quoted-folder',
+        'python-and-a-flag-equals', 'python-and-a-quoted-flag', 'pypy-and-a-flag', 'platform-python-and-a-flag',
+        'a-lone-semicolon-for-the-program', 'a-lone-semicolon-for-the-file', 'a-lone-semicolon-for-the-config'])
 def test_a_unit_whose_exec_start_names_more_than_the_config_is_not(text):
     assert not fw._names_only_config(text.encode('utf-8'))
 
@@ -1054,9 +1079,16 @@ def test_every_unit_this_version_writes_is_one_to_put_back(tmp_path):
     for path in (str(tmp_path / 'fw.conf'), str(tmp_path / 'a b "c" 100% $x \\ d.conf')):
         with open(path, 'w') as config:
             config.write('[watch]\npatterns = %s\n' % P)
-        for command in (['/usr/local/bin/firewatcher'], ['/opt/my "fw" 100% $dir/firewatcher'],
+        # (every interpreter resolve_command can name: python*, pypy*, platform-python*, as sys.executable or the kernel's
+        # link gives it; and a word that is only a ;, which is quoted)
+        for command in (['/usr/local/bin/firewatcher'], ['/opt/my "fw" 100% $dir/firewatcher'], [';'],
                         ['/usr/local/bin/python3.11', '/opt/my "fw" 100% $dir/-firewatcher'],
-                        ['/opt/my "py" 100% $dir/python3', '/usr/local/bin/firewatcher']):
+                        ['/opt/my "py" 100% $dir/python3', '/usr/local/bin/firewatcher'],
+                        ['/usr/bin/pypy3', '/opt/clone/firewatcher.py'],
+                        ['/opt/my "py" 100% $dir/pypy3.10', '/opt/clone/firewatcher.py'],
+                        ['/usr/libexec/platform-python3.6', '/opt/clone/firewatcher.py'],
+                        ['/opt/my "py" 100% $dir/platform-python', '/opt/clone/firewatcher.py'],
+                        ['/usr/bin/python3', ';']):
             text = fw.render_unit_file(parse_cli(['--print-unit', '--config', path]), command=command)
             assert fw._names_only_config(text.encode('utf-8')), text
             # and its ExecStart is read back as these words
