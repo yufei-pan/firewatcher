@@ -4,6 +4,7 @@ import io
 import os
 import re
 import sys
+import time
 
 import pytest
 
@@ -12,14 +13,17 @@ from conftest import incident_logs
 from test_matching import loaded_as
 from test_position import FakeJournalctl, FOLLOW, T, cursor
 
-# The facts of the process the tests below pretend to be: a copy started as firewatch, run by Python 3.11
+# The facts of the process the tests below pretend to be: a copy started as firewatch, run by Python 3.11, since 5000000
+# microseconds on journald's monotonic clock
 THIS = dict(pid='4242', boot='c' * 32, comm='python3', exe='/usr/bin/python3.11', started_as='firewatch')
+STARTED = 5000000
+AFTER = str(STARTED + 1)
 
 
 def judge(**facts):
     values = dict(THIS, **facts)
     return fw._OwnEntries(*(None if values[name] is None else values[name].encode()
-                            for name in ('pid', 'boot', 'comm', 'exe', 'started_as')))
+                            for name in ('pid', 'boot', 'comm', 'exe', 'started_as')), started=STARTED)
 
 
 def fields(**values):
@@ -33,18 +37,29 @@ def fields(**values):
     (dict(SYSLOG_IDENTIFIER='firewatcher', _PID='9', _BOOT_ID='d' * 32, _COMM='tar', _EXE='/usr/bin/tar'), True),
     (dict(SYSLOG_IDENTIFIER='firewatcher.py', _PID='9'), True),
     (dict(SYSLOG_IDENTIFIER='firewatcher'), True),
-    # R2: this process, under any name
-    (dict(SYSLOG_IDENTIFIER='python3', _PID='4242', _BOOT_ID='c' * 32, _COMM='python3', _EXE='/usr/bin/python3.11'), True),
-    (dict(SYSLOG_IDENTIFIER='env', _PID='4242', _BOOT_ID='c' * 32, _COMM='python3'), True),
-    (dict(_PID='4242', _BOOT_ID='c' * 32, _COMM='python3'), True),
+    # R2: this process, under any name, logged since it started (at its start, or after)
+    (dict(SYSLOG_IDENTIFIER='python3', _PID='4242', _BOOT_ID='c' * 32, _COMM='python3', _EXE='/usr/bin/python3.11',
+          __MONOTONIC_TIMESTAMP=AFTER), True),
+    (dict(SYSLOG_IDENTIFIER='env', _PID='4242', _BOOT_ID='c' * 32, _COMM='python3', __MONOTONIC_TIMESTAMP=AFTER), True),
+    (dict(_PID='4242', _BOOT_ID='c' * 32, _COMM='python3', __MONOTONIC_TIMESTAMP=AFTER), True),
+    (dict(_PID='4242', _BOOT_ID='c' * 32, _COMM='python3', __MONOTONIC_TIMESTAMP=str(STARTED)), True),
     # its PID in another boot; a container's PID 1 and the host's systemd[1] (another process name); a field missing
-    (dict(SYSLOG_IDENTIFIER='python3', _PID='4242', _BOOT_ID='d' * 32, _COMM='python3'), False),
-    (dict(SYSLOG_IDENTIFIER='systemd', _PID='4242', _BOOT_ID='c' * 32, _COMM='systemd', _EXE='/usr/lib/systemd/systemd'), False),
-    (dict(SYSLOG_IDENTIFIER='python3', _PID='4242', _BOOT_ID='c' * 32), False),
-    (dict(SYSLOG_IDENTIFIER='python3', _PID='4242', _COMM='python3'), False),
-    (dict(SYSLOG_IDENTIFIER='python3', _BOOT_ID='c' * 32, _COMM='python3'), False),
+    (dict(SYSLOG_IDENTIFIER='python3', _PID='4242', _BOOT_ID='d' * 32, _COMM='python3', __MONOTONIC_TIMESTAMP=AFTER), False),
+    (dict(SYSLOG_IDENTIFIER='systemd', _PID='4242', _BOOT_ID='c' * 32, _COMM='systemd', _EXE='/usr/lib/systemd/systemd',
+          __MONOTONIC_TIMESTAMP=AFTER), False),
+    (dict(SYSLOG_IDENTIFIER='python3', _PID='4242', _BOOT_ID='c' * 32, __MONOTONIC_TIMESTAMP=AFTER), False),
+    (dict(SYSLOG_IDENTIFIER='python3', _PID='4242', _COMM='python3', __MONOTONIC_TIMESTAMP=AFTER), False),
+    (dict(SYSLOG_IDENTIFIER='python3', _BOOT_ID='c' * 32, _COMM='python3', __MONOTONIC_TIMESTAMP=AFTER), False),
+    # the same PID, boot and process name before this process started (PIDs repeat within a boot): another process; and a
+    # timestamp that is missing or is no number
+    (dict(SYSLOG_IDENTIFIER='python3', _PID='4242', _BOOT_ID='c' * 32, _COMM='python3', __MONOTONIC_TIMESTAMP=str(STARTED - 1)), False),
+    (dict(SYSLOG_IDENTIFIER='python3', _PID='4242', _BOOT_ID='c' * 32, _COMM='python3'), False),
+    (dict(SYSLOG_IDENTIFIER='python3', _PID='4242', _BOOT_ID='c' * 32, _COMM='python3', __MONOTONIC_TIMESTAMP=''), False),
+    (dict(SYSLOG_IDENTIFIER='python3', _PID='4242', _BOOT_ID='c' * 32, _COMM='python3', __MONOTONIC_TIMESTAMP='-' + AFTER), False),
+    (dict(SYSLOG_IDENTIFIER='python3', _PID='4242', _BOOT_ID='c' * 32, _COMM='python3', __MONOTONIC_TIMESTAMP='6e6'), False),
     # a writer can name any PID: only journald's _PID counts
-    (dict(SYSLOG_IDENTIFIER='python3', SYSLOG_PID='4242', _PID='77', _BOOT_ID='c' * 32, _COMM='python3'), False),
+    (dict(SYSLOG_IDENTIFIER='python3', SYSLOG_PID='4242', _PID='77', _BOOT_ID='c' * 32, _COMM='python3',
+          __MONOTONIC_TIMESTAMP=AFTER), False),
     # R3: an earlier run of the copy, under the name it was started as, with its executable
     (dict(SYSLOG_IDENTIFIER='firewatch', _PID='77', _BOOT_ID='d' * 32, _COMM='python3', _EXE='/usr/bin/python3.11'), True),
     # a program of that name: another executable, or none recorded (it ended before journald looked)
@@ -53,6 +68,9 @@ def fields(**values):
     # the interpreter under another name: another Python program
     (dict(SYSLOG_IDENTIFIER='python3', _PID='77', _COMM='python3', _EXE='/usr/bin/python3.11'), False),
     (dict(SYSLOG_IDENTIFIER='sshd', _PID='77', _COMM='sshd', _EXE='/usr/sbin/sshd'), False),
+    # no name at all: this process's executable alone says nothing, whatever else the entry has
+    (dict(_PID='77', _EXE='/usr/bin/python3.11'), False),
+    (dict(_PID='77', _BOOT_ID='d' * 32, _COMM='python3', _EXE='/usr/bin/python3.11'), False),
     # names that only look like firewatcher's
     (dict(SYSLOG_IDENTIFIER='Firewatcher', _PID='9'), False),
     (dict(SYSLOG_IDENTIFIER='firewatcher-self', _PID='9'), False),
@@ -66,7 +84,7 @@ def test_an_entry_is_own_by_its_fields(entry, own):
 @pytest.mark.parametrize('missing, field', [('boot', '_BOOT_ID'), ('comm', '_COMM')])
 def test_this_process_must_be_known_for_r2(missing, field):
     # a fact that cannot be read (no /proc) matches no entry, not even one without that field
-    entry = dict(SYSLOG_IDENTIFIER='python3', _PID='4242', _BOOT_ID='c' * 32, _COMM='python3')
+    entry = dict(SYSLOG_IDENTIFIER='python3', _PID='4242', _BOOT_ID='c' * 32, _COMM='python3', __MONOTONIC_TIMESTAMP=AFTER)
     assert judge()(fields(**entry)) is True
     assert judge(**{missing: None})(fields(**entry)) is False
     del entry[field]
@@ -91,6 +109,8 @@ def test_this_process_is_read_as_journald_reads_it(monkeypatch):
         assert this.boot == handle.read().strip().replace(b'-', b'') and len(this.boot) == 32
     assert this.exe == os.readlink(b'/proc/self/exe')
     assert this.started_as == os.fsencode(os.path.basename(sys.argv[0]))
+    # its start, on the clock and in the unit of journald's __MONOTONIC_TIMESTAMP, taken once as the module was imported
+    assert this.started == fw._STARTED_MONOTONIC and 0 < this.started <= int(time.monotonic() * 1000000)
     # an executable replaced while it runs (a package upgrade) reads with ' (deleted)', which journald drops
     real = os.readlink
     monkeypatch.setattr(fw.os, 'readlink', lambda path: b'/usr/bin/python3.11 (deleted)' if path == b'/proc/self/exe' else real(path))
@@ -202,7 +222,8 @@ def watch(tmp_path, monkeypatch, *entries, module=fw):
 def test_its_own_entry_under_the_interpreters_name_is_not_matched(tmp_path, monkeypatch):
     # (a): ExecStart=/usr/bin/python3 /path/firewatch tags the service python3; 1.76 read its startup line back
     pid, boot, comm, exe = this_process()
-    own = dict(SYSLOG_IDENTIFIER='python3', _PID=pid, _BOOT_ID=boot, _COMM=comm, _EXE=exe)
+    own = dict(SYSLOG_IDENTIFIER='python3', _PID=pid, _BOOT_ID=boot, _COMM=comm, _EXE=exe,
+               __MONOTONIC_TIMESTAMP=str(fw._STARTED_MONOTONIC + 1))
     openers, marked = watch(
         tmp_path, monkeypatch,
         export(1, "Monitoring ['journalctl'] for patterns: {'fnmatch': {'*HIT*'}}", **own),
@@ -213,19 +234,41 @@ def test_its_own_entry_under_the_interpreters_name_is_not_matched(tmp_path, monk
 
 @needs_proc
 def test_its_pid_in_another_boot_or_with_another_process_name_or_a_field_missing_is_matched(tmp_path, monkeypatch):
+    # each entry is logged since this process started, so that the field it differs in is what makes it another's
     pid, boot, comm, exe = this_process()
+    later = str(fw._STARTED_MONOTONIC + 1)
     openers, marked = watch(
         tmp_path, monkeypatch,
-        export(1, 'HIT in another boot', SYSLOG_IDENTIFIER='python3', _PID=pid, _BOOT_ID=other(boot), _COMM=comm),
+        export(1, 'HIT in another boot', SYSLOG_IDENTIFIER='python3', _PID=pid, _BOOT_ID=other(boot), _COMM=comm,
+               __MONOTONIC_TIMESTAMP=later),
         # a container's PID 1 reading the host's journal, and the host's systemd[1]
         export(2, 'HIT from the host systemd', SYSLOG_IDENTIFIER='systemd', _PID=pid, _BOOT_ID=boot,
-               _COMM='systemd' if comm != 'systemd' else 'init'),
-        export(3, 'HIT without a process name', SYSLOG_IDENTIFIER='python3', _PID=pid, _BOOT_ID=boot),
-        export(4, 'HIT without a boot id', SYSLOG_IDENTIFIER='python3', _PID=pid, _COMM=comm),
+               _COMM='systemd' if comm != 'systemd' else 'init', __MONOTONIC_TIMESTAMP=later),
+        export(3, 'HIT without a process name', SYSLOG_IDENTIFIER='python3', _PID=pid, _BOOT_ID=boot,
+               __MONOTONIC_TIMESTAMP=later),
+        export(4, 'HIT without a boot id', SYSLOG_IDENTIFIER='python3', _PID=pid, _COMM=comm, __MONOTONIC_TIMESTAMP=later),
         # a writer names a PID of its choice; journald's own is another
-        export(5, 'HIT naming its PID', SYSLOG_IDENTIFIER='python3', SYSLOG_PID=pid, _PID=other(pid), _BOOT_ID=boot, _COMM=comm))
+        export(5, 'HIT naming its PID', SYSLOG_IDENTIFIER='python3', SYSLOG_PID=pid, _PID=other(pid), _BOOT_ID=boot,
+               _COMM=comm, __MONOTONIC_TIMESTAMP=later))
     assert openers == ['HIT in another boot']
     assert marked == ['HIT from the host systemd', 'HIT without a process name', 'HIT without a boot id', 'HIT naming its PID']
+
+
+@needs_proc
+def test_an_entry_of_its_pid_logged_before_it_started_or_without_a_time_is_matched(tmp_path, monkeypatch):
+    # PIDs repeat within a boot, and a resume reads every entry after the saved one: another python3 that had this PID
+    # earlier in the boot is another process (1.77 as first built took its lines for its own and skipped them)
+    pid, boot, comm, exe = this_process()
+    same = dict(SYSLOG_IDENTIFIER='python3', _PID=pid, _BOOT_ID=boot, _COMM=comm, _EXE=exe)
+    openers, marked = watch(
+        tmp_path, monkeypatch,
+        export(1, 'HIT from an earlier process with this PID', __MONOTONIC_TIMESTAMP=str(fw._STARTED_MONOTONIC - 1), **same),
+        export(2, 'HIT with no time', **same),
+        export(3, 'HIT with a time that is no number', __MONOTONIC_TIMESTAMP='soon', **same),
+        export(4, 'HIT at the very start of this process', __MONOTONIC_TIMESTAMP=str(fw._STARTED_MONOTONIC), **same),
+        export(5, 'HIT from this process, a moment later', __MONOTONIC_TIMESTAMP=str(fw._STARTED_MONOTONIC + 1), **same))
+    assert openers == ['HIT from an earlier process with this PID']
+    assert marked == ['HIT with no time', 'HIT with a time that is no number']
 
 
 @needs_proc

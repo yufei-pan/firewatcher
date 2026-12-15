@@ -93,6 +93,9 @@ _FIREWATCHER_IDENTS = ('firewatcher', 'firewatcher.py')
 # of its executable (the default SyslogIdentifier), so a script that systemd starts itself under another name
 # ('firewatch') prints under that name.
 _STARTED_AS = os.path.basename(sys.argv[0]) if sys.argv else ''
+# This process's start on CLOCK_MONOTONIC in microseconds, the clock and unit of a journal entry's __MONOTONIC_TIMESTAMP,
+# taken once as the module is imported: every entry the process writes (or a child of it) is logged after it.
+_STARTED_MONOTONIC = int(time.monotonic() * 1000000)
 # The identifiers this process's own lines carry in text (a log file, the journal read without a position), where the
 # text is all there is. A unit that starts the interpreter (ExecStart=/usr/bin/python3 /path/firewatch) is tagged
 # 'python3', which does not count: it needs SyslogIdentifier=firewatcher, or to start the script itself.
@@ -2902,16 +2905,15 @@ def _check_new_unit_name(base):
 
 
 def resolve_executable():
-	"""What the unit runs: the file this process was started as when that is an executable file (a copy or install under
-	any name, the pip command), so the service runs the code whose checks the install ran; else PATH's firewatcher (the
-	module run with python3 -m); else that file as it is."""
-	started = os.path.abspath(sys.argv[0])
-	if os.path.isfile(started) and os.access(started, os.X_OK):
-		return started
-	found = shutil.which('firewatcher')
-	if found:
-		return os.path.abspath(found)
-	return started
+	"""What the unit runs: the file this process was started as (a copy or install under any name, the pip command), so
+	the service runs the code whose checks the install ran; and when the install refuses that file (it has no execute
+	bit), it does not run another one in its place. The exception is the module run with python3 -m firewatcher (the main
+	module has a spec; its file is no program to start): PATH's firewatcher, else that file."""
+	if getattr(sys.modules.get('__main__'), '__spec__', None) is not None:
+		found = shutil.which('firewatcher')
+		if found:
+			return os.path.abspath(found)
+	return os.path.abspath(sys.argv[0])
 
 
 def _quote_unit_arg(value, program=False):
@@ -3093,6 +3095,65 @@ def _render_install(args, raw=None, executable=None):
 	return resolved, raw, unit_name, unit_text, config_text, old_config, _holds_secret(read)
 
 
+# What a #!/usr/bin/env line of a unit's program searches: systemd's built-in PATH for system units, the same in 219 and 257
+# (src/shared/path-util.h, src/basic/path-util.c). The last two directories are on it only where /usr is not merged; where
+# it is, they are links to /usr/bin and /usr/sbin. A unit's own Environment=PATH, or the manager's DefaultEnvironment,
+# would change it: the unit written here sets none.
+_SYSTEMD_PATH = ('/usr/local/sbin', '/usr/local/bin', '/usr/sbin', '/usr/bin', '/sbin', '/bin')
+# The bytes of a script's first line the kernel reads for its #! line (BINPRM_BUF_SIZE: 256 since Linux 5.1, 128 before)
+_SHEBANG_MAX = 256
+
+
+def _is_executable_file(path):
+	return os.path.isfile(path) and os.access(path, os.X_OK)
+
+
+def _interpreter_problem(executable):
+	"""Why the #! line of the script executable names an interpreter that systemd cannot find, or None: an absolute
+	interpreter that is not an executable file, or '#!/usr/bin/env NAME' (also 'env -S NAME ...') where NAME is in none of
+	systemd's folders (_SYSTEMD_PATH; given with a '/', NAME must be an executable file). Not looked at: a file with no
+	#! line, a line longer than the kernel reads, a relative interpreter, and env with options other than -S."""
+	try:
+		with open(executable, 'rb') as handle:
+			first = handle.read(_SHEBANG_MAX)
+	except OSError:
+		return None
+	if not first.startswith(b'#!') or (len(first) == _SHEBANG_MAX and b'\n' not in first):
+		return None
+	words = os.fsdecode(first[2:].split(b'\n', 1)[0]).split()
+	if not words or not words[0].startswith('/'):
+		return None
+	interpreter = words[0]
+	if not _is_executable_file(interpreter):
+		return f"whose #! line names {interpreter}, which is not an executable file"
+	if os.path.basename(interpreter) != 'env':
+		return None
+	rest = [word for word in words[1:] if word != '-S']
+	if not rest or rest[0].startswith('-') or '=' in rest[0]:
+		return None
+	program = rest[0]
+	if '/' in program:
+		found = _is_executable_file(program)
+	else:
+		found = any(_is_executable_file(os.path.join(folder, program)) for folder in _SYSTEMD_PATH)
+	if found:
+		return None
+	return (f"whose #! line runs {program} through env, and none of systemd's folders ({':'.join(_SYSTEMD_PATH)}) has it "
+			f"(name the interpreter by its full path in that line, or install it in one of them)")
+
+
+def _executable_problem(executable):
+	"""Why systemd could not start the unit's executable (it would fail at every start), or None: not an executable file,
+	or a script whose interpreter it cannot find."""
+	if not os.access(executable, os.X_OK):
+		problem = f"the unit would run {executable}, which is not an executable file"
+		if os.path.exists(executable):
+			problem += f" (chmod +x {shlex.quote(executable)})"
+		return problem
+	problem = _interpreter_problem(executable)
+	return f"the unit would run {executable}, {problem}" if problem else None
+
+
 def install_service(args, systemd_available=None, unit_dir=None, systemctl=None, executable=None, raw=None):
 	if systemd_available is None:
 		systemd_available = systemd_is_available()
@@ -3118,11 +3179,9 @@ def install_service(args, systemd_available=None, unit_dir=None, systemctl=None,
 		print(warning if resolved.no_enable else refusal, file=sys.stderr)
 		return not resolved.no_enable
 
-	if not os.access(executable, os.X_OK):
+	problem = _executable_problem(executable)
+	if problem:
 		# the restart at the end would stop a running service for one that cannot start (systemd: 203/EXEC)
-		problem = f"the unit would run {executable}, which is not an executable file"
-		if os.path.exists(executable):
-			problem += f" (chmod +x {shlex.quote(executable)})"
 		if stops('cannot install: ' + problem, 'Warning: ' + problem + ': the service cannot start until it can be run'):
 			return 2
 	config_path = resolved.config_path
@@ -3391,18 +3450,21 @@ def build_parser():
 
 class _OwnEntries(object):
 	"""Whether a journal entry is firewatcher's own, by its fields (names and values as bytes), never by its text.
-	journald sets the fields that start with _ itself; a writer names only itself, in SYSLOG_IDENTIFIER. Own when:
+	journald sets the fields that start with _ itself; a writer names only itself, in SYSLOG_IDENTIFIER (R1 is that name,
+	kept on purpose, as any local user could already hide their own lines so). Own when:
 	(R1) that name is firewatcher's: an earlier run, another firewatcher, its children on a stream so tagged;
-	(R2) _BOOT_ID, _PID and _COMM are this process's, whatever the name (the interpreter's, env's, a wrapper's): the boot
-	id because PIDs repeat across boots, the process name because a container's PID 1 would otherwise take the host's
-	systemd[1]; (R3) the name is the one this process was started under and _EXE is its executable: an earlier run of a
-	copy that systemd started under another name, where a program by that name has another executable. A field that is
-	missing, or a fact of this process that cannot be read, makes its rule not hold."""
+	(R2) _BOOT_ID, _PID and _COMM are this process's, whatever the name (the interpreter's, env's, a wrapper's), and the
+	entry was logged since this process started: the boot id because PIDs repeat across boots, the process name because a
+	container's PID 1 would otherwise take the host's systemd[1], the start because PIDs repeat within a boot and a resume
+	reads the entries of every process since the saved one (__MONOTONIC_TIMESTAMP, journald's CLOCK_MONOTONIC in
+	microseconds, from this boot as the boot id says); (R3) the name is the one this process was started under and _EXE
+	is its executable: an earlier run of a copy that systemd started under another name, where a program by that name has
+	another executable. A field that is missing, or a fact of this process that cannot be read, makes its rule not hold."""
 
 	NAMES = frozenset(name.encode('ascii') for name in _FIREWATCHER_IDENTS)
 
-	def __init__(self, pid, boot, comm, exe, started_as):
-		self.pid, self.boot, self.comm, self.exe, self.started_as = pid, boot, comm, exe, started_as
+	def __init__(self, pid, boot, comm, exe, started_as, started):
+		self.pid, self.boot, self.comm, self.exe, self.started_as, self.started = pid, boot, comm, exe, started_as, started
 
 	@classmethod
 	def of_this_process(cls):
@@ -3423,14 +3485,15 @@ class _OwnEntries(object):
 			if exe.endswith(b' (deleted)'):
 				exe = exe[:-len(b' (deleted)')]
 		return cls(str(os.getpid()).encode('ascii'), boot and boot.replace(b'-', b''), read('/proc/self/comm'), exe or None,
-				   os.fsencode(_STARTED_AS) or None)
+				   os.fsencode(_STARTED_AS) or None, _STARTED_MONOTONIC)
 
 	def __call__(self, fields):
 		name = fields.get(b'SYSLOG_IDENTIFIER')
 		if name in self.NAMES:
 			return True
+		stamp = fields.get(b'__MONOTONIC_TIMESTAMP')
 		if self.boot and self.comm and fields.get(b'_PID') == self.pid and fields.get(b'_BOOT_ID') == self.boot and \
-				fields.get(b'_COMM') == self.comm:
+				fields.get(b'_COMM') == self.comm and stamp is not None and stamp.isdigit() and int(stamp) >= self.started:
 			return True
 		return bool(self.started_as and self.exe) and name == self.started_as and fields.get(b'_EXE') == self.exe
 
@@ -3442,7 +3505,7 @@ class _ExportReader(object):
 	kept; other data is read past in blocks. A line that is neither FIELD=value nor the name of a binary field is passed
 	over. skip_cursor: the first entry is dropped when it is the entry at that cursor (already read before a restart)."""
 
-	FIELDS = frozenset((b'__CURSOR', b'__REALTIME_TIMESTAMP', b'_SOURCE_REALTIME_TIMESTAMP', b'MESSAGE',
+	FIELDS = frozenset((b'__CURSOR', b'__REALTIME_TIMESTAMP', b'__MONOTONIC_TIMESTAMP', b'_SOURCE_REALTIME_TIMESTAMP', b'MESSAGE',
 						b'SYSLOG_IDENTIFIER', b'_COMM', b'_PID', b'SYSLOG_PID', b'_HOSTNAME', b'_BOOT_ID', b'_EXE'))
 
 	def __init__(self, stream, skip_cursor=None, own=None):

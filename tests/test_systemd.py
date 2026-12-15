@@ -1,9 +1,13 @@
 import contextlib
 import errno
+import importlib.machinery
 import os
 import shlex
+import shutil
 import stat
 import subprocess
+import sys
+import types
 
 import pytest
 
@@ -125,29 +129,105 @@ def test_unit_name_sanitized():
         fw.unit_filename('/etc/systemd/system/x.service')
 
 
+def started_as(monkeypatch, argv, module_run=False):
+    """This process as the install sees it when started with argv: by the path of a file (the main module has no spec),
+    or as python3 -m firewatcher (the main module has the spec of firewatcher). The test runner is itself run with -m,
+    which leaves a spec on the real main module."""
+    main = types.ModuleType('__main__')
+    if module_run:
+        main.__spec__ = importlib.machinery.ModuleSpec('firewatcher', None)
+    monkeypatch.setitem(sys.modules, '__main__', main)
+    monkeypatch.setattr(fw.sys, 'argv', argv)
+
+
 def test_the_unit_runs_the_file_the_install_was_started_as(tmp_path, monkeypatch):
     # with firewatcher on PATH (cas-toolbox), a copy installed under another name ran PATH's firewatcher until 1.77, a
-    # version whose checks the install had not run
+    # version whose checks the install had not run; a copy that is not executable ran it in silence, where the install
+    # now refuses it
+    monkeypatch.setattr(fw.shutil, 'which', lambda name: '/usr/bin/firewatcher' if name == 'firewatcher' else None)
+    copies = {}
+    for name, mode in (('firewatch', 0o755), ('firewatch-644', 0o644)):
+        copies[name] = tmp_path / name
+        shutil.copyfile(fw.__file__, str(copies[name]))
+        copies[name].chmod(mode)
+    monkeypatch.chdir(tmp_path)
+    for name, copy in copies.items():
+        started_as(monkeypatch, [str(copy), '--install-service'])
+        assert fw.resolve_executable() == str(copy), name
+        started_as(monkeypatch, ['./' + name])
+        assert fw.resolve_executable() == str(copy), name
+    # no file to run (python3 -c ...), or a folder: that name as it is, refused by the install
+    for started in ('-c', str(tmp_path)):
+        started_as(monkeypatch, [started])
+        assert fw.resolve_executable() == os.path.abspath(started), started
+
+
+def test_python3_m_firewatcher_runs_the_firewatcher_on_path_else_its_file(tmp_path, monkeypatch):
+    # the module run is the one start whose file is no program to start (the wheel's module file is 0644)
+    module = tmp_path / 'firewatcher.py'
+    shutil.copyfile(fw.__file__, str(module))
+    module.chmod(0o644)
+    started_as(monkeypatch, [str(module), '--install-service'], module_run=True)
+    monkeypatch.setattr(fw.shutil, 'which', lambda name: '/usr/bin/firewatcher' if name == 'firewatcher' else None)
+    assert fw.resolve_executable() == '/usr/bin/firewatcher'
+    monkeypatch.setattr(fw.shutil, 'which', lambda name: None)
+    assert fw.resolve_executable() == str(module)
+
+
+@pytest.mark.parametrize('how, mode, on_path, runs', [
+    ('copy', 0o755, True, 'copy'),
+    ('copy', 0o644, True, 'copy'),
+    ('-m', 0o644, True, 'path'),
+    ('-m', 0o644, False, 'copy'),
+])
+def test_the_unit_the_real_command_prints_names_what_the_install_resolves(tmp_path, how, mode, on_path, runs):
+    # the real command with the real file mode, in its own process: the 0755 and 0644 copies started by path, and
+    # python3 -m firewatcher with firewatcher on PATH and without
+    copy = tmp_path / 'firewatch'
+    shutil.copyfile(fw.__file__, str(copy))
+    copy.chmod(mode)
+    bin_dir = tmp_path / 'bin'
+    bin_dir.mkdir()
+    stub = bin_dir / 'firewatcher'
+    stub.write_text('#!/bin/sh\n')
+    stub.chmod(0o755)
+    env = dict(os.environ, PATH=str(bin_dir) if on_path else str(tmp_path / 'nothing'), PYTHONPATH=str(tmp_path))
+    if how == '-m':
+        # the module under its own name, as the wheel installs it
+        module = tmp_path / 'firewatcher.py'
+        copy.rename(module)
+        copy = module
+        command = [sys.executable, '-m', 'firewatcher']
+    else:
+        command = [sys.executable, str(copy)]
+    conf = tmp_path / 'empty.conf'
+    conf.write_text('')
+    result = subprocess.run(command + ['--print-unit', '--config', str(conf), P], cwd=str(tmp_path), env=env,
+                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            universal_newlines=True, timeout=60)
+    assert result.returncode == 0, result.stderr
+    assert exec_start_words(result.stdout)[0] == (str(stub) if runs == 'path' else str(copy))
+
+
+def test_a_copy_that_is_not_executable_is_refused_not_replaced_by_firewatcher_on_path(tmp_path, monkeypatch, capsys):
+    # 1.76 and 1.77 installed PATH's firewatcher here and said nothing
     monkeypatch.setattr(fw.shutil, 'which', lambda name: '/usr/bin/firewatcher' if name == 'firewatcher' else None)
     copy = tmp_path / 'firewatch'
-    copy.write_text('#!/bin/sh\n')
+    shutil.copyfile(fw.__file__, str(copy))
+    copy.chmod(0o644)
+    started_as(monkeypatch, [str(copy), '--install-service'])
+    unit_dir = tmp_path / 'system'
+    calls = []
+    args = parse_cli(['--install-service', '-o', str(tmp_path / 'captures'), P])
+    rc = fw.install_service(args, systemd_available=True, unit_dir=str(unit_dir), systemctl=systemctl_recorder(calls))
+    err = capsys.readouterr().err
+    assert rc == 2 and err == 'cannot install: the unit would run %s, which is not an executable file (chmod +x %s)\n' % (
+        copy, shlex.quote(str(copy)))
+    assert calls == [] and not unit_dir.exists()
+    # made executable, the same command installs a unit that runs the copy
     copy.chmod(0o755)
-    monkeypatch.setattr(fw.sys, 'argv', [str(copy), '--install-service'])
-    assert fw.resolve_executable() == str(copy)
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(fw.sys, 'argv', ['./firewatch'])
-    assert fw.resolve_executable() == str(copy)
-    # not an executable file (python3 -m firewatcher runs the module file, 0644): PATH's
-    module = tmp_path / 'firewatcher.py'
-    module.write_text('')
-    module.chmod(0o644)
-    for started in (str(module), '-c', str(tmp_path)):
-        monkeypatch.setattr(fw.sys, 'argv', [started])
-        assert fw.resolve_executable() == '/usr/bin/firewatcher', started
-    # and with none on PATH, the file as it is
-    monkeypatch.setattr(fw.shutil, 'which', lambda name: None)
-    monkeypatch.setattr(fw.sys, 'argv', [str(module)])
-    assert fw.resolve_executable() == str(module)
+    assert fw.install_service(args, systemd_available=True, unit_dir=str(unit_dir), systemctl=systemctl_recorder(calls)) == 0
+    assert exec_start_words((unit_dir / 'firewatcher.service').read_text())[0] == str(copy)
 
 
 def test_the_unit_tags_what_the_service_prints_firewatcher():
@@ -2477,6 +2557,119 @@ def test_an_executable_that_cannot_be_run_refuses_the_install_before_anything_is
     assert fw.install_service(args, systemd_available=True, unit_dir=str(unit_dir), systemctl=systemctl_recorder(calls),
                               **kwargs) == 0
     assert exec_start_words((unit_dir / 'firewatcher.service').read_text())[0] == str(exe)
+
+
+NO_SUCH = 'fw-no-such-interpreter'
+# systemd's PATH for system units, as built into 219 (src/shared/path-util.h) and 257 (default_PATH() in
+# src/basic/path-util.c): the first four folders, and the last two where /usr is not merged
+SYSTEMD_FOLDERS = '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin'
+
+
+def env_problem(program):
+    return "whose #! line runs %s through env, and none of systemd's folders (%s) has it (name the interpreter by its " \
+           "full path in that line, or install it in one of them)" % (program, SYSTEMD_FOLDERS)
+
+
+def script_with(tmp_path, first_line):
+    """An executable file (0755) whose first line is first_line; its other lines are the shell's."""
+    path = tmp_path / 'fw'
+    path.write_text(first_line + '\nexit 0\n')
+    path.chmod(0o755)
+    return path
+
+
+@pytest.mark.parametrize('first_line, problem', [
+    # an absolute interpreter that is not there, or is no executable file
+    ('#!/nonexistent/python3', 'whose #! line names /nonexistent/python3, which is not an executable file'),
+    ('#!{tmp}/not-executable', 'whose #! line names {tmp}/not-executable, which is not an executable file'),
+    ('#!{tmp}', 'whose #! line names {tmp}, which is not an executable file'),
+    ('#!/nonexistent/python3 -u', 'whose #! line names /nonexistent/python3, which is not an executable file'),
+    # env, which looks the program up on systemd's PATH (EL7 with only python3.11 installed: no python3)
+    ('#!/usr/bin/env ' + NO_SUCH, env_problem(NO_SUCH)),
+    ('#!/usr/bin/env -S ' + NO_SUCH + ' -u', env_problem(NO_SUCH)),
+    ('#!  /usr/bin/env  \t' + NO_SUCH + '  ', env_problem(NO_SUCH)),
+    ('#!/usr/bin/env /nonexistent/python3', env_problem('/nonexistent/python3')),
+    ('#!/usr/bin/env {tmp}/not-executable', env_problem('{tmp}/not-executable')),
+])
+def test_a_script_whose_interpreter_systemd_cannot_find_is_refused_before_anything_is_written(
+        tmp_path, capsys, first_line, problem):
+    # python3.11 /opt/clone/firewatcher.py --install-service, with no python3 on systemd's PATH: 1.77 installed a unit that
+    # failed with status 127 at every start (Restart=always: every 5 s) and said it had succeeded
+    (tmp_path / 'not-executable').write_text('')
+    (tmp_path / 'not-executable').chmod(0o644)
+    exe = script_with(tmp_path, first_line.format(tmp=tmp_path))
+    problem = problem.format(tmp=tmp_path)
+    unit_dir = tmp_path / 'system'
+    out = tmp_path / 'captures'
+    calls = []
+    args = parse_cli(['--install-service', '-o', str(out), P])
+    rc = fw.install_service(args, systemd_available=True, unit_dir=str(unit_dir), systemctl=systemctl_recorder(calls),
+                            executable=str(exe))
+    assert rc == 2
+    assert capsys.readouterr().err == 'cannot install: the unit would run %s, %s\n' % (exe, problem)
+    assert calls == [] and not unit_dir.exists() and not out.exists() and not os.path.exists(fw.DEFAULT_CONFIG_PATH)
+    # under --no-enable, which starts nothing, a warning: the service is started once its interpreter is there
+    rc = fw.install_service(parse_cli(['--install-service', '--no-enable', '-o', str(out), P]), systemd_available=True,
+                            unit_dir=str(unit_dir), systemctl=systemctl_recorder(calls), executable=str(exe))
+    assert rc == 0
+    assert capsys.readouterr().err == 'Warning: the unit would run %s, %s: the service cannot start until it can be run\n' % (
+        exe, problem)
+    assert [call[0] for call in calls] == ['daemon-reload'] and (unit_dir / 'firewatcher.service').exists()
+
+
+@pytest.mark.parametrize('first_line', [
+    '#!/bin/sh',
+    '#!/bin/sh -e',
+    '#!/usr/bin/env sh',
+    '#!/usr/bin/env -S sh -e',
+    '#!/usr/bin/env /bin/sh',
+    # not looked at: no #! line, an empty one, a relative interpreter (as the kernel runs it from systemd's folder), env with
+    # options other than -S or an assignment (which env itself reads), env alone, and a line longer than the kernel reads
+    'echo no shebang',
+    '#!',
+    '#! \t',
+    '#!python3',
+    '#!/usr/bin/env -u HOME ' + NO_SUCH,
+    '#!/usr/bin/env FOO=1 ' + NO_SUCH,
+    '#!/usr/bin/env',
+    '#!/usr/bin/env -S',
+    '#!/usr/bin/env ' + 'x' * 300 + ' ' + NO_SUCH,
+])
+def test_a_script_whose_interpreter_is_found_or_cannot_be_told_installs(tmp_path, capsys, first_line):
+    exe = script_with(tmp_path, first_line)
+    assert fw._interpreter_problem(str(exe)) is None
+    unit_dir = tmp_path / 'system'
+    rc = fw.install_service(parse_cli(['--install-service', '-o', str(tmp_path / 'captures'), P]), systemd_available=True,
+                            unit_dir=str(unit_dir), systemctl=systemctl_recorder([]), executable=str(exe))
+    assert rc == 0, capsys.readouterr().err
+    assert exec_start_words((unit_dir / 'firewatcher.service').read_text())[0] == str(exe)
+
+
+def test_env_looks_for_its_program_in_systemds_folders_only(tmp_path, monkeypatch):
+    # a program the folders of systemd's PATH hold as an executable file; not the install's own PATH, a file with no
+    # execute bit, a folder of that name, or one in a folder not on the list
+    on_path, other_dir = tmp_path / 'usr-bin', tmp_path / 'elsewhere'
+    for folder in (on_path, other_dir):
+        folder.mkdir()
+    monkeypatch.setattr(fw, '_SYSTEMD_PATH', (str(tmp_path / 'missing'), str(on_path)))
+    monkeypatch.setenv('PATH', str(other_dir))
+    exe = script_with(tmp_path, '#!/usr/bin/env fw-prog')
+    problem = fw._interpreter_problem(str(exe))
+    assert problem == "whose #! line runs fw-prog through env, and none of systemd's folders (%s:%s) has it (name the " \
+                      "interpreter by its full path in that line, or install it in one of them)" % (tmp_path / 'missing', on_path)
+    (other_dir / 'fw-prog').write_text('')
+    (other_dir / 'fw-prog').chmod(0o755)
+    assert fw._interpreter_problem(str(exe)) == problem
+    (on_path / 'fw-prog').write_text('')
+    (on_path / 'fw-prog').chmod(0o644)
+    assert fw._interpreter_problem(str(exe)) == problem
+    (on_path / 'fw-prog').unlink()
+    (on_path / 'fw-prog').mkdir()
+    assert fw._interpreter_problem(str(exe)) == problem
+    (on_path / 'fw-prog').rmdir()
+    (on_path / 'fw-prog').write_text('')
+    (on_path / 'fw-prog').chmod(0o755)
+    assert fw._interpreter_problem(str(exe)) is None
 
 
 def test_main_install_refuses_a_bad_mount_path_with_exit_2_and_no_traceback(tmp_path, capsys):

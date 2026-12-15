@@ -71,8 +71,10 @@ class Journal(object):
             self.monotonic += 1000
             fields = dict(SYSLOG_IDENTIFIER='app', _PID='7')
             fields.update(entry[3] if len(entry) > 3 else {})
+            # a __MONOTONIC_TIMESTAMP among the fields replaces the counter (microseconds on the host's clock)
+            monotonic = int(fields.pop('__MONOTONIC_TIMESTAMP', self.monotonic))
             data += ('__REALTIME_TIMESTAMP=%d\n__MONOTONIC_TIMESTAMP=%d\n_BOOT_ID=%s\n_HOSTNAME=h\n%sMESSAGE=%s\n\n' % (
-                int((self.T + at) * 1000000) + 5, self.monotonic, entry[2] if len(entry) > 2 else self.boot,
+                int((self.T + at) * 1000000) + 5, monotonic, entry[2] if len(entry) > 2 else self.boot,
                 ''.join('%s=%s\n' % pair for pair in sorted(fields.items())), text)).encode('utf-8')
         subprocess.run([JOURNAL_REMOTE, '--output=%s' % (self.folder / name), '-'], input=data, check=True,
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -246,8 +248,9 @@ COPY = '#!%s\nimport sys\nsys.path.insert(0, %r)\nimport firewatcher as fw\nfw._
 @pytest.mark.skipif(not os.path.exists('/proc/self/comm'), reason='needs /proc')
 def test_a_copy_tells_its_own_entries_by_their_fields_and_matches_a_program_by_its_name(journal, tmp_path):
     # GitHub issue #3: a copy started as firewatch. Its own entries under any name and an earlier run's under its name
-    # are not matched; a program of that name, and its interpreter under another name, are. 1.76 went by the name alone:
-    # it matched the first and missed the third.
+    # are not matched; a program of that name, its interpreter under another name, and an earlier process with its PID
+    # are. Numbered as written below, 1.76 went by the name alone and matched entry 3 (this process's own) and missed
+    # entry 5 (a program named firewatch); 1.77 as first built, with no check of the time, missed entry 1.
     with open('/proc/sys/kernel/random/boot_id') as handle:
         boot = handle.read().strip().replace('-', '')
     copy = tmp_path / 'bin' / 'firewatch'
@@ -261,24 +264,35 @@ def test_a_copy_tells_its_own_entries_by_their_fields_and_matches_a_program_by_i
             comm = handle.read().strip()
         exe = os.readlink('/proc/%d/exe' % proc.pid)
         now = time.time() - journal.T
-        journal.write('system.journal', *[(now + 0.001 * k, text, boot, fields) for k, (text, fields) in enumerate([
-            ('HIT from another program', {}),
-            ('HIT from this process under the interpreter name', {'SYSLOG_IDENTIFIER': 'python3', '_PID': str(proc.pid), '_COMM': comm, '_EXE': exe}),
+        # on journald's clock: after the process started (the test reads it after the process printed), and 30 s before
+        after = int(time.monotonic() * 1000000)
+        before = max(journal.monotonic + 1000, after - 30000000)
+        same = {'SYSLOG_IDENTIFIER': 'python3', '_PID': str(proc.pid), '_COMM': comm, '_EXE': exe}
+        entries = [
+            ('HIT from an earlier process with this PID', dict(same, __MONOTONIC_TIMESTAMP=str(before))),
+            ('HIT from another program', {'__MONOTONIC_TIMESTAMP': str(after)}),
+            ('HIT from this process under the interpreter name', dict(same, __MONOTONIC_TIMESTAMP=str(after + 1000))),
             ('Matched line:    HIT echoed by an earlier run', {'SYSLOG_IDENTIFIER': 'firewatch', '_PID': '99999', '_COMM': comm, '_EXE': exe}),
             ('HIT from a program named firewatch', {'SYSLOG_IDENTIFIER': 'firewatch', '_PID': '99998', '_COMM': 'firewatch', '_EXE': '/usr/sbin/firewatch'}),
             ('HIT from the interpreter under another name', {'SYSLOG_IDENTIFIER': 'python3', '_PID': '99997', '_COMM': comm, '_EXE': exe}),
             ('HIT from firewatcher in another process', {'SYSLOG_IDENTIFIER': 'firewatcher', '_PID': '99996', '_COMM': 'tar', '_EXE': '/usr/bin/tar'}),
-            ('the last line', {})])])
+            ('the last line', {})]
+        for number, (text, fields) in enumerate(entries):
+            fields.setdefault('__MONOTONIC_TIMESTAMP', str(after + 2000 + 1000 * number))
+        journal.write('system.journal', *[(now + 0.001 * k, text, boot, fields) for k, (text, fields) in enumerate(entries)])
         journal.wait_for_the_end(proc, nudge=True)
     finally:
         journal.stop(proc)
     [log] = incident_logs(journal.out)
     shown = re.sub(r'\x1b\[[0-9;]*m', '', log.read_text(encoding='utf-8')).splitlines()
-    assert any(line.startswith('Matched line:') and line.endswith(': HIT from another program') for line in shown), shown
+    assert any(line.startswith('Matched line:') and line.endswith(': HIT from an earlier process with this PID')
+               for line in shown), shown
     # after the line that opened the capture, the lines matched are marked
-    body = shown[next(n for n, line in enumerate(shown) if line.startswith('-> ') and line.endswith(': HIT from another program')) + 1:]
+    body = shown[next(n for n, line in enumerate(shown)
+                      if line.startswith('-> ') and line.endswith(': HIT from an earlier process with this PID')) + 1:]
     marked = [line.split(': ', 1)[1] for line in body if line.startswith('-> ')]
-    assert marked == ['HIT from a program named firewatch', 'HIT from the interpreter under another name'], body
+    assert marked == ['HIT from another program', 'HIT from a program named firewatch',
+                      'HIT from the interpreter under another name'], body
     plain = [line.split(': ', 1)[1] for line in body if re.match(r'\S+ h \S+: ', line)]
     assert plain[:3] == ['HIT from this process under the interpreter name', 'Matched line:    HIT echoed by an earlier run',
                          'HIT from firewatcher in another process'], body
