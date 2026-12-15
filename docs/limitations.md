@@ -153,9 +153,10 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   mount that cannot be made), exits 1, says the service still runs and that the old unit is not put back, and leaves the
   process running. If it dies, or the host reboots, before the operator fixes the cause and runs the same command again,
   systemd starts the new unit, which fails the same way, and the service stays down. 1.74 put the old unit back, and the
-  service came back. A running service whose unit has no flag but `--config` on its `ExecStart` (the program, after a
-  Python (a program whose name starts with `python`) the file it runs, and `--config PATH`; 1.74 and later write it so)
-  is put back, and comes back as with 1.74. A hand-written unit with a word of its own after another program is not.
+  service came back. A running service whose unit has no flag but `--config` on its `ExecStart` (the program, then the
+  file it runs where the program's name starts with `python`, `pypy` or `platform-python`, then `--config PATH`) is put
+  back, and comes back as with 1.74. A hand-written unit with a word of its own after a program whose name starts with
+  none of those is not.
 - Why: put back, such a unit brings its settings, the ntfy URL among them, back onto `ExecStart`, where every local user
   reads them; 1.74 took them off.
 - Revisit when: an operator meets it.
@@ -166,14 +167,16 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 ### In a container that reads the host's journal, a host process can pass for firewatcher
 - Kind: deferred (1.79)
 - What the operator sees: a firewatcher in a container with its own PID namespace that reads the host's journal (the
-  journal folder mounted into it) takes a host entry as its own, and never matches it, where the host process has the PID
-  number firewatcher has inside the container, the same process name (`python3`, for a copy the unit starts through the
-  interpreter) and the same boot, and journald received the entry after firewatcher started. That process's lines that
-  hold a pattern are missed, as incidents. 1.77 the same.
+  journal folder mounted into it) takes a host entry as its own, so it never matches it, where the host process has the
+  PID number firewatcher has inside the container, the same process name (`python3`, for a copy the unit starts through
+  the interpreter) and the same boot, and journald received the entry after firewatcher started. That process's lines
+  that hold a pattern are missed, as incidents. 1.77 the same.
 - Why: R2 (README, "Its own lines") tells an entry as firewatcher's own by `_PID`, `_BOOT_ID`, `_COMM` and the time
   it was received. Inside a PID namespace the number firewatcher sees is the container's, while journald records the
-  host's, and PIDs on a host run to the thousands and above, so a host `python3` can carry it. The entry's fields hold
-  nothing more that firewatcher compares.
+  host's: a clash needs a host process whose PID is that same number, with the same name. R2 compares no other field
+  (journald also records `_CMDLINE`, which the plan below uses). The same cause has another side, a container's own
+  lines not recognised there, in the entry "Where firewatcher reads text, it tells its own lines by name" ("the PID test
+  does not hold there").
 - Revisit when: 1.79. The plan: R2 also compares journald's `_CMDLINE` with this process's command line (or another
   field a host process cannot share), with a test of such an entry (same PID number, process name and boot, another
-  command line: not its own).
+  command line: not its own); the change looks at the other side too.
