@@ -298,6 +298,70 @@ def test_a_copy_tells_its_own_entries_by_their_fields_and_matches_a_program_by_i
                          'HIT from firewatcher in another process'], body
 
 
+def shown_by_257(args):
+    """A command line of printable ASCII as systemd 249 and later store it in _CMDLINE (shell_maybe_quote() in
+    src/basic/escape.c; measured on 257, 2026-12-15): an argument that holds whitespace or a shell character, or nothing,
+    in double quotes, with a backslash before "\\`$; the arguments joined with spaces."""
+    def one(arg):
+        if arg and not re.search(r'[\s"\\`$*?\[\'()<>|&;!]', arg):
+            return arg
+        return '"%s"' % re.sub(r'(["\\`$])', r'\\\1', arg)
+    return ' '.join(one(arg) for arg in args)
+
+
+@pytest.mark.skipif(not os.path.exists('/proc/self/comm'), reason='needs /proc')
+def test_the_command_line_tells_a_process_with_its_pid_number_from_its_own_entries_under_another(journal):
+    # A firewatcher in a container with its own PID namespace that reads the host's journal: journald records host PIDs.
+    # A host process with the number firewatcher sees, its process name and its boot is matched (1.78 never matched it),
+    # and firewatcher's own entries under the host's number are its own (1.78 read its startup line back as a match), by
+    # _CMDLINE as journald 257 and 219 show it. The command line started here holds spaces, quotes and an empty argument.
+    with open('/proc/sys/kernel/random/boot_id') as handle:
+        boot = handle.read().strip().replace('-', '')
+    journal.write('system.journal', (-10, 'before the start', boot))
+    proc = journal.start()
+    try:
+        read_until(proc, 'Monitoring')
+        with open('/proc/%d/comm' % proc.pid) as handle:
+            comm = handle.read().strip()
+        with open('/proc/%d/cmdline' % proc.pid, 'rb') as handle:
+            raw = handle.read()
+        if not all(32 <= byte < 127 or byte == 0 for byte in raw):
+            pytest.skip('the command line of this run is not printable ASCII, which R2 does not compare')
+        args = raw.decode('ascii').split('\0')[:-1]
+        assert '' in args and any(' ' in arg for arg in args)
+        now = time.time() - journal.T
+        # on journald's clock, after the process started (the test reads it after the process printed)
+        after = int(time.monotonic() * 1000000)
+        host = {'SYSLOG_IDENTIFIER': 'python3', '_COMM': comm, '_PID': str(proc.pid + 7)}
+        other = {'SYSLOG_IDENTIFIER': 'python3', '_COMM': comm, '_PID': str(proc.pid),
+                 '_CMDLINE': '/usr/bin/python3 /usr/local/bin/other'}
+        entries = [
+            ("Monitoring ['journalctl'] for patterns: HIT as 257 shows it", dict(host, _CMDLINE=shown_by_257(args))),
+            ("Monitoring ['journalctl'] for patterns: HIT as 219 shows it", dict(host, _CMDLINE=' '.join(args))),
+            ('HIT from a host process with its PID number', other),
+            ('Matched line:    HIT from a host process with its PID number', dict(host, _CMDLINE=shown_by_257(args))),
+            ('HIT again from the host process', other),
+            ('the last line', {})]
+        for number, (text, fields) in enumerate(entries):
+            fields['__MONOTONIC_TIMESTAMP'] = str(after + 1000 * (number + 1))
+        journal.write('system.journal', *[(now + 0.001 * k, text, boot, fields) for k, (text, fields) in enumerate(entries)])
+        journal.wait_for_the_end(proc, nudge=True)
+    finally:
+        journal.stop(proc)
+    [log] = incident_logs(journal.out)
+    shown = re.sub(r'\x1b\[[0-9;]*m', '', log.read_text(encoding='utf-8')).splitlines()
+    assert [re.search(r' h \S+: (.*)', line).group(1) for line in shown if line.startswith('Matched line:')] == [
+        'HIT from a host process with its PID number'], shown
+    body = [re.match(r'(-> )?\S+ h \S+: (.*)', line) for line in shown]
+    assert [found.group(2) for found in body if found and found.group(1)] == [
+        'HIT from a host process with its PID number', 'HIT again from the host process'], shown
+    # its own lines are in the capture, unmarked: the context before the match, and the echo after it
+    assert [found.group(2) for found in body if found and not found.group(1)][:4] == [
+        'before the start', "Monitoring ['journalctl'] for patterns: HIT as 257 shows it",
+        "Monitoring ['journalctl'] for patterns: HIT as 219 shows it",
+        'Matched line:    HIT from a host process with its PID number'], shown
+
+
 def _children(pid):
     """The processes whose parent is pid (firewatcher's journalctls)."""
     found = []
