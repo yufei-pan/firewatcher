@@ -125,11 +125,37 @@ def test_unit_name_sanitized():
         fw.unit_filename('/etc/systemd/system/x.service')
 
 
-def test_resolve_executable(monkeypatch):
+def test_the_unit_runs_the_file_the_install_was_started_as(tmp_path, monkeypatch):
+    # with firewatcher on PATH (cas-toolbox), a copy installed under another name ran PATH's firewatcher until 1.77, a
+    # version whose checks the install had not run
     monkeypatch.setattr(fw.shutil, 'which', lambda name: '/usr/bin/firewatcher' if name == 'firewatcher' else None)
-    assert fw.resolve_executable() == '/usr/bin/firewatcher'
+    copy = tmp_path / 'firewatch'
+    copy.write_text('#!/bin/sh\n')
+    copy.chmod(0o755)
+    monkeypatch.setattr(fw.sys, 'argv', [str(copy), '--install-service'])
+    assert fw.resolve_executable() == str(copy)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(fw.sys, 'argv', ['./firewatch'])
+    assert fw.resolve_executable() == str(copy)
+    # not an executable file (python3 -m firewatcher runs the module file, 0644): PATH's
+    module = tmp_path / 'firewatcher.py'
+    module.write_text('')
+    module.chmod(0o644)
+    for started in (str(module), '-c', str(tmp_path)):
+        monkeypatch.setattr(fw.sys, 'argv', [started])
+        assert fw.resolve_executable() == '/usr/bin/firewatcher', started
+    # and with none on PATH, the file as it is
     monkeypatch.setattr(fw.shutil, 'which', lambda name: None)
-    assert os.path.isabs(fw.resolve_executable())
+    monkeypatch.setattr(fw.sys, 'argv', [str(module)])
+    assert fw.resolve_executable() == str(module)
+
+
+def test_the_unit_tags_what_the_service_prints_firewatcher():
+    # systemd tags a service's lines with its executable's file name unless told otherwise: an install of a copy named
+    # firewatch printed under that name until 1.77 (GitHub issue #3)
+    unit = fw.render_unit_file(parse_cli(['--print-unit', P]), executable='/opt/site/firewatch')
+    service = unit.split('\n[Service]\n', 1)[1].split('\n[', 1)[0].splitlines()
+    assert 'SyslogIdentifier=firewatcher' in service
 
 
 # --- install / uninstall ---

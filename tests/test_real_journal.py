@@ -41,7 +41,8 @@ def journal(tmp_path):
 
 class Journal(object):
     """A journal folder, the journalctl that reads it (a wrapper adding -D, first on PATH) and firewatcher runs on it.
-    Entries are (seconds after the saved entry's time T, message), or (seconds, message, boot)."""
+    Entries are (seconds after the saved entry's time T, message), or (seconds, message, boot), or (seconds, message,
+    boot, fields), whose fields (name: value) replace or join the entry's own (SYSLOG_IDENTIFIER=app, _PID=7)."""
 
     def __init__(self, tmp_path):
         self.folder = tmp_path / 'journal'
@@ -68,9 +69,11 @@ class Journal(object):
         for entry in entries:
             at, text = entry[:2]
             self.monotonic += 1000
-            data += ('__REALTIME_TIMESTAMP=%d\n__MONOTONIC_TIMESTAMP=%d\n_BOOT_ID=%s\n_HOSTNAME=h\nSYSLOG_IDENTIFIER=app\n'
-                     '_PID=7\nMESSAGE=%s\n\n' % (int((self.T + at) * 1000000) + 5, self.monotonic,
-                                                 entry[2] if len(entry) > 2 else self.boot, text)).encode('utf-8')
+            fields = dict(SYSLOG_IDENTIFIER='app', _PID='7')
+            fields.update(entry[3] if len(entry) > 3 else {})
+            data += ('__REALTIME_TIMESTAMP=%d\n__MONOTONIC_TIMESTAMP=%d\n_BOOT_ID=%s\n_HOSTNAME=h\n%sMESSAGE=%s\n\n' % (
+                int((self.T + at) * 1000000) + 5, self.monotonic, entry[2] if len(entry) > 2 else self.boot,
+                ''.join('%s=%s\n' % pair for pair in sorted(fields.items())), text)).encode('utf-8')
         subprocess.run([JOURNAL_REMOTE, '--output=%s' % (self.folder / name), '-'], input=data, check=True,
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
@@ -90,12 +93,14 @@ class Journal(object):
         """The position file a stop after that entry leaves."""
         self.position.write_text(json.dumps({'cursor': next(c for c, m in self.entries() if m == message), 'time': self.T}))
 
-    def start(self):
+    def start(self, program=None):
+        """firewatcher, or program (a script that runs it, given the same arguments)."""
+        head = [str(program)] if program else [
+            sys.executable, '-c', 'import sys; sys.path.insert(0, sys.argv[1]); import firewatcher as fw; '
+            'fw._journald_present = lambda: True; sys.exit(fw.main(sys.argv[2:]))', str(ROOT)]
         return subprocess.Popen(
-            [sys.executable, '-c', 'import sys; sys.path.insert(0, sys.argv[1]); import firewatcher as fw; '
-             'fw._journald_present = lambda: True; sys.exit(fw.main(sys.argv[2:]))', str(ROOT),
-             '--config', str(self.conf), '-o', str(self.out), '-t', '300', '--fallback-folder', '',
-             '--position-file', str(self.position), str(self.pat)],
+            head + ['--config', str(self.conf), '-o', str(self.out), '-t', '300', '--fallback-folder', '',
+                    '--position-file', str(self.position), str(self.pat)],
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True,
             env=self.env)
 
@@ -233,6 +238,50 @@ def test_a_restart_after_the_clock_was_set_back_takes_no_later_line_as_context(j
     assert openers == ['HIT post 7']
     assert messages(lines) == ['pre %d' % k for k in range(29)] + ['saved'] + \
         [('HIT post %d' if k % 100 == 7 else 'post %d') % k for k in range(400)]
+
+
+COPY = '#!%s\nimport sys\nsys.path.insert(0, %r)\nimport firewatcher as fw\nfw._journald_present = lambda: True\nsys.exit(fw.main(sys.argv[1:]))\n'
+
+
+@pytest.mark.skipif(not os.path.exists('/proc/self/comm'), reason='needs /proc')
+def test_a_copy_tells_its_own_entries_by_their_fields_and_matches_a_program_by_its_name(journal, tmp_path):
+    # GitHub issue #3: a copy started as firewatch. Its own entries under any name and an earlier run's under its name
+    # are not matched; a program of that name, and its interpreter under another name, are. 1.76 went by the name alone:
+    # it matched the first and missed the third.
+    with open('/proc/sys/kernel/random/boot_id') as handle:
+        boot = handle.read().strip().replace('-', '')
+    copy = tmp_path / 'bin' / 'firewatch'
+    copy.write_text(COPY % (sys.executable, str(ROOT)))
+    copy.chmod(0o755)
+    journal.write('system.journal', (-10, 'before the start', boot))
+    proc = journal.start(copy)
+    try:
+        read_until(proc, 'Monitoring')
+        with open('/proc/%d/comm' % proc.pid) as handle:
+            comm = handle.read().strip()
+        exe = os.readlink('/proc/%d/exe' % proc.pid)
+        now = time.time() - journal.T
+        journal.write('system.journal', *[(now + 0.001 * k, text, boot, fields) for k, (text, fields) in enumerate([
+            ('HIT from another program', {}),
+            ('HIT from this process under the interpreter name', {'SYSLOG_IDENTIFIER': 'python3', '_PID': str(proc.pid), '_COMM': comm, '_EXE': exe}),
+            ('Matched line:    HIT echoed by an earlier run', {'SYSLOG_IDENTIFIER': 'firewatch', '_PID': '99999', '_COMM': comm, '_EXE': exe}),
+            ('HIT from a program named firewatch', {'SYSLOG_IDENTIFIER': 'firewatch', '_PID': '99998', '_COMM': 'firewatch', '_EXE': '/usr/sbin/firewatch'}),
+            ('HIT from the interpreter under another name', {'SYSLOG_IDENTIFIER': 'python3', '_PID': '99997', '_COMM': comm, '_EXE': exe}),
+            ('HIT from firewatcher in another process', {'SYSLOG_IDENTIFIER': 'firewatcher', '_PID': '99996', '_COMM': 'tar', '_EXE': '/usr/bin/tar'}),
+            ('the last line', {})])])
+        journal.wait_for_the_end(proc, nudge=True)
+    finally:
+        journal.stop(proc)
+    [log] = incident_logs(journal.out)
+    shown = re.sub(r'\x1b\[[0-9;]*m', '', log.read_text(encoding='utf-8')).splitlines()
+    assert any(line.startswith('Matched line:') and line.endswith(': HIT from another program') for line in shown), shown
+    # after the line that opened the capture, the lines matched are marked
+    body = shown[next(n for n, line in enumerate(shown) if line.startswith('-> ') and line.endswith(': HIT from another program')) + 1:]
+    marked = [line.split(': ', 1)[1] for line in body if line.startswith('-> ')]
+    assert marked == ['HIT from a program named firewatch', 'HIT from the interpreter under another name'], body
+    plain = [line.split(': ', 1)[1] for line in body if re.match(r'\S+ h \S+: ', line)]
+    assert plain[:3] == ['HIT from this process under the interpreter name', 'Matched line:    HIT echoed by an earlier run',
+                         'HIT from firewatcher in another process'], body
 
 
 def _children(pid):

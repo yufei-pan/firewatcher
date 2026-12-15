@@ -44,12 +44,20 @@ def test_own_log_line_skips_self_marker_even_when_it_quotes_a_pattern():
     assert fw.match_patterns('kernel panic', patterns) is True
 
 
-def test_own_log_line_skips_module_path():
+def test_own_log_line_is_not_told_by_the_scripts_path():
+    # (c) of 1.76's limitations: '/' and the script's file name anywhere in a line made it own until 1.77
     base = os.path.basename(fw.__file__)
-    assert fw._is_own_log_line('Traceback in /usr/lib/' + base)
+    assert not fw._is_own_log_line('Traceback in /usr/lib/' + base)
     assert not fw._is_own_log_line('kernel: watchdog sensor online')
     assert fw._is_own_log_line('box firewatcher[12]: x')
     assert not fw._is_own_log_line('box firewatcher: missing pid')
+
+
+def test_a_copy_named_fw_matches_a_line_that_holds_a_path_starting_with_its_name(tmp_path, monkeypatch):
+    copy = loaded_as(tmp_path, monkeypatch, ['/opt/site/fw'], script='fw')
+    line = 'ERROR write failed on /fwdata/db: Hardware error'
+    assert not copy._is_own_log_line(line)
+    assert copy.PatternMatcher({'fnmatch': {'*Hardware error*'}}).find(line) == '*Hardware error*'
 
 
 def test_example_nvme_regex_matches_kernel_lines():
