@@ -336,7 +336,8 @@ STREAM_MAKER = ('import socket, sys\n'
 @pytest.fixture
 def stdout_path(monkeypatch):
     """A path for journald's stream socket, set as JOURNALD_STDOUT, in a folder of its own under /tmp, whatever TMPDIR is:
-    a socket's path holds 104 bytes on macOS and 108 on Linux, which a long TMPDIR passes (this one is about 30)."""
+    a socket's path holds 104 bytes on macOS and 108 on Linux, which a long TMPDIR passes (this one is about 30). So the
+    socket tests need a writable /tmp."""
     folder = tempfile.mkdtemp(prefix='fw-', dir='/tmp')
     path = os.path.join(folder, 'stdout')
     monkeypatch.setattr(fw, 'JOURNALD_STDOUT', path)
@@ -356,7 +357,8 @@ def journald_stdout(stdout_path):
     finally:
         child.stdin.close()
         child.stdout.close()
-        # it ends at once when its stdin ends; the bound is for a hung child (the waits in test_real_journal.py take 20 s)
+        # it ends at once when its stdin ends; the bound only keeps a hung child from holding the run, and is the 20 s the
+        # suite already gives a child to end (test_real_journal.py), far past a loaded start
         child.wait(20)
 
 
@@ -444,6 +446,7 @@ def pid_namespace(monkeypatch, inode):
 
 def peer_pid(sock):
     """The PID the kernel gives the process that made the socket this one is connected to."""
+    # 12 bytes: struct ucred, the pid, uid and gid as three 4-byte ints
     return int.from_bytes(sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)[:4], sys.byteorder, signed=True)
 
 
@@ -458,8 +461,7 @@ def test_where_stdout_or_stderr_is_journalds_stream_its_makers_pid_decides(journ
                                                                            monkeypatch, fd, inode):
     # a unit's output is journald's stream by default, and the maker of that socket is another process of this PID
     # namespace (journald in a system container, numbering as it sees itself): its PID is not this process's, so a gate that
-    # compared the two would say no; whichever namespace this is, the socket decides, not /proc. (The tests below take
-    # output that is not journald's stream.)
+    # compared the two would say no; whichever namespace this is, the socket decides, not /proc.
     assert peer_pid(journald_stream) == journald_stdout.pid != os.getpid()
     pid_namespace(monkeypatch, inode)
     stream = journald_stream.fileno()
@@ -488,7 +490,8 @@ def test_a_stream_made_outside_this_pid_namespace_says_the_pid_does_not_count(jo
     # the kernel gives the maker of a socket that is outside this PID namespace as PID 0 (the host's journald seen from a
     # container given the host's socket, or the systemd that made it for a unit with PrivatePIDs=yes: measured on systemd
     # 257, fr180fw); the uid and gid after it are the maker's (here the same user as this process). The socket beats /proc
-    # here too.
+    # here too. (The row with the first namespace pairs a maker outside with a namespace that has no outside, which the
+    # kernel never gives: it is there to show the stream is asked before /proc.)
     real = socket.socket.getsockopt
     monkeypatch.setattr(socket.socket, 'getsockopt', lambda self, *args: bytes(4) + real(self, *args)[4:])
     pid_namespace(monkeypatch, inode)
@@ -502,7 +505,9 @@ def test_a_stream_made_outside_this_pid_namespace_says_the_pid_does_not_count(jo
 def test_a_socket_that_is_not_journalds_does_not_end_the_look_at_the_other_fd(journald_stream, stdout_path, monkeypatch,
                                                                              fd, outside):
     # a service's own socket on one of fd 1 and fd 2 and journald's stream on the other, in both orders: the stream decides,
-    # as /proc says the opposite here (a gate that went to /proc at the first socket it did not know would be wrong in both)
+    # as /proc says the opposite here (a gate that went to /proc at the first socket it did not know would be wrong in both;
+    # the 'outside' row pairs a maker outside with the first namespace, which the kernel never gives, so that the two
+    # disagree)
     if outside:
         real = socket.socket.getsockopt
         monkeypatch.setattr(socket.socket, 'getsockopt', lambda self, *args: bytes(4) + real(self, *args)[4:])
@@ -591,7 +596,8 @@ def test_the_first_pid_namespace_is_the_inode_the_kernel_gives_it(a_pipe):
     # unit decides.
     if not in_the_first_pid_namespace():
         pytest.skip("/proc does not show this process to be in the first PID namespace (kthreadd as PID 2, and this "
-                    "process's own PID): run on a host, or in Docker with --pid=host")
+                    "process's own PID), or cannot (hidepid hides PID 2 from a user): run on a host as root or without "
+                    "hidepid, or in Docker with --pid=host")
     assert os.stat('/proc/self/ns/pid').st_ino == fw._PROC_PID_INIT_INO
     assert asked_with(a_pipe, a_pipe) is True
 
