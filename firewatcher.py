@@ -31,7 +31,7 @@ import syslog
 import threading
 import zlib
 
-version = '1.76'
+version = '1.77'
 __version__ = version
 
 DEFAULT_OUTPUT_FOLDER = '/var/log/captured_messages/'
@@ -86,18 +86,25 @@ DEFAULT_UNIT_NAME = 'firewatcher'
 SYSTEMD_RUNTIME_DIR = '/run/systemd/system'
 SYSTEMD_UNIT_DIR = '/etc/systemd/system'
 SLUG_MAX_LEN = 80
-# The identifiers this process's own lines carry. openlog() sets 'firewatcher'; Python's syslog uses the name the process
-# was started as ('firewatcher.py') until it runs; and systemd tags what a service prints with the file name of its
-# executable (the default SyslogIdentifier), so a script that systemd starts itself (the unit --install-service writes,
-# systemd-run) under another name ('firewatch') prints under that name: the name this process was started as counts too,
-# taken once as it starts. A unit that starts the interpreter (ExecStart=/usr/bin/python3 /path/firewatch) is tagged
+# The identifier firewatcher's lines carry: openlog() sets it, and the unit --install-service writes sets it
+# (SyslogIdentifier=); 'firewatcher.py' is the tag of a unit that starts the script by that name.
+_FIREWATCHER_IDENTS = ('firewatcher', 'firewatcher.py')
+# The name this process was started under, taken once as it starts: systemd tags what a service prints with the file name
+# of its executable (the default SyslogIdentifier), so a script that systemd starts itself under another name
+# ('firewatch') prints under that name.
+_STARTED_AS = os.path.basename(sys.argv[0]) if sys.argv else ''
+# This process's start on CLOCK_MONOTONIC in microseconds, the clock and unit of a journal entry's __MONOTONIC_TIMESTAMP
+# (when journald received the entry), taken once as the module is imported: every entry the process writes from then on is
+# received after it.
+_STARTED_MONOTONIC = int(time.monotonic() * 1000000)
+# The identifiers this process's own lines carry in text (a log file, the journal read without a position), where the
+# text is all there is. A unit that starts the interpreter (ExecStart=/usr/bin/python3 /path/firewatch) is tagged
 # 'python3', which does not count: it needs SyslogIdentifier=firewatcher, or to start the script itself.
-_OWN_IDENTS = frozenset(['firewatcher', 'firewatcher.py'] + [os.path.basename(path) for path in sys.argv[:1]]) - {''}
+_OWN_IDENTS = frozenset(_FIREWATCHER_IDENTS + (_STARTED_AS,)) - {''}
 # The same names in the form a line with no recognizable prefix holds them: name[PID]: after whitespace.
 _OWN_SYSLOG_IDENT_RE = re.compile(r'(?:^|\s)(?:%s)\[\d+\]:' % '|'.join(re.escape(name) for name in sorted(_OWN_IDENTS)))
 # journalctl's short format and syslog files: a timestamp ("Oct 23 05:44:51" or RFC 3339), the host, then the identifier.
 _SYSLOG_PREFIX_RE = re.compile(r'(?:\S+ +\d{1,2} \d{2}:\d{2}:\d{2}|\d{4}-\d{2}-\d{2}T\S+) \S+ (\S+?)(?:\[\d+\])?: ')
-_OWN_FILE_NEEDLE = '/' + os.path.basename(__file__)
 _GLOB_CHARS = frozenset('*?[')
 
 DEFAULT_CONFIG_PATH = '/etc/firewatcher/firewatcher.conf'
@@ -701,13 +708,14 @@ def load_patterns(pattern_files):
 	return rtn_patterns
 
 def _is_own_log_line(line):
-	"""True for this process's own syslog/journal lines, not incidental matching text."""
+	"""True for firewatcher's own lines in text, where the text is all there is: a log file, the journal read without a
+	position. The journal read with one is judged by its fields (_OwnEntries)."""
 	prefix = _SYSLOG_PREFIX_RE.match(line)
 	if prefix:
 		# Only the identifier field counts. The message can quote anything, such as a process
 		# named /firewatcher.py that segfaults, or a login attempt as user firewatcher-self.
 		return prefix.group(1) in _OWN_IDENTS
-	return SELF_MARKER in line or _OWN_FILE_NEEDLE in line or _OWN_SYSLOG_IDENT_RE.search(line) is not None
+	return SELF_MARKER in line or _OWN_SYSLOG_IDENT_RE.search(line) is not None
 
 class PatternMatcher(object):
 	"""load_patterns() output compiled once for the per-line hot path.
@@ -745,7 +753,7 @@ class PatternMatcher(object):
 		return None
 
 	def find(self, line):
-		"""Like first_match(), but this process's own log lines never match."""
+		"""Like first_match(), but firewatcher's own lines in text (_is_own_log_line) never match."""
 		label = self.first_match(line)
 		if label is None or _is_own_log_line(line):
 			return None
@@ -1946,7 +1954,6 @@ class IncidentDispatcher(object):
 		self.seq = 0
 		self._seq_lock = threading.Lock()
 		self.thread = None
-		syslog.openlog('firewatcher', syslog.LOG_PID | syslog.LOG_NDELAY, syslog.LOG_DAEMON)
 		if start_thread:
 			self.thread = threading.Thread(target=self._run, name='firewatcher-notify', daemon=True)
 			self.thread.start()
@@ -2682,8 +2689,12 @@ def capture_messages(command_to_run, patterns, capture_time=300, output_folder=D
 					if capture and read_time > capture_until:
 						end_capture(read_time)
 
-					# if the current line matches the pattern, capture the logs for the next capture_time seconds
-					matched_pattern = matcher.find(line)
+					# if the current line matches the pattern, capture the logs for the next capture_time seconds. The
+					# journal says who wrote each entry, so its fields decide there, never the text.
+					if journal_position is not None:
+						matched_pattern = None if stream.own else matcher.first_match(line)
+					else:
+						matched_pattern = matcher.find(line)
 					if matched_pattern is not None:
 						opened = capture is None
 						if opened:
@@ -2894,10 +2905,21 @@ def _check_new_unit_name(base):
 						 'an instance after it')
 
 
+def _is_module_run():
+	"""True when the main module has a spec: python3 -m firewatcher, and also a directory or a zip file given to python3."""
+	return getattr(sys.modules.get('__main__'), '__spec__', None) is not None
+
+
 def resolve_executable():
-	found = shutil.which('firewatcher')
-	if found:
-		return os.path.abspath(found)
+	"""What the unit runs: the file this process was started as (a copy or install under any name, the pip command), so
+	the service runs the file whose checks the install ran; and when the install refuses that file (it is not an
+	executable file, or its #! interpreter is missing), it does not run another one in its place. The exception is the
+	module run with python3 -m firewatcher (its file is usually no program to start, as the wheel's is not executable):
+	PATH's firewatcher, else that file."""
+	if _is_module_run():
+		found = shutil.which('firewatcher')
+		if found:
+			return os.path.abspath(found)
 	return os.path.abspath(sys.argv[0])
 
 
@@ -2979,6 +3001,9 @@ def render_unit_file(args, executable=None):
 		'ExecReload=/bin/kill -HUP $MAINPID',
 		'StandardOutput=journal',
 		'StandardError=journal',
+		# what the service and its children print is tagged firewatcher whatever the executable's file name is, so its
+		# lines stay its own across restarts and in a text read of the journal
+		'SyslogIdentifier=firewatcher',
 		'',
 		'[Install]',
 		'WantedBy=multi-user.target',
@@ -3077,6 +3102,71 @@ def _render_install(args, raw=None, executable=None):
 	return resolved, raw, unit_name, unit_text, config_text, old_config, _holds_secret(read)
 
 
+# What a #!/usr/bin/env line of a unit's program searches: a superset of systemd's built-in PATH for system units in 219 and
+# 257 (src/shared/path-util.h, src/basic/path-util.c). 257 never adds the last two directories and 219 may; where /usr is
+# merged they are links to /usr/bin and /usr/sbin, so there the six are what both search. A unit's own Environment=PATH, or
+# the manager's DefaultEnvironment, would change it: the unit written here sets none.
+_SYSTEMD_PATH = ('/usr/local/sbin', '/usr/local/bin', '/usr/sbin', '/usr/bin', '/sbin', '/bin')
+# The bytes of a script's first line the kernel reads for its #! line (BINPRM_BUF_SIZE: 256 since Linux 5.1, 128 before)
+_SHEBANG_MAX = 256
+
+
+def _is_executable_file(path):
+	return os.path.isfile(path) and os.access(path, os.X_OK)
+
+
+def _interpreter_problem(executable):
+	"""Why the #! line of the script executable names an interpreter that systemd cannot find, or None: an absolute
+	interpreter that is not an executable file, or '#!/usr/bin/env NAME' (also 'env -S NAME ...') where NAME is in none of
+	systemd's folders (_SYSTEMD_PATH; given with a '/', NAME must be an executable file). Not looked at: a file with no
+	#! line, a line longer than the kernel reads, a relative interpreter, and env with options other than -S. The line is
+	split at every whitespace character, not as the kernel splits it: docs/limitations.md lists what passes that fails at
+	every start."""
+	try:
+		with open(executable, 'rb') as handle:
+			first = handle.read(_SHEBANG_MAX)
+	except OSError:
+		return None
+	if not first.startswith(b'#!') or (len(first) == _SHEBANG_MAX and b'\n' not in first):
+		return None
+	words = os.fsdecode(first[2:].split(b'\n', 1)[0]).split()
+	if not words or not words[0].startswith('/'):
+		return None
+	interpreter = words[0]
+	if not _is_executable_file(interpreter):
+		return f"whose #! line names {interpreter}, which is not an executable file"
+	if os.path.basename(interpreter) != 'env':
+		return None
+	rest = [word for word in words[1:] if word != '-S']
+	if not rest or rest[0].startswith('-') or '=' in rest[0]:
+		return None
+	program = rest[0]
+	if '/' in program:
+		found = _is_executable_file(program)
+	else:
+		found = any(_is_executable_file(os.path.join(folder, program)) for folder in _SYSTEMD_PATH)
+	if found:
+		return None
+	return (f"whose #! line runs {program} through env, and none of systemd's folders ({':'.join(_SYSTEMD_PATH)}) has it "
+			f"(name the interpreter by its full path in that line, or install it in one of them)")
+
+
+def _executable_problem(executable):
+	"""Why systemd could not start the unit's executable (it would fail at every start), or None: not an executable file,
+	or a script whose interpreter it cannot find."""
+	if not _is_executable_file(executable):
+		problem = f"the unit would run {executable}, which is not an executable file"
+		if os.path.isfile(executable):
+			if _is_module_run():
+				# the module file in site-packages, with no firewatcher on PATH: a file to leave as the wheel made it
+				problem += " (install with pip so the firewatcher command is on PATH, or run a copy of the file by its path)"
+			else:
+				problem += f" (chmod +x {shlex.quote(executable)})"
+		return problem
+	problem = _interpreter_problem(executable)
+	return f"the unit would run {executable}, {problem}" if problem else None
+
+
 def install_service(args, systemd_available=None, unit_dir=None, systemctl=None, executable=None, raw=None):
 	if systemd_available is None:
 		systemd_available = systemd_is_available()
@@ -3102,11 +3192,9 @@ def install_service(args, systemd_available=None, unit_dir=None, systemctl=None,
 		print(warning if resolved.no_enable else refusal, file=sys.stderr)
 		return not resolved.no_enable
 
-	if not os.access(executable, os.X_OK):
+	problem = _executable_problem(executable)
+	if problem:
 		# the restart at the end would stop a running service for one that cannot start (systemd: 203/EXEC)
-		problem = f"the unit would run {executable}, which is not an executable file"
-		if os.path.exists(executable):
-			problem += f" (chmod +x {shlex.quote(executable)})"
 		if stops('cannot install: ' + problem, 'Warning: ' + problem + ': the service cannot start until it can be run'):
 			return 2
 	config_path = resolved.config_path
@@ -3373,20 +3461,75 @@ def build_parser():
 	return parser
 
 
+class _OwnEntries(object):
+	"""Whether a journal entry is firewatcher's own, by its fields (names and values as bytes), never by its text.
+	journald sets the fields that start with _ itself; a writer names itself in SYSLOG_IDENTIFIER, which journald does not
+	check (R1 is that name, kept on purpose, as any local user could already hide their own lines so). Own when:
+	(R1) that name is firewatcher's: an earlier run, another firewatcher, its children on a stream so tagged;
+	(R2) _BOOT_ID, _PID and _COMM are this process's, whatever the name (the interpreter's, env's, a wrapper's), and the
+	entry was received by journald since this process started: the boot id because PIDs repeat across boots, the process
+	name because a container's PID 1 would otherwise take the host's systemd[1], the start because PIDs repeat within a
+	boot and a resume reads the entries of every process since the saved one (__MONOTONIC_TIMESTAMP, when journald
+	received the entry, on its CLOCK_MONOTONIC in microseconds, from this boot as the boot id says);
+	(R3) the name is the one this process was started under and _EXE
+	is its executable: an earlier run of a copy that systemd started under another name, where a program by that name has
+	another executable (a script run by the same interpreter has the same _EXE: docs/limitations.md). A field that is
+	missing, or a fact of this process that cannot be read, makes its rule not hold."""
+
+	NAMES = frozenset(name.encode('ascii') for name in _FIREWATCHER_IDENTS)
+
+	def __init__(self, pid, boot, comm, exe, started_as, started):
+		self.pid, self.boot, self.comm, self.exe, self.started_as, self.started = pid, boot, comm, exe, started_as, started
+
+	@classmethod
+	def of_this_process(cls):
+		"""This process's facts, read once and as journald reads them: the boot id without its dashes, /proc/self/comm,
+		and the link /proc/self/exe without the ' (deleted)' that a replaced executable shows."""
+		def read(path):
+			try:
+				with open(path, 'rb') as handle:
+					return handle.read().rstrip(b'\n') or None
+			except OSError:
+				return None
+		boot = read('/proc/sys/kernel/random/boot_id')
+		try:
+			exe = os.readlink(b'/proc/self/exe')
+		except OSError:
+			exe = None
+		else:
+			if exe.endswith(b' (deleted)'):
+				exe = exe[:-len(b' (deleted)')]
+		return cls(str(os.getpid()).encode('ascii'), boot and boot.replace(b'-', b''), read('/proc/self/comm'), exe or None,
+				   os.fsencode(_STARTED_AS) or None, _STARTED_MONOTONIC)
+
+	def __call__(self, fields):
+		name = fields.get(b'SYSLOG_IDENTIFIER')
+		if name in self.NAMES:
+			return True
+		stamp = fields.get(b'__MONOTONIC_TIMESTAMP')
+		if self.boot and self.comm and fields.get(b'_PID') == self.pid and fields.get(b'_BOOT_ID') == self.boot and \
+				fields.get(b'_COMM') == self.comm and stamp is not None and stamp.isdigit() and int(stamp) >= self.started:
+			return True
+		return bool(self.started_as and self.exe) and name == self.started_as and fields.get(b'_EXE') == self.exe
+
+
 class _ExportReader(object):
 	"""journalctl -o export read as the lines journalctl -o short-iso prints, one per readline(), with the cursor and the
-	stored second of the entry behind the last line returned. Lines end only at \\n. Only the fields a line needs are
+	stored second of the entry behind the last line returned, and whether it is firewatcher's own (own, judged by the
+	given _OwnEntries; False without one). Lines end only at \\n. Only the fields a line and that judgement need are
 	kept; other data is read past in blocks. A line that is neither FIELD=value nor the name of a binary field is passed
 	over. skip_cursor: the first entry is dropped when it is the entry at that cursor (already read before a restart)."""
 
-	FIELDS = frozenset((b'__CURSOR', b'__REALTIME_TIMESTAMP', b'_SOURCE_REALTIME_TIMESTAMP', b'MESSAGE',
-						b'SYSLOG_IDENTIFIER', b'_COMM', b'_PID', b'SYSLOG_PID', b'_HOSTNAME'))
+	FIELDS = frozenset((b'__CURSOR', b'__REALTIME_TIMESTAMP', b'__MONOTONIC_TIMESTAMP', b'_SOURCE_REALTIME_TIMESTAMP', b'MESSAGE',
+						b'SYSLOG_IDENTIFIER', b'_COMM', b'_PID', b'SYSLOG_PID', b'_HOSTNAME', b'_BOOT_ID', b'_EXE'))
 
-	def __init__(self, stream, skip_cursor=None):
+	def __init__(self, stream, skip_cursor=None, own=None):
 		self.stream = stream
 		self.skip_cursor = skip_cursor
+		self.judge = own
 		self.cursor = None
 		self.stored = None
+		self.own = False
 		self.lines = deque()
 		self.fields = {}
 		self.shown = (None, '')
@@ -3396,7 +3539,7 @@ class _ExportReader(object):
 			entry = self.entry()
 			if entry is None:
 				return ''
-			self.cursor, self.stored, lines = entry
+			self.cursor, self.stored, lines, self.own = entry
 			self.lines.extend(lines)
 		line = self.lines.popleft()
 		if 0 <= limit < len(line):
@@ -3406,7 +3549,7 @@ class _ExportReader(object):
 		return line
 
 	def entry(self):
-		"""(cursor, stored second, lines) of the next entry, or None at the end of the output. Kept across a read
+		"""(cursor, stored second, lines, own) of the next entry, or None at the end of the output. Kept across a read
 		error: the next call goes on with the same entry."""
 		while True:
 			line = self.stream.readline(_EXPORT_FIELD_MAX)
@@ -3428,7 +3571,7 @@ class _ExportReader(object):
 				cursor = cursor.decode('ascii', 'replace')
 				if skip is not None and cursor == skip:
 					continue
-				return cursor, int(stored) // 1000000, self.format(fields)
+				return cursor, int(stored) // 1000000, self.format(fields), self.judge is not None and self.judge(fields)
 			name, equals, value = line[:-1].partition(b'=')
 			if equals:
 				if name in self.FIELDS:
@@ -3602,13 +3745,15 @@ class _JournalSource(object):
 	and stored second of the entry behind the last line, terminate(). From a saved entry or a time, journalctl reads
 	without --follow to the journal's end, which takes in every boot the journal holds (a follow shows only the newest
 	from systemd 252 on), and then follows from the last entry read. command is the follow command of a first start
-	(--lines=N, --follow). Each journalctl's output is read with deadline() and on_deadline() (_WaitingPipe)."""
+	(--lines=N, --follow). Each journalctl's output is read with deadline() and on_deadline() (_WaitingPipe). own: whether
+	the entry behind the last line is firewatcher's own, by this process's facts, read once (_OwnEntries)."""
 
 	def __init__(self, position, command, deadline=None, on_deadline=None):
 		self.position = position
 		self.command = command
 		self.deadline = deadline
 		self.on_deadline = on_deadline
+		self.judge = _OwnEntries.of_this_process()
 		self.proc = None
 		self.reader = None
 		self.following = False
@@ -3620,6 +3765,7 @@ class _JournalSource(object):
 
 	cursor = property(lambda self: self.reader.cursor)
 	stored = property(lambda self: self.reader.stored)
+	own = property(lambda self: self.reader.own)
 
 	def __enter__(self):
 		return self
@@ -3642,7 +3788,8 @@ class _JournalSource(object):
 			if follow:
 				command.append('--follow')
 		self.proc = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
-		self.reader = _ExportReader(_stoppable(self.proc.stdout, self.deadline, self.on_deadline), skip_cursor=skip)
+		self.reader = _ExportReader(_stoppable(self.proc.stdout, self.deadline, self.on_deadline), skip_cursor=skip,
+									own=self.judge)
 		self.following = follow
 
 	def _close(self):
@@ -4051,6 +4198,9 @@ def main(argv=None):
 
 def _watch(resolved):
 	"""Watch the logs with resolved settings until the input ends or firewatcher is stopped."""
+	# Every syslog line of the watch goes out as firewatcher's, whatever name the process was started under and whether
+	# or not a dispatcher runs.
+	syslog.openlog('firewatcher', syslog.LOG_PID | syslog.LOG_NDELAY, syslog.LOG_DAEMON)
 	command_to_run = log_source_command(resolved)
 	if not command_to_run:
 		print("No log file specified and no journalctl / syslog / messages found. Use --log-file. Exiting.")
