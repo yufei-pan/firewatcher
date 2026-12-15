@@ -1,7 +1,7 @@
 """firewatcher's own lines on the journal read with a position (1.77, GitHub issue #3): each entry is judged once, by
 the fields journald and the writer give it, never by its text; text sources keep the name rule (test_matching.py). A
 capture marks each line by that answer (1.78), and the position file records the executable of the run that saved it
-(1.78)."""
+(1.78). R2 compares journald's command line where it can, in place of the PID, except in this process's first second (1.79)."""
 import io
 import json
 import os
@@ -17,19 +17,28 @@ from test_matching import loaded_as
 from test_position import FakeJournalctl, FOLLOW, T, cursor, this_exe
 
 # The facts of the process the tests below pretend to be: a copy started as firewatch, run by Python 3.11, since 5000000
-# microseconds on journald's monotonic clock
-THIS = dict(pid='4242', boot='c' * 32, comm='python3', exe='/usr/bin/python3.11', started_as='firewatch')
+# microseconds on journald's monotonic clock, with this command line (as /proc gives it: each argument ended by a NUL)
+THIS = dict(pid='4242', boot='c' * 32, comm='python3', exe='/usr/bin/python3.11', started_as='firewatch',
+            cmdline='/usr/bin/python3.11\0/opt/site/firewatch\0--config\0/etc/firewatcher.conf\0')
 STARTED = 5000000
 AFTER = str(STARTED + 1)
+# journald looks at a process again only once a second (REFRESH_USEC in journald-context.c): in that first second an entry
+# of this process's PID can still carry the command line of the program that exec'd it. LATER is the first entry after it.
+FIRST_SECOND = 1000000
+LATER = str(STARTED + FIRST_SECOND)
 # the interpreter of an earlier run, before an upgrade changed its path (uv's Python folders carry the patch level)
 OLD_EXE = '/opt/old-python/cpython-3.14.10/bin/python3.14'
+# that command line as journald shows it in _CMDLINE, and another program's
+SHOWN = '/usr/bin/python3.11 /opt/site/firewatch --config /etc/firewatcher.conf'
+OTHER = '/usr/bin/python3.11 /usr/local/bin/other-tool --serve'
 
 
 def judge(saved_exe=None, **facts):
     values = dict(THIS, **facts)
-    return fw._OwnEntries(*(None if values[name] is None else values[name].encode()
-                            for name in ('pid', 'boot', 'comm', 'exe', 'started_as')), started=STARTED,
-                          saved_exe=saved_exe)
+    values = dict((name, value.encode('utf-8', 'surrogateescape') if isinstance(value, str) else value)
+                  for name, value in values.items())
+    return fw._OwnEntries(*(values[name] for name in ('pid', 'boot', 'comm', 'exe', 'started_as')), started=STARTED,
+                          saved_exe=saved_exe, cmdline=values['cmdline'])
 
 
 def fields(**values):
@@ -135,6 +144,15 @@ def test_this_process_is_read_as_journald_reads_it(monkeypatch):
         assert this.boot == handle.read().strip().replace(b'-', b'') and len(this.boot) == 32
     assert this.exe == os.readlink(b'/proc/self/exe')
     assert this.started_as == os.fsencode(os.path.basename(sys.argv[0]))
+    # the command line, as /proc gives it to journald: this process's entry under another PID number (a container's, seen
+    # from the host) is its own by it, where it can be compared
+    with open('/proc/self/cmdline', 'rb') as handle:
+        raw = handle.read()
+    entry = {b'_PID': str(os.getpid() + 1).encode(), b'_BOOT_ID': this.boot, b'_COMM': this.comm,
+             b'__MONOTONIC_TIMESTAMP': str(int(time.monotonic() * 1000000)).encode(),
+             b'_CMDLINE': raw[:-1].replace(b'\0', b' ')}
+    comparable = raw.endswith(b'\0') and all(32 <= byte < 127 or byte == 0 for byte in raw)
+    assert (this.cmdline is not None) is comparable and this(entry) is comparable
     # its start, on the clock and in the unit of journald's __MONOTONIC_TIMESTAMP, taken once as the module was imported:
     # in microseconds it is above the clock in milliseconds and not after now; in seconds or milliseconds it is not, at
     # any uptime
@@ -153,10 +171,171 @@ def test_without_proc_only_the_names_count(monkeypatch):
     monkeypatch.setattr(fw, 'open', no_proc, raising=False)
     monkeypatch.setattr(fw.os, 'readlink', no_proc)
     this = fw._OwnEntries.of_this_process()
-    assert (this.boot, this.comm, this.exe) == (None, None, None)
+    assert (this.boot, this.comm, this.exe, this.cmdline) == (None, None, None, None)
     assert this(fields(SYSLOG_IDENTIFIER='python3', _PID=str(os.getpid()))) is False
     assert this(fields(SYSLOG_IDENTIFIER=os.path.basename(sys.argv[0]) or 'x', _PID='77')) is False
     assert this(fields(SYSLOG_IDENTIFIER='firewatcher')) is True
+
+
+# --- R2's command line, in place of the PID where the two can be compared (1.79) ---
+
+# received since this process started, in its boot, under its process name; and the same after its first second, where
+# the command line is what tells (the first second: test_in_its_first_second_the_pid_decides_after_it_the_command_line)
+SAME = dict(SYSLOG_IDENTIFIER='python3', _BOOT_ID='c' * 32, _COMM='python3', __MONOTONIC_TIMESTAMP=AFTER)
+LATE = dict(SAME, __MONOTONIC_TIMESTAMP=LATER)
+
+
+@pytest.mark.parametrize('entry, own', [
+    # its PID number with another command line: a host process, seen from a container with its own PID namespace (1.78
+    # took it for its own and never matched its lines); with its command line; with none recorded (a writer that ended
+    # before journald read it): no evidence, so the PID decides, as in 1.78
+    (dict(LATE, _PID='4242', _CMDLINE=OTHER), False),
+    (dict(SAME, _PID='4242', _CMDLINE=SHOWN), True),
+    (dict(SAME, _PID='4242'), True),
+    # another PID number with its command line: this process in a container, which journald records under the host's PID
+    # (1.78 took it for another program's); with another command line, or none: another process
+    (dict(SAME, _PID='77', _CMDLINE=SHOWN), True),
+    (dict(SAME, _PID='77', _CMDLINE=OTHER), False),
+    (dict(SAME, _PID='77'), False),
+    # its command line, but another process name or boot, or received before this process started, or at no time given
+    (dict(SAME, _PID='77', _CMDLINE=SHOWN, _COMM='firewatch'), False),
+    (dict(SAME, _PID='77', _CMDLINE=SHOWN, _BOOT_ID='d' * 32), False),
+    (dict(SAME, _PID='77', _CMDLINE=SHOWN, __MONOTONIC_TIMESTAMP=str(STARTED - 1)), False),
+    (dict(SAME, _PID='77', _CMDLINE=SHOWN, __MONOTONIC_TIMESTAMP=''), False),
+    # a command line that only begins like it, one that adds to it
+    (dict(LATE, _PID='4242', _CMDLINE=SHOWN[:-1]), False),
+    (dict(LATE, _PID='4242', _CMDLINE=SHOWN + ' --filter-only'), False),
+    # one with nothing in it (a lone empty argument shown as "" by 249 and later; only spaces, as 219 shows unprintable
+    # bytes; an empty field, which journald does not write: measured absent on all seven versions) is no evidence either,
+    # as an absent one is none: the PID decides
+    (dict(SAME, _PID='4242', _CMDLINE=''), True),
+    (dict(SAME, _PID='4242', _CMDLINE='""'), True),
+    (dict(SAME, _PID='4242', _CMDLINE='  '), True),
+    (dict(SAME, _PID='77', _CMDLINE=''), False),
+    (dict(SAME, _PID='77', _CMDLINE='""'), False),
+    (dict(SAME, _PID='77', _CMDLINE='  '), False),
+    # a field the writer names is not journald's
+    (dict(SAME, _PID='77', CMDLINE=SHOWN), False),
+])
+def test_r2_compares_the_command_line_in_place_of_the_pid(entry, own):
+    assert judge()(fields(**entry)) is own
+
+
+@pytest.mark.parametrize('offset, pid, cmdline, own', [
+    # the first second (a wrapper on the same interpreter that logged and then exec'd this process leaves its command line
+    # on this process's first entries): its PID tells, whatever command line it shows, and its own command line tells,
+    # under any PID number (a container's, seen from the host)
+    (0, '4242', OTHER, True),
+    (1, '4242', OTHER, True),
+    (FIRST_SECOND - 1, '4242', OTHER, True),
+    (FIRST_SECOND - 1, '4242', SHOWN, True),
+    (FIRST_SECOND - 1, '4242', None, True),
+    (0, '77', SHOWN, True),
+    (FIRST_SECOND - 1, '77', SHOWN, True),
+    # another PID number with another command line, or none, is another process
+    (0, '77', OTHER, False),
+    (FIRST_SECOND - 1, '77', OTHER, False),
+    (FIRST_SECOND - 1, '77', None, False),
+    # after the first second the command line tells, as in the tests above (a host process with its PID number is not it)
+    (FIRST_SECOND, '4242', OTHER, False),
+    (FIRST_SECOND + 1, '4242', OTHER, False),
+    (60 * FIRST_SECOND, '4242', OTHER, False),
+    (FIRST_SECOND, '4242', SHOWN, True),
+    (FIRST_SECOND, '4242', None, True),
+    (FIRST_SECOND, '77', SHOWN, True),
+    (FIRST_SECOND, '77', OTHER, False),
+    (FIRST_SECOND, '77', None, False),
+])
+def test_in_its_first_second_the_pid_decides_after_it_the_command_line(offset, pid, cmdline, own):
+    entry = dict(SAME, _PID=pid, __MONOTONIC_TIMESTAMP=str(STARTED + offset))
+    if cmdline is not None:
+        entry['_CMDLINE'] = cmdline
+    assert judge()(fields(**entry)) is own
+
+
+@pytest.mark.parametrize('change', [
+    dict(_COMM='systemd'), dict(_BOOT_ID='d' * 32), dict(_COMM=None), dict(_BOOT_ID=None),
+    dict(__MONOTONIC_TIMESTAMP=str(STARTED - 1)), dict(__MONOTONIC_TIMESTAMP=None),
+], ids=['process name', 'boot', 'no process name', 'no boot', 'before the start', 'no time'])
+def test_the_first_second_still_needs_the_process_name_the_boot_and_the_start(change):
+    # a host's systemd[1], another boot's process with this PID, a process that had this PID before this one started
+    entry = dict(SAME, _PID='4242', _CMDLINE=OTHER, __MONOTONIC_TIMESTAMP=str(STARTED + 1))
+    assert judge()(fields(**entry)) is True
+    entry.update(change)
+    assert judge()(fields(**dict((name, value) for name, value in entry.items() if value is not None))) is False
+
+
+# The arguments of one writer and the _CMDLINE journald stored for it (the 1.79 measurement, 2026-12-15, on systemd 219,
+# 239, 247, 249, 252, 255 and 257; by the sources 240 to 242 fold as 239, and 243 to 248 show it as 247 does)
+ODD = ['/usr/bin/python3', '/opt/w.py', 'a b', '', 'x$y"z\\w', '*.txt', "it's", '(p)|q;r!', 'tail ']
+TRAILING = ['/usr/bin/python3', '/opt/w.py', 'trailing', '', '']
+EMPTY = ['/usr/bin/python3', '/opt/w.py', '']
+
+
+@pytest.mark.parametrize('args, shown', [
+    # 249 and later quote (252 to 257 drop empty arguments at the end, 249 shows them as "")
+    (ODD, '/usr/bin/python3 /opt/w.py "a b" "" "x\\$y\\"z\\\\w" "*.txt" "it\'s" "(p)|q;r!" "tail "'),
+    (TRAILING, '/usr/bin/python3 /opt/w.py trailing'),
+    (TRAILING, '/usr/bin/python3 /opt/w.py trailing "" ""'),
+    (EMPTY, '/usr/bin/python3 /opt/w.py'),
+    (EMPTY, '/usr/bin/python3 /opt/w.py ""'),
+    # 219 shows each NUL but the last as a space, so the trailing empty arguments leave spaces; 239 folds a run of them
+    # into one space, drops the trailing empty arguments and keeps the last argument's own trailing space; 247 drops it too
+    (ODD, '/usr/bin/python3 /opt/w.py a b  x$y"z\\w *.txt it\'s (p)|q;r! tail '),
+    (TRAILING, '/usr/bin/python3 /opt/w.py trailing  '),
+    (EMPTY, '/usr/bin/python3 /opt/w.py '),
+    (ODD, '/usr/bin/python3 /opt/w.py a b x$y"z\\w *.txt it\'s (p)|q;r! tail '),
+    (ODD, '/usr/bin/python3 /opt/w.py a b  x$y"z\\w *.txt it\'s (p)|q;r! tail'),
+], ids=['257', 'trailing empty 252 to 257 and 239, 247', 'trailing empty 249', 'one empty 239 to 257', 'one empty 249',
+        '219', 'trailing empty 219', 'one empty 219', '239', '247'])
+def test_r2_reads_the_command_line_as_each_journald_shows_it(args, shown):
+    this = judge(cmdline=''.join(arg + '\0' for arg in args))
+    assert this(fields(**dict(SAME, _PID='77', _CMDLINE=shown))) is True
+    assert this(fields(**dict(SAME, _PID='77', _CMDLINE=shown.replace('w.py', 'v.py')))) is False
+    # an argument with a space is not two without one
+    assert this(fields(**dict(SAME, _PID='77', _CMDLINE=shown.replace('a b', 'ab')))) is ('a b' not in shown)
+
+
+@pytest.mark.parametrize('args, shown, alike', [
+    # alike (accepted: the process is in effect a firewatcher, and R2 needs its process name and boot too): the arguments'
+    # boundaries and quotes, runs of spaces, an empty argument against none, spaces at the ends
+    (['/p', 'a b'], '/p a b', True),
+    (['/p', 'a', 'b'], '/p "a b"', True),
+    (['/p', 'it"s'], '/p its', True),
+    (['/p', 'x\\y'], '/p xy', True),
+    (['/p', 'a  b'], '/p a b', True),
+    (['/p', 'a', '', 'b'], '/p a b', True),
+    (['/p', 'a', ''], '/p a', True),
+    (['/p', ' a'], '/p a', True),
+    (['/p', 'a b'], '/p a  b  ', True),
+    # not alike: another word, their order, an extra or a missing one, a space that is not there, another program
+    (['/p', 'ab'], '/p a b', False),
+    (['/p', 'a b'], '/p ab', False),
+    (['/p', 'a', 'b'], '/p b a', False),
+    (['/p', 'a'], '/p a b', False),
+    (['/p', 'a', 'b'], '/p a', False),
+    (['/p', 'a'], '/q a', False),
+])
+def test_command_lines_that_read_alike_are_the_same_to_r2(args, shown, alike):
+    this = judge(cmdline=''.join(arg + '\0' for arg in args))
+    assert this(fields(**dict(SAME, _PID='77', _CMDLINE=shown))) is alike
+
+
+@pytest.mark.parametrize('cmdline', [
+    '/usr/bin/python3\0/opt/café/firewatch\0',
+    '/usr/bin/python3\0/opt/firewatch\0--llm-notes\0tab\there\0',
+    '/usr/bin/python3\0/opt/firewatch\0--con',
+    '\0',
+    None,
+], ids=['not ASCII', 'a control character', 'not ended by its NUL', 'empty', 'unknown'])
+def test_where_its_command_line_cannot_be_compared_the_pid_decides(cmdline):
+    # 219 shows each byte that is not printable ASCII as a space, 257 a character as it is and a control character
+    # escaped; a command line cut short (or changed by the process) has no NUL at its end, and 219 shows one byte less
+    this = judge(cmdline=cmdline)
+    shown = '' if cmdline is None else cmdline.rstrip('\0').replace('\0', ' ')
+    assert this(fields(**dict(SAME, _PID='4242', _CMDLINE=OTHER))) is True
+    assert this(fields(**dict(SAME, _PID='77', _CMDLINE=shown))) is False
+    assert this(fields(**dict(SAME, _PID='77'))) is False
 
 
 # --- the reader ---
@@ -303,6 +482,42 @@ def test_its_own_entry_under_the_interpreters_name_is_not_matched(tmp_path, monk
         export(2, 'HIT from another process', SYSLOG_IDENTIFIER='app', _PID=other(pid), _BOOT_ID=boot, _COMM='app'),
         export(3, 'Matched line:    HIT from another process', **own))
     assert openers == ['HIT from another process'] and marked == []
+
+
+@needs_proc
+def test_a_process_with_its_pid_number_and_another_command_line_is_matched(tmp_path, monkeypatch):
+    # In a container with its own PID namespace that reads the host's journal, journald records the host's PID: a host
+    # process can have the number this process sees, with its process name and boot. 1.78 took that process's entries for
+    # its own and never matched them, and took this process's own entries, under the host's number, for another's: its
+    # startup line opened a capture. The command line tells both (here as journald 219 shows it; 257 is in the tests above),
+    # but not in this process's first second, where journald can still show the command line of the program that exec'd
+    # it (1.79 as first built, on a wrapper that logs and then execs firewatcher: its startup line opened a capture): the
+    # PID tells there.
+    pid, boot, comm, exe = this_process()
+    with open('/proc/self/cmdline', 'rb') as handle:
+        raw = handle.read()
+    if not (raw.endswith(b'\0') and all(32 <= byte < 127 or byte == 0 for byte in raw)):
+        pytest.skip('the command line of this test run is not printable ASCII, which R2 does not compare')
+    shown = raw[:-1].replace(b'\0', b' ').decode('ascii')
+    same = dict(SYSLOG_IDENTIFIER='python3', _BOOT_ID=boot, _COMM=comm, _EXE=exe,
+                __MONOTONIC_TIMESTAMP=str(fw._STARTED_MONOTONIC + 1))
+    later = dict(same, __MONOTONIC_TIMESTAMP=str(fw._STARTED_MONOTONIC + FIRST_SECOND))
+    wrapper = '/usr/bin/python3 /usr/local/bin/wrapper'
+    host_pid = other(pid, 7)
+    openers, marked = watch(
+        tmp_path, monkeypatch,
+        export(1, STARTUP_HIT, _PID=host_pid, _CMDLINE=shown, **same),
+        export(2, "HIT startup line under the command line of the wrapper that exec'd it", _PID=pid, _CMDLINE=wrapper,
+               **same),
+        export(3, 'HIT from a host process with its PID number', _PID=pid, _CMDLINE='/usr/bin/python3 /usr/local/bin/other',
+               **later),
+        export(4, 'Matched line:    HIT from a host process with its PID number', _PID=host_pid, _CMDLINE=shown, **later),
+        export(5, 'HIT again from the host process', _PID=pid, _CMDLINE='/usr/bin/python3 /usr/local/bin/other', **later),
+        # no command line recorded (a writer that ended before journald read it): the PID decides, as in 1.78
+        export(6, 'HIT under its PID with no command line', _PID=pid, **later),
+        export(7, 'HIT under another PID with no command line', _PID=host_pid, **later))
+    assert openers == ['HIT from a host process with its PID number']
+    assert marked == ['HIT again from the host process', 'HIT under another PID with no command line']
 
 
 @needs_proc

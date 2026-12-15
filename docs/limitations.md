@@ -30,26 +30,35 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
     An earlier run tagged `python3` (1.76 the same), or a copy's earlier run whose interpreter's path is neither (a run
     before the one that saved the position, or a position file 1.77 wrote, across an upgrade or a change of Python; 1.76
     took it by its name), is another program's, so its startup line and its `Matched line:` echo are read again by a
-    start from a position before them (after a hard kill, a stop within the journal's delivery delay, or a journal that
-    lost the saved entry) and open one more capture. The context read back from before the saved entry is judged the same
+    start that reads from before them (a first start, with no position file, which reads the last `--tail-lines` entries,
+    where R2 cannot judge entries from before this process started; after a hard kill, a stop within the journal's
+    delivery delay, or a journal that lost the saved entry) and open one more capture. The context read back from before the saved
+    entry is judged the same
     way, so a capture that a later match opens can also mark such a line `->` where it falls within `--capture-time`
     before that entry. The executable test holds only where journald recorded the executable: an earlier run of a copy
     killed before journald read it has its echo read back. In a container with its own PID namespace, journald records
-    the host's PID, not the one this process sees, so the PID test does not hold there (the executable test there is not
-    measured). A service's children carry their own `_PID` on systemd 257 (the 1.77 design
-    check, 2026-12-14, on journald 257: parent and child on one stream got different `_PID`), so a child's error line
-    that holds a pattern is matched (1.76 took it as the copy's own under the copy's name); before 257 a child's output
-    may carry the service's `_PID` (not measured on 219), and then the PID test takes it as its own, and an
-    interpreter-tagged unit does not match it (1.76 matched it). Reinstalling with `--install-service` tags the lines
-    the new unit writes; older lines keep their tag: one tagged `python3` is another program's to a later start that
-    reads back over it, and one tagged with the copy's name is firewatcher's own where journald recorded this process's
-    executable or the saved one, as above.
+    the host's PID, not the one this process sees, so the PID test does not hold there; from 1.79 the command line
+    test does, where the entry has one (an empty one counts as none) and this process's command line is printable ASCII
+    and ended by its NUL (a command line cut short is not): where the two cannot be compared, its own lines there are
+    another program's, as in 1.78 (the executable test there is not measured). The PID also counts in this process's
+    first second: journald looks at a process again only once a second, so a wrapper on the same interpreter that logs
+    and then execs firewatcher leaves its own command line on firewatcher's first entries (journald's cache measured on
+    239 to 257; 219 kept none), which the PID tells outside a PID namespace; inside one, such a line is another program's, as in 1.78. A
+    service's children
+    carry their own `_PID` on systemd 257 (the 1.77 design check, 2026-12-14, on journald 257: parent and child on one
+    stream got different `_PID`) and 247 (measured 2026-12-15), so a child's error line that holds a pattern is matched
+    (1.76 took it as the copy's own under the copy's name); on 219 a child's output on the service's stream carries the
+    service's `_PID`, process name and command line (measured 2026-12-15; for a child's `_PID` the versions between 219
+    and 247 are not measured), and then
+    R2 takes it as its own, and an interpreter-tagged unit does not match it (1.76 matched it). Reinstalling with `--install-service` tags the lines the new unit writes; older lines keep their tag: one tagged `python3` is
+    another program's to a later start that reads back over it, and one tagged with the copy's name is firewatcher's own
+    where journald recorded this process's executable or the saved one, as above.
 - Why: a line of text has no boot id, process name or executable beside its PID, and on a central syslog file
   identical nodes share boot-time PIDs, so a PID rule there would hide one node's lines on every node. On the journal,
   an earlier run's lines and a child's are told only by the tag, by a copy's name with its executable, or (a child's,
-  before 257) by this process's PID, process name and boot id. The entry's `_SYSTEMD_UNIT` would tell a unit's own too,
-  but it names the whole unit and would hide every other program that shares it (cron's jobs run in one unit); the code
-  does not read it.
+  on 219) by R2, this process's boot id, process name and command line or PID. The entry's `_SYSTEMD_UNIT` would tell a
+  unit's own too, but it names the whole unit and would hide every other program that shares it (cron's jobs run in one
+  unit); the code does not read it.
 - Revisit when: an operator hits it, or reading every journal source through `journalctl -o export` is wanted (it would end
   the journal cases and leave a log file with the name rule).
 - Noted: 2026-12-14, the 1.77 design check and build (1.76's three cases: the path text is gone everywhere, the name
@@ -58,6 +67,44 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Approved: chief's decision C763, 2026-12-14 (not the user's words; the user may reverse it): option (A), a known limitation
   with the README line to set `SyslogIdentifier=firewatcher`. Undo: "read every journal source through journalctl's export
   format".
+- Widened: chief's decision C808, 2026-12-15 (not the user's words; the user may reverse it): option (A), a first start
+  among the starts that read an earlier run's lines back (1.77 and 1.78 the same). Undo: "leave a first start's read-back
+  of an earlier run's lines an open finding".
+
+### firewatcher's own lines written to the journal by another process are read back unless tagged
+- Kind: known limitation
+- What the operator sees: a firewatcher whose output another process writes to the journal, such as docker's journald
+  log driver (which tags a container's lines with the container id by default) or, on systemd 219, a stream connected
+  outside its container (journald credits the stream's process), reads its own `Monitoring ... for patterns: ...` line
+  back as an incident when a pattern occurs in it, unless the tag is `firewatcher` (`--log-opt tag=firewatcher`). So
+  does a wrapper of another process name that logs within about a second before it execs firewatcher (`sh -c 'echo ...;
+  exec python3 firewatcher.py'`): journald's cached name and command line are on firewatcher's first entries (measured
+  on 239 and 257), unless the unit sets `SyslogIdentifier=firewatcher`. 1.76 to 1.78 the same.
+- Why: the entry is that other process's (its PID, process name and command line), so no field tells firewatcher's text
+  from that process's own; the tag (R1) is the one the operator sets.
+- Revisit when: an operator reports it with a runtime that cannot set the tag.
+- Approved: chief's decision C806, 2026-12-15 (not the user's words; the user may reverse it): option (A), a known
+  limitation with the README line naming `--log-opt tag=firewatcher`. Undo: "leave firewatcher's lines written by another
+  process an open finding".
+
+### In a PID namespace, the PID decides where command lines cannot be compared, and in the first second
+- Kind: known limitation
+- What the operator sees: a firewatcher in a container with its own PID namespace that reads the host's journal takes
+  a host process with its PID number, process name and boot for itself, so that process's lines that hold a pattern
+  are missed, where the two command lines cannot be compared: the entry has no `_CMDLINE` (a writer that exited right
+  after writing; an empty one counts as none), or firewatcher's own command line holds a byte that is not printable
+  ASCII (`--llm-notes "café"`, a non-ASCII path) or is cut short. The same for every entry journald received from such a
+  process in firewatcher's first second (its own lines there are still told by the command line first). Where the
+  command lines cannot be compared, its own lines there are another program's, as the entry "Where firewatcher reads
+  text, it tells its own lines by name" says. Outside such a container these cases are as in 1.78, and 1.78 took such a
+  process for itself everywhere in it.
+- Why: an absent field is no evidence, so the PID is the only test left there; journald renders bytes that are not
+  printable differently by version (219 blanks them), so comparing them needs a rendering rule per version; and in the
+  first second journald can still show the command line of the program that exec'd firewatcher, so a matching PID must
+  count then.
+- Revisit when: an operator reports it.
+- Approved: chief's decision C807, 2026-12-15 (not the user's words; the user may reverse it): option (A), a known
+  limitation. Undo: "add a rendering rule for non-ASCII command lines per journald version".
 
 ### On systemd 229 and older, some mount paths are written wrong
 - Kind: known limitation
@@ -181,20 +228,3 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   after round.
 - Revisit when: an operator reports a service stopped after a Python was removed.
 - Approved: chief's decision C770, 2026-12-14, "(A) known limitation, with the README line 1.78 has".
-
-### In a container that reads the host's journal, a host process can pass for firewatcher
-- Kind: deferred (1.79)
-- What the operator sees: a firewatcher in a container with its own PID namespace that reads the host's journal (the
-  journal folder mounted into it) takes a host entry as its own, so it never matches it, where the host process has the
-  PID number firewatcher has inside the container, the same process name (`python3`, for a copy the unit starts through
-  the interpreter) and the same boot, and journald received the entry after firewatcher started. That process's lines
-  that hold a pattern are missed, as incidents. 1.77 the same.
-- Why: R2 (README, "Its own lines") tells an entry as firewatcher's own by `_PID`, `_BOOT_ID`, `_COMM` and the time
-  it was received. Inside a PID namespace the number firewatcher sees is the container's, while journald records the
-  host's: a clash needs a host process whose PID is that same number, with the same name. R2 compares no other field
-  (journald also records `_CMDLINE`, which the plan below uses). The same cause has another side, a container's own
-  lines not recognised there, in the entry "Where firewatcher reads text, it tells its own lines by name" ("the PID test
-  does not hold there").
-- Revisit when: 1.79. The plan: R2 also compares journald's `_CMDLINE` with this process's command line (or another
-  field a host process cannot share), with a test of such an entry (same PID number, process name and boot, another
-  command line: not its own); the change looks at the other side too.

@@ -31,7 +31,7 @@ import syslog
 import threading
 import zlib
 
-version = '1.78'
+version = '1.79'
 __version__ = version
 
 DEFAULT_OUTPUT_FOLDER = '/var/log/captured_messages/'
@@ -98,6 +98,10 @@ _STARTED_AS = os.path.basename(sys.argv[0]) if sys.argv else ''
 # (when journald received the entry), taken once as the module is imported: every entry the process writes from then on is
 # received after it.
 _STARTED_MONOTONIC = int(time.monotonic() * 1000000)
+# How long journald keeps what it learned about a process (its command line, name, executable) before it looks again: one
+# second, REFRESH_USEC in its journald-context.c (systemd 257 and main; measured on 239 to 257 as stale at 0.88 s and fresh
+# at 1.03 s; 219 keeps nothing). Until then a process that exec'd this one keeps the old program's command line on its entries.
+_JOURNALD_REFRESH_USEC = 1000000
 # The identifiers this process's own lines carry in text (a log file, the journal read without a position), where the
 # text is all there is. A unit that starts the interpreter (ExecStart=/usr/bin/python3 /path/firewatch) is tagged
 # 'python3', which does not count: it needs SyslogIdentifier=firewatcher, or to start the script itself.
@@ -2937,6 +2941,22 @@ def _own_exe():
 	return exe or None
 
 
+# A command line /proc gives (NUL-ended arguments) that every journald shows alike, after _plain_cmdline(): printable ASCII.
+_CMDLINE_ASCII_RE = re.compile(br'[\x00\x20-\x7e]*\Z')
+
+
+def _plain_cmdline(shown):
+	"""A command line as journald shows it (_CMDLINE), or the arguments joined with spaces, with what journald versions
+	change taken out: 249 and later put an argument that holds a space, a shell character or nothing in double quotes, with
+	a backslash before "\\`$; 219 shows each NUL but the last as a space (so a trailing empty argument leaves a space), 239
+	(by the sources also 240, probably up to 242) folds a run of them into one and drops the trailing empty arguments but
+	keeps the last argument's own trailing space, 243 to 248 drop that one too (from the systemd sources; 219, 239, 247, 249,
+	252, 255 and 257 measured 2026-12-15). So no quote, backslash or run of spaces is left, and none at either end. For printable ASCII the result is the same on
+	all of them; other bytes differ (219 shows each as a space, 257 escapes a control character that 247 keeps). Command
+	lines that differ only in quoting, or in spaces, read alike."""
+	return b' '.join(part for part in shown.replace(b'"', b'').replace(b'\\', b'').split(b' ') if part)
+
+
 def _runs_itself(path):
 	"""Whether the unit runs path alone: an executable file whose first line is exactly #! and this process's interpreter,
 	the form pip and uv write for the firewatcher command, where the kernel can read that line (no space, tab or newline in
@@ -3478,45 +3498,67 @@ class _OwnEntries(object):
 	journald sets the fields that start with _ itself; a writer names itself in SYSLOG_IDENTIFIER, which journald does not
 	check (R1 is that name, kept on purpose, as any local user could already hide their own lines so). Own when:
 	(R1) that name is firewatcher's: an earlier run, another firewatcher, its children on a stream so tagged;
-	(R2) _BOOT_ID, _PID and _COMM are this process's, whatever the name (the interpreter's, env's, a wrapper's), and the
-	entry was received by journald since this process started: the boot id because PIDs repeat across boots, the process
-	name because a container's PID 1 would otherwise take the host's systemd[1], the start because PIDs repeat within a
-	boot and a resume reads the entries of every process since the saved one (__MONOTONIC_TIMESTAMP, when journald
-	received the entry, on its CLOCK_MONOTONIC in microseconds, from this boot as the boot id says);
+	(R2) _BOOT_ID and _COMM are this process's, whatever the name (the interpreter's, env's, a wrapper's), the entry was
+	received by journald since this process started, and _CMDLINE is this process's command line, or _PID is this process's
+	where the two cannot be compared, or in this process's first second: the boot id because PIDs repeat across boots, the
+	process name because a container's PID 1 would otherwise take the host's systemd[1], the start because PIDs repeat
+	within a boot and a resume reads the entries of every process since the saved one (__MONOTONIC_TIMESTAMP, when journald
+	received the entry, on its CLOCK_MONOTONIC in microseconds, from this boot as the boot id says), the command line before
+	the PID because in a container with its own PID namespace journald records this process under the host's PID, and a host
+	process can have the number this process sees, and the PID in the first second because journald looks at a process
+	again only once a second (_JOURNALD_REFRESH_USEC): a wrapper on the same interpreter that logged and then exec'd this
+	process leaves its own command line on this process's first entries. They cannot be compared where the entry has no
+	_CMDLINE (journald leaves it out for a writer that ended before it read it: measured on systemd 219 to 257) or an empty
+	one (read as an absent one: no evidence either way), or this process's is one journald versions show differently;
 	(R3) the name is the one this process was started under and _EXE
 	is its executable, or saved_exe, the one the position file records for the run that saved it (an interpreter upgraded
 	in between): an earlier run of a copy that systemd started under another name, where a program by that name has
 	another executable (a script run by the same interpreter has the same _EXE: docs/limitations.md). A field that is
-	missing, or a fact of this process that cannot be read, makes its rule not hold."""
+	missing, or a fact of this process that cannot be read, makes its rule not hold, _CMDLINE aside."""
 
 	NAMES = frozenset(name.encode('ascii') for name in _FIREWATCHER_IDENTS)
 
-	def __init__(self, pid, boot, comm, exe, started_as, started, saved_exe=None):
+	def __init__(self, pid, boot, comm, exe, started_as, started, saved_exe=None, cmdline=None):
 		self.pid, self.boot, self.comm, self.exe, self.started_as, self.started = pid, boot, comm, exe, started_as, started
 		self.exes = frozenset(known for known in (exe, saved_exe) if known)
+		# cmdline: this process's command line as /proc gives it, each argument ended by a NUL. Compared only where it is
+		# printable ASCII and read whole (it ends with its NUL; one cut short, journald 219 shows one byte less of it).
+		self.cmdline = None
+		if cmdline and cmdline.endswith(b'\0') and _CMDLINE_ASCII_RE.match(cmdline):
+			self.cmdline = _plain_cmdline(cmdline[:-1].replace(b'\0', b' ')) or None
 
 	@classmethod
 	def of_this_process(cls, saved_exe=None):
 		"""This process's facts, read once and as journald reads them: the boot id without its dashes, /proc/self/comm,
-		and the link /proc/self/exe without the ' (deleted)' that a replaced executable shows; and saved_exe as given."""
+		the link /proc/self/exe without the ' (deleted)' that a replaced executable shows, and /proc/self/cmdline; and
+		saved_exe as given."""
 		def read(path):
 			try:
 				with open(path, 'rb') as handle:
-					return handle.read().rstrip(b'\n') or None
+					return handle.read()
 			except OSError:
-				return None
-		boot = read('/proc/sys/kernel/random/boot_id')
-		return cls(str(os.getpid()).encode('ascii'), boot and boot.replace(b'-', b''), read('/proc/self/comm'), _own_exe(),
-				   os.fsencode(_STARTED_AS) or None, _STARTED_MONOTONIC, saved_exe)
+				return b''
+		boot = read('/proc/sys/kernel/random/boot_id').rstrip(b'\n').replace(b'-', b'')
+		return cls(str(os.getpid()).encode('ascii'), boot or None, read('/proc/self/comm').rstrip(b'\n') or None,
+				   _own_exe(), os.fsencode(_STARTED_AS) or None, _STARTED_MONOTONIC, saved_exe, read('/proc/self/cmdline'))
 
 	def __call__(self, fields):
 		name = fields.get(b'SYSLOG_IDENTIFIER')
 		if name in self.NAMES:
 			return True
 		stamp = fields.get(b'__MONOTONIC_TIMESTAMP')
-		if self.boot and self.comm and fields.get(b'_PID') == self.pid and fields.get(b'_BOOT_ID') == self.boot and \
-				fields.get(b'_COMM') == self.comm and stamp is not None and stamp.isdigit() and int(stamp) >= self.started:
-			return True
+		if self.boot and self.comm and fields.get(b'_BOOT_ID') == self.boot and fields.get(b'_COMM') == self.comm and \
+				stamp is not None and stamp.isdigit() and int(stamp) >= self.started:
+			cmdline = _plain_cmdline(fields.get(b'_CMDLINE', b''))
+			if cmdline and cmdline == self.cmdline:
+				return True
+			# The PID decides where the command lines cannot be compared, and in this process's first second, where
+			# journald can still show the command line of the program that exec'd this one (a wrapper that logged just
+			# before it): the other conditions still hold there, so only a process with this PID number, name and boot
+			# that journald received in that second is taken for it.
+			if (not cmdline or self.cmdline is None or int(stamp) < self.started + _JOURNALD_REFRESH_USEC) and \
+					fields.get(b'_PID') == self.pid:
+				return True
 		return bool(self.started_as) and name == self.started_as and fields.get(b'_EXE') in self.exes
 
 
@@ -3528,7 +3570,7 @@ class _ExportReader(object):
 	over. skip_cursor: the first entry is dropped when it is the entry at that cursor (already read before a restart)."""
 
 	FIELDS = frozenset((b'__CURSOR', b'__REALTIME_TIMESTAMP', b'__MONOTONIC_TIMESTAMP', b'_SOURCE_REALTIME_TIMESTAMP', b'MESSAGE',
-						b'SYSLOG_IDENTIFIER', b'_COMM', b'_PID', b'SYSLOG_PID', b'_HOSTNAME', b'_BOOT_ID', b'_EXE'))
+						b'SYSLOG_IDENTIFIER', b'_COMM', b'_PID', b'SYSLOG_PID', b'_HOSTNAME', b'_BOOT_ID', b'_EXE', b'_CMDLINE'))
 
 	def __init__(self, stream, skip_cursor=None, own=None):
 		self.stream = stream
