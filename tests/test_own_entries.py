@@ -322,12 +322,12 @@ OTHER_PID_NS = 4026532836
 needs_peercred = pytest.mark.skipif(not hasattr(socket, 'SO_PEERCRED'),
                                     reason='no peer credentials here (macOS): the gate asks no socket')
 
-# A child that makes journald's stream socket (binds and listens) and waits until its stdin ends: a socket made by
-# another process, as journald's (or the systemd's that made it for journald) is.
+# A child that makes journald's stream socket (binds and listens, for the one connection a test makes) and waits until its
+# stdin ends: a socket made by another process, as journald's (or the systemd's that made it for journald) is.
 STREAM_MAKER = ('import socket, sys\n'
                 's = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n'
                 's.bind(sys.argv[1])\n'
-                's.listen(5)\n'
+                's.listen(1)\n'
                 'print("listening", flush=True)\n'
                 'sys.stdin.read()\n')
 
@@ -486,7 +486,7 @@ def test_where_neither_is_journalds_stream_the_pid_namespace_decides(stdout_path
     else:
         other = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         other.bind(stdout_path + '-other')
-        other.listen(1)
+        other.listen(1)  # the one connection made below
         client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         client.connect(stdout_path + '-other')
         keep = [other, client]
