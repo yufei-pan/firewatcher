@@ -104,12 +104,13 @@ DEFAULT_UNIT_NAME = 'firewatcher'
 SYSTEMD_RUNTIME_DIR = '/run/systemd/system'
 SYSTEMD_UNIT_DIR = '/etc/systemd/system'
 SLUG_MAX_LEN = 80
-# The identifier firewatcher's lines carry: openlog() sets it, and the unit --install-service writes sets it
-# (SyslogIdentifier=); 'firewatcher.py' is the tag of a unit that starts the script by that name.
+# The identifier firewatcher's lines carry: its own journal stream is opened under it (_tag_own_output), openlog() sets it,
+# and the unit --install-service writes sets it (SyslogIdentifier=); 'firewatcher.py' is the tag of a unit that starts the
+# script by that name where its own stream could not be opened, or before 1.81.
 _FIREWATCHER_IDENTS = ('firewatcher', 'firewatcher.py')
 # The name this process was started under, taken once as it starts: systemd tags what a service prints with the file name
 # of its executable (the default SyslogIdentifier), so a script that systemd starts itself under another name
-# ('firewatch') prints under that name.
+# ('firewatch') prints under that name where its own stream could not be opened, and did before 1.81.
 _STARTED_AS = os.path.basename(sys.argv[0]) if sys.argv else ''
 # This process's start on CLOCK_MONOTONIC in microseconds, the clock and unit of a journal entry's __MONOTONIC_TIMESTAMP
 # (when journald received the entry), taken once as the module is imported: every entry the process writes from then on is
@@ -117,7 +118,7 @@ _STARTED_AS = os.path.basename(sys.argv[0]) if sys.argv else ''
 _STARTED_MONOTONIC = int(time.monotonic() * 1000000)
 # The identifiers this process's own lines carry in text (a log file, the journal read without a position), where the
 # text is all there is. A unit that starts the interpreter (ExecStart=/usr/bin/python3 /path/firewatch) is tagged
-# 'python3', which does not count: it needs SyslogIdentifier=firewatcher, or to start the script itself.
+# 'python3', which does not count: where firewatcher cannot open its own stream it needs SyslogIdentifier=firewatcher.
 _OWN_IDENTS = frozenset(_FIREWATCHER_IDENTS + (_STARTED_AS,)) - {''}
 # The same names in the form a line with no recognizable prefix holds them: name[PID]: after whitespace.
 _OWN_SYSLOG_IDENT_RE = re.compile(r'(?:^|\s)(?:%s)\[\d+\]:' % '|'.join(re.escape(name) for name in sorted(_OWN_IDENTS)))

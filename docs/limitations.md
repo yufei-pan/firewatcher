@@ -8,24 +8,27 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   firewatcher tells its own entries by their journal fields. Where it reads text instead (`--log-file`, a syslog file, and the journal with
   `--position-file ''`, `--filter-only`, a position file another firewatcher holds, or a journalctl that cannot resume),
   it goes by the identifier, as 1.76 did, but no longer by the path text (on a line with no syslog prefix, one holding
-  `/` and the script's file name, which 1.76 took as its own): (a) a unit that starts the interpreter, `env` or a wrapper
-  (`ExecStart=/usr/bin/python3 /path/firewatch`) is tagged by systemd with that program's file name (`python3`, `env`),
-  which is not firewatcher's own, so its startup lines (`Monitoring ... for patterns: ...`) are read back as an incident
-  when a pattern occurs in them, and a capture that one opens is pushed (with notifications on) at every start when the
-  line also holds an `always_notify` pattern; (b) a copy named after another program (`sshd`) takes that program's lines
-  for its own and never matches them; (c) a line with no syslog prefix (a continuation line of a multi-line message, a
-  plain log line) that holds `firewatcher-self` or `NAME[PID]:` for one of those names is taken as firewatcher's own,
-  whoever wrote it, and is not matched (1.76 the same).
-  - What the unit's `SyslogIdentifier=firewatcher` covers: the unit `--install-service` writes sets it. It ends (a) in
-    every mode, and an earlier run's lines (they carry the same tag). The service's children (`journalctl`, `tar`)
-    carry it too, so their lines are firewatcher's own, and a child's error line that holds a pattern gives no incident
-    (1.76 the same). That is how it works, not a limit: a capture's own `tar` error naming a capture file whose slug
-    holds `panic` would otherwise open another capture. It does not end (b) in a text read (the copy's name stays among
-    the names taken as its own), and on the journal it does not end a Python program run by the same interpreter (or the
-    one the position file records, for the whole run) under a copy's name, which counts as that copy's own. The README
-    says to set the tag in a unit written by hand; a unit 1.76 installed has it only when `--install-service` runs
-    again.
-  - Under any other tag, on the journal: an earlier run's lines are firewatcher's own only when the tag is the copy's name
+  `/` and the script's file name, which 1.76 took as its own): (a) a run whose lines are not tagged `firewatcher` (one
+  that could not open its journal stream of its own, which it says at start, in a unit that starts the interpreter, `env`
+  or a wrapper, `ExecStart=/usr/bin/python3 /path/firewatch`, which systemd tags with that program's file name, `python3`,
+  `env`; or a run of 1.80 or earlier there) has its startup lines (`Monitoring ... for patterns: ...`) read back as an
+  incident when a pattern occurs in them, and a capture that one opens is pushed (with notifications on) at every start
+  when the line also holds an `always_notify` pattern; (b) a copy named after another program (`sshd`) takes that
+  program's lines for its own and never matches them; (c) a line with no syslog prefix (a continuation line of a
+  multi-line message, a plain log line) that holds `firewatcher-self` or `NAME[PID]:` for one of those names is taken as
+  firewatcher's own, whoever wrote it, and is not matched (1.76 the same).
+  - What the tag `firewatcher` covers: from 1.81 firewatcher opens a journal stream of its own under it wherever its
+    output goes to journald, and the unit `--install-service` writes sets it too (`SyslogIdentifier=firewatcher`), which
+    covers a unit where that stream cannot be opened. It ends (a) in every mode, and an earlier run's lines (they carry
+    the same tag). Its children (`journalctl`, `tar`) carry it too, so their lines are firewatcher's own, and a child's
+    error line that holds a pattern gives no incident (1.76 the same). That is how it works, not a limit: a capture's own
+    `tar` error naming a capture file whose slug holds `panic` would otherwise open another capture. It does not end (b)
+    in a text read (the copy's name stays among the names taken as its own), and on the journal it does not end a Python
+    program run by the same interpreter (or the one the position file records, for the whole run) under a copy's name,
+    which counts as that copy's own. The README says to set the tag in a unit written by hand that hides journald's
+    socket; a unit 1.76 installed has it only when `--install-service` runs again.
+  - Under any other tag, on the journal (a run of 1.80 or earlier, or one that could not open its own stream): an earlier
+    run's lines are firewatcher's own only when the tag is the copy's name
     and journald's executable is this process's or the one the position file records for the run that saved it (1.78).
     An earlier run tagged `python3` (1.76 the same), or a copy's earlier run whose interpreter's path is neither (a run
     before the one that saved the position, or a position file 1.77 wrote, across an upgrade or a change of Python; 1.76
@@ -36,56 +39,77 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
     entry is judged the same
     way, so a capture that a later match opens can also mark such a line `->` where it falls within `--capture-time`
     before that entry. The executable test holds only where journald recorded the executable: an earlier run of a copy
-    killed before journald read it has its echo read back. Where journald runs outside firewatcher's PID namespace (a
-    container given the host's journal or its socket, or a unit with `PrivatePIDs=yes`), journald records the host's PID,
-    not the one this process sees, so the PID test does not hold there (firewatcher reads that once at start); from 1.79
-    the command line test does, where the entry has one (an empty one counts as none) and this process's command line is
-    printable ASCII and ended by its NUL (a command line cut short is not): where the two cannot be compared, its own
-    lines there are another program's, as in 1.78 (the executable test there is not measured). A wrapper on the same
-    interpreter that logs and then execs firewatcher leaves its own command line on firewatcher's first entries
-    (journald's cache measured on 239 to 257; 219 kept none), which the PID tells where journald numbers processes as
-    firewatcher does; where it does not, such a line is another
-    program's, as in 1.78. A service's children
-    carry their own `_PID` on systemd 257 (the 1.77 design check, 2026-12-14, on journald 257: parent and child on one
-    stream got different `_PID`) and 247 (measured 2026-12-15), so a child's error line that holds a pattern is matched
-    (1.76 took it as the copy's own under the copy's name); on 219 a child's output on the service's stream carries the
-    service's `_PID`, process name and command line (measured 2026-12-15; for a child's `_PID` the versions between 219
-    and 247 are not measured), and then
-    R2 takes it as its own, and an interpreter-tagged unit does not match it (1.76 matched it). Reinstalling with `--install-service` tags the lines the new unit writes; older lines keep their tag: one tagged `python3` is
+    killed before journald read it has its echo read back. In a run that could not open its own stream, in a PID
+    namespace other than journald's, its own lines are another program's ([the entry below](#in-a-pid-namespace-of-its-own-with-journalds-socket-out-of-reach-an-untagged-units-startup-line-is-read-back)).
+    In such a run, in any namespace, a service's children carry their own `_PID` on systemd 257 (the 1.77 design check, 2026-12-14, on journald
+    257: parent and child on one stream got different `_PID`) and 247 (measured 2026-12-15), so a child's error line that
+    holds a pattern is matched (1.76 took it as the copy's own under the copy's name); on 219 a child's output on the
+    service's stream carries the service's `_PID` and process name (measured 2026-12-15; for a child's `_PID` the
+    versions between 219 and 247 are not measured), and then R2 takes it as its own, and an interpreter-tagged unit does
+    not match it (1.76 matched it). Upgrading to 1.81, or reinstalling with `--install-service`, tags the lines written
+    from then on; older lines keep their tag: one tagged `python3` is
     another program's to a later start that reads back over it, and one tagged with the copy's name is firewatcher's own
     where journald recorded this process's executable or the saved one, as above.
 - Why: a line of text has no boot id, process name or executable beside its PID, and on a central syslog file
   identical nodes share boot-time PIDs, so a PID rule there would hide one node's lines on every node. On the journal,
   an earlier run's lines and a child's are told only by the tag, by a copy's name with its executable, or (a child's,
-  on 219) by R2, this process's boot id, process name and command line or PID. The entry's `_SYSTEMD_UNIT` would tell a
-  unit's own too, but it names the whole unit and would hide every other program that shares it (cron's jobs run in one
-  unit); the code does not read it.
+  on 219, in a run that could not open its own stream) by R2, this process's boot id, process name and PID. The entry's
+  `_SYSTEMD_UNIT` would tell a unit's own too, but it names the whole unit and would hide every other program that
+  shares it (cron's jobs run in one unit); the code does not read it.
 - Revisit when: an operator hits it, or reading every journal source through `journalctl -o export` is wanted (it would end
   the journal cases and leave a log file with the name rule).
 - Noted: 2026-12-14, the 1.77 design check and build (1.76's three cases: the path text is gone everywhere, the name
   rule stays for text only), and its final review (the same day); 1.78 (the same day) narrowed the executable case with
-  the position file's record of it.
+  the position file's record of it. 1.81 (2026-12-15) narrowed it: a run's lines and its children's carry the tag
+  `firewatcher` wherever it can open its own stream, so (a), the earlier-run passage and the children's passage hold
+  only for a run that could not and for runs of 1.80 and earlier; the PID-namespace passage moved to the entry below
+  (C842), and a wrapper on the same interpreter that logs and then execs firewatcher no longer matters (its lines keep
+  their own tag, firewatcher's carry `firewatcher`). Measured on journald 219, 239 and 257 started by hand and on real
+  systemd 239 and 257 units (the 1.81 design round and build).
 - Approved: chief's decision C763, 2026-12-14 (not the user's words; the user may reverse it): option (A), a known limitation
   with the README line to set `SyslogIdentifier=firewatcher`. Undo: "read every journal source through journalctl's export
   format".
 - Widened: chief's decision C808, 2026-12-15 (not the user's words; the user may reverse it): option (A), a first start
   among the starts that read an earlier run's lines back (1.77 and 1.78 the same). Undo: "leave a first start's read-back
-  of an earlier run's lines an open finding".
+  of an earlier run's lines an open finding". From 1.81 it holds only for the lines of runs of 1.80 and earlier and of
+  runs that could not open their own stream: other runs' lines carry the tag.
 - Widened: chief's decision C830, 2026-12-15 (not the user's words; the user may reverse it): option (A), a unit with
-  `PrivatePIDs=yes` named beside a container (1.79 the same). Undo: "leave the PrivatePIDs unit an open finding".
+  `PrivatePIDs=yes` named beside a container (1.79 the same). Undo: "leave the PrivatePIDs unit an open finding". From
+  1.81 such a unit is a case only where it also cannot reach journald's socket (the entry below); with the socket in
+  reach, its lines carry the tag.
+
+### In a PID namespace of its own with journald's socket out of reach, an untagged unit's startup line is read back
+- Kind: known limitation
+- What the operator sees: a unit without `SyslogIdentifier=firewatcher` (one written by hand) that firewatcher cannot
+  open its own journal stream in (`InaccessiblePaths=` or `TemporaryFileSystem=` over `/run/systemd/journal`, or
+  `RestrictAddressFamilies=` without `AF_UNIX`), and that also runs in a PID namespace other than journald's
+  (`PrivatePIDs=yes`), reads its own startup line back as an incident at every start when a pattern occurs in it. The
+  line firewatcher prints at start says it cannot open its own stream and names `SyslogIdentifier=firewatcher`, which
+  ends it (measured on a real systemd 257 unit, 2026-12-15). 1.80 told such lines by journald's command line where
+  firewatcher's own was printable ASCII; with any other command line, and on journald 219, it read them back too.
+- Why: without its own stream its lines carry the unit's tag, so only R2 can tell them, by the PID, which journald
+  records there as the host's number. 1.80's second way in, the command line compared after taking out what each
+  journald version changes, with the gate on journald's numbering read from the stream's peer credentials, took two fix
+  rounds of its own, and cutting it takes 54 lines out of firewatcher.py; with its own stream this is the one case that
+  still needs it.
+- Revisit when: an operator reports it with a unit that cannot set the tag.
+- Approved: 2026-12-15, chief's decision C842 (not the user's words; the user may reverse it): option (A), build the
+  design that cuts R2 to the PID test. Undo: "keep 1.80's R2 beside the stream (revert the commit that cuts R2)".
 
 ### firewatcher's own lines written to the journal by another process are read back unless tagged
 - Kind: known limitation
 - What the operator sees: a firewatcher whose output another process writes to the journal, such as docker's journald
-  log driver (which tags a container's lines with the container id by default) or, on systemd 219, a stream connected
-  outside its container (journald credits the stream's process), reads its own `Monitoring ... for patterns: ...` line
-  back as an incident when a pattern occurs in it, unless the tag is `firewatcher` (`--log-opt tag=firewatcher`). So
-  does a wrapper of another process name that logs within about a second before it execs firewatcher (`sh -c 'echo ...;
-  exec python3 firewatcher.py'`): journald's cached name and command line are on firewatcher's first entries (measured
-  on 239 and 257), unless the unit sets `SyslogIdentifier=firewatcher`. 1.76 to 1.78 the same. So does systemd's own child
-  that prepares the exec (`(python3)`) in a container where a unit's `PrivateNetwork=yes` cannot be honoured: it logs a
-  warning, so journald shows that process name on firewatcher's first entries, and a unit without the tag reads its
-  startup line back. 1.78 to 1.80 the same.
+  log driver (which tags a container's lines with the container id by default), reads its own `Monitoring ... for
+  patterns: ...` line back as an incident when a pattern occurs in it, unless the tag is `firewatcher` (`--log-opt
+  tag=firewatcher`). 1.76 to 1.80 the same. Only where firewatcher cannot open its own journal stream (a unit that hides
+  journald's socket or allows no AF_UNIX socket), and unless the unit sets `SyslogIdentifier=firewatcher`, so do: on
+  systemd 219, a stream connected outside its container (journald credits the stream's process); a wrapper of another
+  process name that logs within about a second before it execs firewatcher (`sh -c 'echo ...; exec python3
+  firewatcher.py'`), whose cached name and command line journald shows on firewatcher's first entries (measured on 239
+  and 257; 1.76 to 1.80 the same); and systemd's own child that prepares the exec (`(python3)`) in a container where a
+  unit's `PrivateNetwork=yes` cannot be honoured, which logs a warning, so journald shows that process name on
+  firewatcher's first entries (1.78 to 1.80 the same). Where it opens its own stream, its lines carry the tag and these
+  three end (measured on journald 219, 239 and 257 started by hand and on real systemd 239 and 257 units, 2026-12-15).
 - Why: the entry is that other process's (its PID, process name and command line), so no field tells firewatcher's text
   from that process's own; the tag (R1) is the one the operator sets.
 - Revisit when: an operator reports it with a runtime that cannot set the tag.
@@ -94,6 +118,57 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   process an open finding".
 - Widened: chief's decision C817, 2026-12-15 (not the user's words; the user may reverse it): option (A), systemd's own
   child before the exec. Undo: "leave the case of systemd's own child before the exec an open finding".
+
+### A unit's other stream settings no longer apply to firewatcher's own lines
+- Kind: known limitation
+- What the operator sees: from 1.81 firewatcher's own journal stream carries a unit's defaults (priority info, facility
+  daemon, a `<N>` prefix read as a line's level) and forwards nothing, so in a unit with `SyslogLevel=`,
+  `SyslogFacility=`, `SyslogLevelPrefix=no`, or `+console` or `kmsg` in `StandardOutput=` or `StandardError=`, its lines
+  and its children's are stored at `PRIORITY=6` and `SYSLOG_FACILITY=3` and are not copied to the console or the kernel
+  log. Measured on real systemd 257 and 239 units with `SyslogLevel=warning`, `SyslogFacility=local0`,
+  `SyslogLevelPrefix=no` and `StandardOutput=journal+console` (2026-12-15): 1.80's lines were stored at `PRIORITY=4` and
+  `SYSLOG_FACILITY=16` and all 16 reached the console; 1.81's at 6 and 3, none on the console; `journalctl -u` found 14
+  lines of each, and each opened its one capture on another program's line. No line firewatcher prints starts with
+  `<N>`, so `SyslogLevelPrefix=no` changed nothing measurable. The tag itself (`SyslogIdentifier=`) is the change 1.81
+  is for. Settings journald applies by the unit's cgroup (`LogLevelMax=`, `LogExtraFields=`) were not measured.
+- Why: journald takes these settings from the first lines of a stream, which systemd writes for the stream it gives the
+  unit; firewatcher cannot read them back from that stream, and reading them from the unit's settings would copy
+  systemd's rules for them into firewatcher.
+- Revisit when: an operator needs firewatcher's lines at another level or facility, or on the console.
+- Approved: chief's decision C843, 2026-12-15 (not the user's words; the user may reverse it): option (A), a known
+  limitation named in the README and in the upgrade notes. Undo: "keep the unit's stream settings for firewatcher's
+  lines".
+
+### On systemd 219, a unit not run as root has firewatcher's last lines without the unit
+- Kind: known limitation
+- What the operator sees: on systemd 219 (EL7), in a unit run as another user (`User=`), firewatcher's last lines
+  (`Exiting.`, `Processed ... lines.`) that journald reads only after firewatcher has exited (journald busy at the stop)
+  carry no unit, so `journalctl -u UNIT` misses them; `journalctl -t firewatcher` finds them. Measured 2026-12-15 on a
+  journald 219 started by hand that takes a stream's unit as systemd 219 does, with journald held until the process was
+  gone: run as root, 3 of 3 such lines carried the unit (1.80 3 of 3); run as user 99, none did (1.80 3 of 3, through
+  the stream systemd gave the unit). Last lines journald reads while firewatcher still runs carry the unit either way (45
+  of 45 as root, 15 of 15 as user 99, at normal timing), and journald 239 and 257 keep the unit on all of them.
+- Why: journald 219 reads a unit from the process's cgroup, which is gone once the process has exited, and then takes
+  the unit the stream names, but only from a stream opened by root. firewatcher's own stream names its unit, and is
+  opened by firewatcher, as the user the unit runs it as.
+- Revisit when: an operator on EL7 runs firewatcher as another user and needs `journalctl -u` to find its last lines.
+- Approved: chief's decision C844, 2026-12-15 (not the user's words; the user may reverse it): a known limitation for a
+  unit not run as root on systemd 219, with `journalctl -t firewatcher` as its way out; a unit run as root keeps the unit
+  through the stream's header. Undo: "keep the unit on a non-root unit's last lines on 219".
+
+### Without CAP_NET_ADMIN, firewatcher's own stream has the kernel's default send buffer
+- Kind: known limitation
+- What the operator sees: systemd gives a unit's stream an 8 MiB send buffer, which the kernel doubles (16,777,216
+  bytes); firewatcher asks the same for its own stream with `SO_SNDBUFFORCE`, which needs `CAP_NET_ADMIN`. A unit run
+  as another user (`User=`), or as root where that capability is taken away (`CapabilityBoundingSet=`, a container
+  without it), gets the kernel's default (`net.core.wmem_default`, 212,992 bytes on most hosts). Measured 2026-12-15 in
+  real systemd 239 and 257 units: 16,777,216 bytes run as root, 212,992 run as nobody. While journald does not read
+  (stopped, or slow in a burst), a print then blocks after about 27,600 bytes of 100-byte lines (measured on the
+  default, 2026-12-15) and firewatcher waits until journald reads again; nothing is lost.
+- Why: the kernel lets only a process with `CAP_NET_ADMIN` pass `net.core.wmem_max`.
+- Revisit when: an operator sees firewatcher stall behind a journald that does not read.
+- Approved: chief's decision C845, 2026-12-15 (not the user's words; the user may reverse it): a known limitation for a
+  unit not run as root. Undo: "give a unit not run as root the same buffer".
 
 ### On systemd 229 and older, some mount paths are written wrong
 - Kind: known limitation
