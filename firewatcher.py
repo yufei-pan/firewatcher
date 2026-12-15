@@ -64,8 +64,9 @@ JOURNAL_DIRS = ('/var/log/journal', '/run/log/journal')
 JOURNALD_STDOUT = '/run/systemd/journal/stdout'
 # What journald reads at the start of a stream, the seven lines sd_journal_stream_fd(3) sends: the identifier; the unit,
 # as systemd sends it for a unit's stream (_own_service, %s here); priority 30, daemon.info, with a <N> prefix of a line
-# read as its level (a unit's defaults, so the stored PRIORITY and SYSLOG_FACILITY are a unit's); nothing forwarded to
-# syslog, kmsg or the console. Read alike by journald 219, 239 and 257 (measured 2026-12-15).
+# read as its level (a unit's defaults, so the stored PRIORITY and SYSLOG_FACILITY are a unit's); no copy to syslog, kmsg
+# or the console asked (journald.conf's own ForwardTo settings still apply). Read alike by journald 219, 239 and 257
+# (measured 2026-12-15).
 _OWN_STREAM_HEADER = b'firewatcher\n%s\n30\n1\n0\n0\n0\n'
 # The file that names this process's cgroups, one ID:CONTROLLERS:PATH line for each hierarchy (cgroups(7)).
 _PROC_SELF_CGROUP = '/proc/self/cgroup'
