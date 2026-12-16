@@ -1,8 +1,9 @@
 """firewatcher's own lines on the journal read with a position (1.77, GitHub issue #3): each entry is judged once, by
 the fields journald and the writer give it, never by its text; text sources keep the name rule (test_matching.py). A
 capture marks each line by that answer (1.78), and the position file records the executable of the run that saved it
-(1.78). R2 takes the PID only where journald numbers processes as this process does, and journald's command line
-everywhere, as a second way in (1.80; 1.79 took the command line in place of the PID where it could)."""
+(1.78). Where its output is journald's stream it opens a stream of its own under its identifier (1.81), and R2 takes the
+PID only where that stream could not be opened, as 1.78 took it (1.79 compared the command line, 1.80 also asked journald's
+numbering)."""
 import contextlib
 import errno
 import io
@@ -11,6 +12,7 @@ import os
 import re
 import shutil
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -19,30 +21,29 @@ import time
 import pytest
 
 import firewatcher as fw
-from conftest import REAL_JOURNALD_NUMBERS_AS_HERE, incident_logs
+from conftest import REAL_JOURNALD_STDOUT, REAL_PROC_SELF_CGROUP, incident_logs
 from test_matching import loaded_as
 from test_position import FakeJournalctl, FOLLOW, T, cursor, this_exe
 
 # The facts of the process the tests below pretend to be: a copy started as firewatch, run by Python 3.11, since 5000000
-# microseconds on journald's monotonic clock, with this command line (as /proc gives it: each argument ended by a NUL)
-THIS = dict(pid='4242', boot='c' * 32, comm='python3', exe='/usr/bin/python3.11', started_as='firewatch',
-            cmdline='/usr/bin/python3.11\0/opt/site/firewatch\0--config\0/etc/firewatcher.conf\0')
+# microseconds on journald's monotonic clock
+THIS = dict(pid='4242', boot='c' * 32, comm='python3', exe='/usr/bin/python3.11', started_as='firewatch')
 STARTED = 5000000
 AFTER = str(STARTED + 1)
 # the interpreter of an earlier run, before an upgrade changed its path (uv's Python folders carry the patch level)
 OLD_EXE = '/opt/old-python/cpython-3.14.10/bin/python3.14'
-# that command line as journald shows it in _CMDLINE, and another program's
-SHOWN = '/usr/bin/python3.11 /opt/site/firewatch --config /etc/firewatcher.conf'
-OTHER = '/usr/bin/python3.11 /usr/local/bin/other-tool --serve'
 
 
-def judge(saved_exe=None, pid_counts=True, **facts):
-    """This process, where journald numbers processes as it does (pid_counts: a host), or not (a PID namespace)."""
+def judge(saved_exe=None, untagged=True, **facts):
+    """This process, whose output reaches the journal under another name than firewatcher's (untagged: its own stream
+    could not be opened), or not (its own stream, or an output that is not journald's). A fact that is not one of THIS's
+    fails the test: a keyword of an older judge would otherwise be dropped and the test run as if it were not there."""
+    assert set(facts) <= set(THIS), 'not a fact of the process: %s' % ', '.join(sorted(set(facts) - set(THIS)))
     values = dict(THIS, **facts)
     values = dict((name, value.encode('utf-8', 'surrogateescape') if isinstance(value, str) else value)
                   for name, value in values.items())
     return fw._OwnEntries(*(values[name] for name in ('pid', 'boot', 'comm', 'exe', 'started_as')), started=STARTED,
-                          saved_exe=saved_exe, cmdline=values['cmdline'], pid_counts=pid_counts)
+                          saved_exe=saved_exe, untagged=untagged)
 
 
 def fields(**values):
@@ -56,7 +57,8 @@ def fields(**values):
     (dict(SYSLOG_IDENTIFIER='firewatcher', _PID='9', _BOOT_ID='d' * 32, _COMM='tar', _EXE='/usr/bin/tar'), True),
     (dict(SYSLOG_IDENTIFIER='firewatcher.py', _PID='9'), True),
     (dict(SYSLOG_IDENTIFIER='firewatcher'), True),
-    # R2: this process, under any name, received by journald since it started (at its start, or after)
+    # R2 (the judge is made untagged here, as after a stream that could not be opened): this process, under any name,
+    # received by journald since it started (at its start, or after)
     (dict(SYSLOG_IDENTIFIER='python3', _PID='4242', _BOOT_ID='c' * 32, _COMM='python3', _EXE='/usr/bin/python3.11',
           __MONOTONIC_TIMESTAMP=AFTER), True),
     (dict(SYSLOG_IDENTIFIER='env', _PID='4242', _BOOT_ID='c' * 32, _COMM='python3', __MONOTONIC_TIMESTAMP=AFTER), True),
@@ -148,21 +150,17 @@ def test_this_process_is_read_as_journald_reads_it(monkeypatch):
         assert this.boot == handle.read().strip().replace(b'-', b'') and len(this.boot) == 32
     assert this.exe == os.readlink(b'/proc/self/exe')
     assert this.started_as == os.fsencode(os.path.basename(sys.argv[0]))
-    # the command line, as /proc gives it to journald: this process's entry under another PID number (a container's, seen
-    # from the host) is its own by it, where it can be compared
-    with open('/proc/self/cmdline', 'rb') as handle:
-        raw = handle.read()
-    entry = {b'_PID': str(os.getpid() + 1).encode(), b'_BOOT_ID': this.boot, b'_COMM': this.comm,
-             b'__MONOTONIC_TIMESTAMP': str(int(time.monotonic() * 1000000)).encode(),
-             b'_CMDLINE': raw[:-1].replace(b'\0', b' ')}
-    comparable = raw.endswith(b'\0') and all(32 <= byte < 127 or byte == 0 for byte in raw)
-    assert (this.cmdline is not None) is comparable and this(entry) is comparable
+    # whether its output is untagged, as _tag_own_output() left it, read when the judge is made
+    assert this.untagged is True
+    monkeypatch.setattr(fw, '_output_untagged', False)
+    assert fw._OwnEntries.of_this_process().untagged is False
     # its start, on the clock and in the unit of journald's __MONOTONIC_TIMESTAMP, taken once as the module was imported:
     # in microseconds it is above the clock in milliseconds and not after now; in seconds or milliseconds it is not, at
     # any uptime
     assert this.started == fw._STARTED_MONOTONIC
     assert int(time.monotonic() * 1000) < this.started <= int(time.monotonic() * 1000000)
-    # an executable replaced while it runs (a package upgrade) reads with ' (deleted)', which journald drops
+    # an executable replaced while it runs (a package upgrade) reads with ' (deleted)', which journald drops (the source
+    # of get_process_exe in systemd 219 and 257, read 2026-12-15, takes it off)
     real = os.readlink
     monkeypatch.setattr(fw.os, 'readlink', lambda path: b'/usr/bin/python3.11 (deleted)' if path == b'/proc/self/exe' else real(path))
     assert fw._OwnEntries.of_this_process().exe == b'/usr/bin/python3.11'
@@ -175,200 +173,70 @@ def test_without_proc_only_the_names_count(monkeypatch):
     monkeypatch.setattr(fw, 'open', no_proc, raising=False)
     monkeypatch.setattr(fw.os, 'readlink', no_proc)
     this = fw._OwnEntries.of_this_process()
-    assert (this.boot, this.comm, this.exe, this.cmdline) == (None, None, None, None)
+    assert (this.boot, this.comm, this.exe) == (None, None, None)
     assert this(fields(SYSLOG_IDENTIFIER='python3', _PID=str(os.getpid()))) is False
     assert this(fields(SYSLOG_IDENTIFIER=os.path.basename(sys.argv[0]) or 'x', _PID='77')) is False
     assert this(fields(SYSLOG_IDENTIFIER='firewatcher')) is True
 
 
-# --- R2: the PID where journald numbers processes as this process does, the command line everywhere (1.80) ---
+# --- R2: the PID, only where its output reaches the journal under another name (1.81; 1.78 had the rule always on) ---
 
-# received since this process started, in its boot, under its process name; and the same a minute later: the answer does
-# not change with the time since the start (1.79 took the PID in the first second only)
+# received since this process started, in its boot, under its process name
 SAME = dict(SYSLOG_IDENTIFIER='python3', _BOOT_ID='c' * 32, _COMM='python3', __MONOTONIC_TIMESTAMP=AFTER)
-MINUTE = dict(SAME, __MONOTONIC_TIMESTAMP=str(STARTED + 60 * 1000000))
+# its command line as journald shows it, and another program's: neither counts any more (1.79 and 1.80 compared them)
+SHOWN = '/usr/bin/python3.11 /opt/site/firewatch --config /etc/firewatcher.conf'
+OTHER = '/usr/bin/python3.11 /usr/local/bin/other-tool --serve'
 
 
-@pytest.mark.parametrize('entry, on_a_host, in_a_pid_namespace', [
-    # its PID number with another command line: on a host (journald numbers processes as this process does) this process,
-    # as 1.78 took it, whatever command line journald shows (a wrapper's that logged and then exec'd it); in a container
-    # with its own PID namespace that reads the host's journal, a host process with the number this process sees, from
-    # its first entry (1.78 took it for its own and never matched its lines; 1.79 did so in this process's first second)
-    (dict(SAME, _PID='4242', _CMDLINE=OTHER), True, False),
-    (dict(SAME, _PID='4242', _CMDLINE=OTHER, __MONOTONIC_TIMESTAMP=str(STARTED)), True, False),
-    (dict(MINUTE, _PID='4242', _CMDLINE=OTHER), True, False),
-    # with its command line: its own in either; with none recorded (a writer that ended before journald read it): only by
-    # the PID
-    (dict(SAME, _PID='4242', _CMDLINE=SHOWN), True, True),
+@pytest.mark.parametrize('entry, untagged, tagged', [
+    # its PID number, process name and boot, since it started, at any time after: its own where its output is untagged
+    # (its own stream could not be opened, so its lines carry the unit's tag: the interpreter's, a wrapper's), as 1.78
+    # took it, whatever command line journald shows (a wrapper's that logged and then exec'd it); where its output is
+    # tagged, or is not journald's stream, a process with that PID number is another (a host's, seen from a PID
+    # namespace), from its first entry
     (dict(SAME, _PID='4242'), True, False),
-    (dict(MINUTE, _PID='4242'), True, False),
-    # another PID number with its command line: this process in a container, which journald records under the host's PID
-    # (1.78 took it for another program's), or on a host a second firewatcher started with the same command line; with
-    # another command line, or none: another process
-    (dict(SAME, _PID='77', _CMDLINE=SHOWN), True, True),
-    (dict(MINUTE, _PID='77', _CMDLINE=SHOWN), True, True),
-    (dict(SAME, _PID='77', _CMDLINE=OTHER), False, False),
+    (dict(SAME, _PID='4242', __MONOTONIC_TIMESTAMP=str(STARTED)), True, False),
+    (dict(SAME, _PID='4242', __MONOTONIC_TIMESTAMP=str(STARTED + 60 * 1000000)), True, False),
+    (dict(SAME, _PID='4242', _CMDLINE=OTHER), True, False),
+    (dict(SAME, _PID='4242', _CMDLINE=SHOWN), True, False),
+    # its command line under another PID number: another process either way (1.79 and 1.80 took it for this process in
+    # a PID namespace, journald recording the host's number); under no command line too
+    (dict(SAME, _PID='77', _CMDLINE=SHOWN), False, False),
     (dict(SAME, _PID='77'), False, False),
-    # its command line or its PID, but another process name or boot, or received before this process started, or at no
-    # time given
-    (dict(SAME, _PID='77', _CMDLINE=SHOWN, _COMM='firewatch'), False, False),
-    (dict(SAME, _PID='77', _CMDLINE=SHOWN, _BOOT_ID='d' * 32), False, False),
-    (dict(SAME, _PID='77', _CMDLINE=SHOWN, __MONOTONIC_TIMESTAMP=str(STARTED - 1)), False, False),
-    (dict(SAME, _PID='77', _CMDLINE=SHOWN, __MONOTONIC_TIMESTAMP=''), False, False),
-    (dict(SAME, _PID='4242', _CMDLINE=SHOWN, _COMM='systemd'), False, False),
-    (dict(SAME, _PID='4242', _CMDLINE=SHOWN, _BOOT_ID='d' * 32), False, False),
-    (dict(SAME, _PID='4242', _CMDLINE=SHOWN, __MONOTONIC_TIMESTAMP=str(STARTED - 1)), False, False),
-    # a command line that only begins like it, one that adds to it
-    (dict(SAME, _PID='4242', _CMDLINE=SHOWN[:-1]), True, False),
-    (dict(SAME, _PID='4242', _CMDLINE=SHOWN + ' --filter-only'), True, False),
-    (dict(SAME, _PID='77', _CMDLINE=SHOWN[:-1]), False, False),
-    # one with nothing in it (a lone empty argument shown as "" by 249 and later; only spaces, as 219 shows unprintable
-    # bytes; an empty field, which journald does not write: measured absent on all seven versions) is no evidence, as an
-    # absent one is none
-    (dict(SAME, _PID='4242', _CMDLINE=''), True, False),
-    (dict(SAME, _PID='4242', _CMDLINE='""'), True, False),
-    (dict(SAME, _PID='4242', _CMDLINE='  '), True, False),
-    (dict(SAME, _PID='77', _CMDLINE=''), False, False),
-    (dict(SAME, _PID='77', _CMDLINE='""'), False, False),
-    (dict(SAME, _PID='77', _CMDLINE='  '), False, False),
-    # a field the writer names is not journald's
-    (dict(SAME, _PID='77', CMDLINE=SHOWN), False, False),
-    (dict(SAME, _PID='77', SYSLOG_PID='4242'), False, False),
+    # R1 and R3 hold either way
+    (dict(SAME, SYSLOG_IDENTIFIER='firewatcher', _PID='77'), True, True),
+    (dict(SYSLOG_IDENTIFIER='firewatch', _PID='77', _EXE='/usr/bin/python3.11'), True, True),
 ])
-def test_r2_takes_the_pid_where_journald_numbers_as_here_and_the_command_line_everywhere(entry, on_a_host,
-                                                                                         in_a_pid_namespace):
-    assert judge()(fields(**entry)) is on_a_host
-    assert judge(pid_counts=False)(fields(**entry)) is in_a_pid_namespace
+def test_r2_takes_the_pid_only_where_its_output_is_untagged(entry, untagged, tagged):
+    assert judge()(fields(**entry)) is untagged
+    assert judge(untagged=False)(fields(**entry)) is tagged
 
 
-# The arguments of one writer and the _CMDLINE journald stored for it (the 1.79 measurement, 2026-12-15, on systemd 219,
-# 239, 247, 249, 252, 255 and 257; by the sources 240 to 242 fold as 239, and 243 to 248 show it as 247 does)
-ODD = ['/usr/bin/python3', '/opt/w.py', 'a b', '', 'x$y"z\\w', '*.txt', "it's", '(p)|q;r!', 'tail ']
-TRAILING = ['/usr/bin/python3', '/opt/w.py', 'trailing', '', '']
-EMPTY = ['/usr/bin/python3', '/opt/w.py', '']
+@pytest.mark.skipif(not os.path.exists('/proc/self/cmdline'), reason='needs /proc')
+def test_r2_reads_no_command_line_not_even_this_processs_own():
+    # 1.79 and 1.80 took an entry under this process's own command line, as journald shows it in _CMDLINE (the arguments
+    # of /proc/PID/cmdline with spaces for the NULs), for this process's under any PID number. R2 does not read it: under
+    # another PID number that entry is another process's, tagged or untagged
+    with open('/proc/self/cmdline', 'rb') as handle:
+        shown = handle.read().rstrip(b'\0').replace(b'\0', b' ').decode('utf-8', 'replace')
+    assert shown
+    for untagged in (True, False):
+        assert judge(untagged=untagged)(fields(**dict(SAME, _PID='77', _CMDLINE=shown))) is False
+    assert judge()(fields(**dict(SAME, _PID='4242', _CMDLINE=shown))) is True
 
 
-@pytest.mark.parametrize('args, shown', [
-    # 249 and later quote (252 to 257 drop empty arguments at the end, 249 shows them as "")
-    (ODD, '/usr/bin/python3 /opt/w.py "a b" "" "x\\$y\\"z\\\\w" "*.txt" "it\'s" "(p)|q;r!" "tail "'),
-    (TRAILING, '/usr/bin/python3 /opt/w.py trailing'),
-    (TRAILING, '/usr/bin/python3 /opt/w.py trailing "" ""'),
-    (EMPTY, '/usr/bin/python3 /opt/w.py'),
-    (EMPTY, '/usr/bin/python3 /opt/w.py ""'),
-    # 219 shows each NUL but the last as a space, so the trailing empty arguments leave spaces; 239 folds a run of them
-    # into one space, drops the trailing empty arguments and keeps the last argument's own trailing space; 247 drops it too
-    (ODD, '/usr/bin/python3 /opt/w.py a b  x$y"z\\w *.txt it\'s (p)|q;r! tail '),
-    (TRAILING, '/usr/bin/python3 /opt/w.py trailing  '),
-    (EMPTY, '/usr/bin/python3 /opt/w.py '),
-    (ODD, '/usr/bin/python3 /opt/w.py a b x$y"z\\w *.txt it\'s (p)|q;r! tail '),
-    (ODD, '/usr/bin/python3 /opt/w.py a b  x$y"z\\w *.txt it\'s (p)|q;r! tail'),
-], ids=['257', 'trailing empty 252 to 257 and 239, 247', 'trailing empty 249', 'one empty 239 to 257', 'one empty 249',
-        '219', 'trailing empty 219', 'one empty 219', '239', '247'])
-def test_r2_reads_the_command_line_as_each_journald_shows_it(args, shown):
-    this = judge(cmdline=''.join(arg + '\0' for arg in args))
-    assert this(fields(**dict(SAME, _PID='77', _CMDLINE=shown))) is True
-    assert this(fields(**dict(SAME, _PID='77', _CMDLINE=shown.replace('w.py', 'v.py')))) is False
-    # an argument with a space is not two without one
-    assert this(fields(**dict(SAME, _PID='77', _CMDLINE=shown.replace('a b', 'ab')))) is ('a b' not in shown)
-
-
-@pytest.mark.parametrize('args, shown, alike', [
-    # alike (accepted: the process is in effect a firewatcher, and R2 needs its process name and boot too): the arguments'
-    # boundaries and quotes, runs of spaces, an empty argument against none, spaces at the ends
-    (['/p', 'a b'], '/p a b', True),
-    (['/p', 'a', 'b'], '/p "a b"', True),
-    (['/p', 'it"s'], '/p its', True),
-    (['/p', 'x\\y'], '/p xy', True),
-    (['/p', 'a  b'], '/p a b', True),
-    (['/p', 'a', '', 'b'], '/p a b', True),
-    (['/p', 'a', ''], '/p a', True),
-    (['/p', ' a'], '/p a', True),
-    (['/p', 'a b'], '/p a  b  ', True),
-    # not alike: another word, their order, an extra or a missing one, a space that is not there, another program
-    (['/p', 'ab'], '/p a b', False),
-    (['/p', 'a b'], '/p ab', False),
-    (['/p', 'a', 'b'], '/p b a', False),
-    (['/p', 'a'], '/p a b', False),
-    (['/p', 'a', 'b'], '/p a', False),
-    (['/p', 'a'], '/q a', False),
-])
-def test_command_lines_that_read_alike_are_the_same_to_r2(args, shown, alike):
-    this = judge(cmdline=''.join(arg + '\0' for arg in args))
-    assert this(fields(**dict(SAME, _PID='77', _CMDLINE=shown))) is alike
-
-
-@pytest.mark.parametrize('cmdline', [
-    '/usr/bin/python3\0/opt/café/firewatch\0',
-    '/usr/bin/python3\0/opt/firewatch\0--llm-notes\0tab\there\0',
-    '/usr/bin/python3\0/opt/firewatch\0--con',
-    '\0',
-    None,
-], ids=['not ASCII', 'a control character', 'not ended by its NUL', 'empty', 'unknown'])
-def test_where_its_command_line_cannot_be_compared_only_a_pid_that_counts_tells(cmdline):
-    # 219 shows each byte that is not printable ASCII as a space, 257 a character as it is and a control character
-    # escaped; a command line cut short (or changed by the process) has no NUL at its end, and 219 shows one byte less
-    shown = '' if cmdline is None else cmdline.rstrip('\0').replace('\0', ' ')
-    for pid_counts in (True, False):
-        this = judge(cmdline=cmdline, pid_counts=pid_counts)
-        assert this(fields(**dict(SAME, _PID='4242', _CMDLINE=OTHER))) is pid_counts
-        assert this(fields(**dict(SAME, _PID='4242', _CMDLINE=shown))) is pid_counts
-        assert this(fields(**dict(SAME, _PID='77', _CMDLINE=shown))) is False
-        assert this(fields(**dict(SAME, _PID='77'))) is False
-
-
-# --- whether journald numbers processes as this process does, asked once at start (1.80) ---
-
-# the inode of a PID namespace that is not the first (a container's): any value but the first's
-OTHER_PID_NS = 4026532836
-needs_peercred = pytest.mark.skipif(not hasattr(socket, 'SO_PEERCRED'),
-                                    reason='no peer credentials here (macOS): the gate asks no socket')
-
-# A child that makes journald's stream socket (binds and listens, for the one connection a test makes) and waits until its
-# stdin ends: a socket made by another process, as journald's (or the systemd's that made it for journald) is.
-STREAM_MAKER = ('import socket, sys\n'
-                's = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n'
-                's.bind(sys.argv[1])\n'
-                's.listen(1)\n'
-                'print("listening", flush=True)\n'
-                'sys.stdin.read()\n')
-
+# --- its own journal stream, opened under its identifier where its output is journald's stream (1.81) ---
 
 @pytest.fixture
 def stdout_path(monkeypatch):
     """A path for journald's stream socket, set as JOURNALD_STDOUT, in a folder of its own under /tmp, whatever TMPDIR is:
-    a socket's path holds 104 bytes on macOS and 108 on Linux, which a long TMPDIR passes (this one is about 30). So the
+    a socket's path holds 104 bytes on macOS and 108 on Linux, which a long TMPDIR passes (this one is 23). So the
     socket tests need a writable /tmp."""
     folder = tempfile.mkdtemp(prefix='fw-', dir='/tmp')
     path = os.path.join(folder, 'stdout')
     monkeypatch.setattr(fw, 'JOURNALD_STDOUT', path)
     yield path
     shutil.rmtree(folder, ignore_errors=True)
-
-
-@pytest.fixture
-def journald_stdout(stdout_path):
-    """The child that listens at JOURNALD_STDOUT: a journald (or the systemd that made its socket) in this PID namespace,
-    a process other than this one."""
-    child = subprocess.Popen([sys.executable, '-c', STREAM_MAKER, stdout_path], stdin=subprocess.PIPE,
-                             stdout=subprocess.PIPE, universal_newlines=True)
-    try:
-        assert child.stdout.readline() == 'listening\n'
-        yield child
-    finally:
-        child.stdin.close()
-        child.stdout.close()
-        # it ends at once when its stdin ends; the bound only keeps a hung child from holding the run, and is the 20 s the
-        # suite already gives a child to end (test_real_journal.py), far past a loaded start
-        child.wait(20)
-
-
-@pytest.fixture
-def journald_stream(journald_stdout, stdout_path):
-    """This process connected to that socket, as systemd connects a unit's output before it starts the process."""
-    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    sock.connect(stdout_path)
-    yield sock
-    sock.close()
 
 
 @pytest.fixture
@@ -382,8 +250,7 @@ def a_pipe():
 
 def another_stream(path):
     """(listener, client): a stream socket that is not journald's, listening at path, and this process connected to it,
-    for the one connection made here. This process made the socket, so the kernel gives its PID as the peer's. The
-    caller closes both."""
+    for the one connection made here. The caller closes both."""
     listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     listener.bind(path)
     listener.listen(1)  # the one connection made below
@@ -419,133 +286,120 @@ def identity(fd):
     return info.st_dev, info.st_ino
 
 
-def asked_with(out, err):
-    """What the real gate answers with fd 1 and fd 2 made those descriptors. They are the same files after the gate as
-    before it, checked here before standard_fds puts the old ones back (a gate that closed the socket it looked at would
-    close the unit's own stdout, which the restore would hide)."""
-    with standard_fds(out, err):
-        before = identity(1), identity(2)
-        answer = REAL_JOURNALD_NUMBERS_AS_HERE()
-        assert (identity(1), identity(2)) == before, 'the gate changed fd 1 or fd 2'
-    return answer
+# the seven lines a stream begins with (sd_journal_stream_fd(3)): the identifier, no unit, priority 30 (daemon.info),
+# level prefixes read, nothing forwarded to syslog, kmsg or the console
+HEADER = b'firewatcher\n\n30\n1\n0\n0\n0\n'
 
 
-def pid_namespace(monkeypatch, inode):
-    """/proc/self/ns/pid as the gate reads it: that inode, or, with None, not readable (no /proc)."""
-    real = os.stat
-
-    def stat(path, *args, **kwargs):
-        if path == '/proc/self/ns/pid':
-            if inode is None:
-                raise FileNotFoundError(path)
-            return os.stat_result((0o444, inode, 4, 1, 0, 0, 0, 0, 0, 0))
-        return real(path, *args, **kwargs)
-
-    monkeypatch.setattr(fw.os, 'stat', stat)
+@pytest.fixture
+def fake_journald(stdout_path):
+    """A socket listening at JOURNALD_STDOUT, as journald's: the test accepts each connection made to it."""
+    listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    listener.bind(stdout_path)
+    listener.listen(4)  # the given stream and firewatcher's own, and room for a wrong extra one to be seen
+    yield listener
+    listener.close()
 
 
-def peer_pid(sock):
-    """The PID the kernel gives the process that made the socket this one is connected to."""
-    # 12 bytes: struct ucred, the pid, uid and gid as three 4-byte ints
-    return int.from_bytes(sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)[:4], sys.byteorder, signed=True)
+def connected(listener):
+    """(client, server): this process connected to listener, as systemd connects a unit's output before it starts it."""
+    client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    client.connect(listener.getsockname())
+    server = listener.accept()[0]
+    return client, server
 
 
-PID_NAMESPACES = pytest.mark.parametrize('inode', [fw._PROC_PID_INIT_INO, OTHER_PID_NS, None],
-                                         ids=['first', 'another', 'no /proc'])
-
-
-@needs_peercred
-@PID_NAMESPACES
-@pytest.mark.parametrize('fd', [1, 2])
-def test_where_stdout_or_stderr_is_journalds_stream_its_makers_pid_decides(journald_stdout, journald_stream, a_pipe,
-                                                                           monkeypatch, fd, inode):
-    # a unit's output is journald's stream by default, and the maker of that socket is another process of this PID
-    # namespace (journald in a system container, numbering as it sees itself): its PID is not this process's, so a gate that
-    # compared the two would say no; whichever namespace this is, the socket decides, not /proc.
-    assert peer_pid(journald_stream) == journald_stdout.pid != os.getpid()
-    pid_namespace(monkeypatch, inode)
-    stream = journald_stream.fileno()
-    assert asked_with(stream if fd == 1 else a_pipe, a_pipe if fd == 1 else stream) is True
-
-
-@needs_peercred
-@pytest.mark.parametrize('fd', [1, 2])
-def test_a_socket_hidden_from_this_process_is_still_told_by_the_stream_it_was_given(journald_stream, stdout_path, a_pipe,
-                                                                                    monkeypatch, fd):
-    # a unit that cuts journald's folder off (InaccessiblePaths=, TemporaryFileSystem=) cannot connect to the socket, but its
-    # output was connected before the cut (measured on systemd 257, fr180fw): in a system container, which is not the first
-    # PID namespace, a gate that connected would find no socket and answer no, and the unit's own startup line would be
-    # read back where its command line cannot be compared (1.80 as first built did)
-    os.unlink(stdout_path)
-    pid_namespace(monkeypatch, OTHER_PID_NS)
-    stream = journald_stream.fileno()
-    assert asked_with(stream if fd == 1 else a_pipe, a_pipe if fd == 1 else stream) is True
-
-
-@needs_peercred
-@PID_NAMESPACES
-@pytest.mark.parametrize('fd', [1, 2])
-def test_a_stream_made_outside_this_pid_namespace_says_the_pid_does_not_count(journald_stream, a_pipe, monkeypatch, fd,
-                                                                              inode):
-    # the kernel gives the maker of a socket that is outside this PID namespace as PID 0 (the host's journald seen from a
-    # container given the host's socket, or the systemd that made it for a unit with PrivatePIDs=yes: measured on systemd
-    # 257, fr180fw); the uid and gid after it are the maker's (here the same user as this process). The socket beats /proc
-    # here too. (The row with the first namespace pairs a maker outside with a namespace that has no outside, which the
-    # kernel never gives: it is there to show the stream is asked before /proc.)
-    real = socket.socket.getsockopt
-    monkeypatch.setattr(socket.socket, 'getsockopt', lambda self, *args: bytes(4) + real(self, *args)[4:])
-    pid_namespace(monkeypatch, inode)
-    stream = journald_stream.fileno()
-    assert asked_with(stream if fd == 1 else a_pipe, a_pipe if fd == 1 else stream) is False
-
-
-@needs_peercred
-@pytest.mark.parametrize('outside', [False, True], ids=['journald in this namespace', 'journald outside it'])
-@pytest.mark.parametrize('fd', [1, 2])
-def test_a_socket_that_is_not_journalds_does_not_end_the_look_at_the_other_fd(journald_stream, stdout_path, monkeypatch,
-                                                                             fd, outside):
-    # a service's own socket on one of fd 1 and fd 2 and journald's stream on the other, in both orders: the stream decides,
-    # as /proc says the opposite here (a gate that went to /proc at the first socket it did not know would be wrong in both;
-    # the 'outside' row pairs a maker outside with the first namespace, which the kernel never gives, so that the two
-    # disagree)
-    if outside:
-        real = socket.socket.getsockopt
-        monkeypatch.setattr(socket.socket, 'getsockopt', lambda self, *args: bytes(4) + real(self, *args)[4:])
-    pid_namespace(monkeypatch, fw._PROC_PID_INIT_INO if outside else OTHER_PID_NS)
-    listener, client = another_stream(stdout_path + '-other')
+def next_connection(listener):
+    """The server end of the next connection made to listener, or None where none was made."""
+    listener.settimeout(0)
     try:
-        stream, other = journald_stream.fileno(), client.fileno()
-        answer = asked_with(stream if fd == 1 else other, other if fd == 1 else stream)
+        return listener.accept()[0]
+    except (BlockingIOError, socket.timeout):
+        return None
+    finally:
+        listener.settimeout(None)
+
+
+def received(sock, size):
+    """What sock received, up to size bytes, waiting at most 10 s for them: a write queues its data on the socket itself, so
+    the wait only ends at 10 s for a run that wrote less than size."""
+    sock.settimeout(10)
+    data = b''
+    try:
+        while len(data) < size:
+            more = sock.recv(size - len(data))
+            if not more:
+                break
+            data += more
+    except socket.timeout:
+        pass
+    return data
+
+
+def nothing_waiting(sock):
+    """Whether sock has nothing to read now: an open stream with no data, or one that has ended."""
+    sock.settimeout(0)
+    try:
+        return sock.recv(1) == b''
+    except BlockingIOError:
+        return True
+
+
+def ended(sock):
+    """Whether the stream sock reads has ended: every copy of its other end is closed, which the kernel tells at once,
+    where an open stream with no data raises BlockingIOError (a leaked descriptor)."""
+    sock.settimeout(0)
+    try:
+        return sock.recv(1) == b''
+    except BlockingIOError:
+        return False
+
+
+@pytest.mark.parametrize('on', ['stdout', 'stderr', 'both'])
+def test_where_its_output_is_journalds_stream_a_stream_of_its_own_takes_its_place(fake_journald, a_pipe, capsys, on):
+    # a unit's output (fd 1 and fd 2 on one stream, as systemd gives it, or either alone): one new stream to journald,
+    # opened under firewatcher's identifier, is put on the fds that were journald's, and everything printed there after,
+    # this process's and a child's (which inherits the fd: journalctl's errors, tar's), goes on it; the stream the unit was
+    # given gets nothing more, and a pipe on the other fd stays as it is
+    client, given = connected(fake_journald)
+    fds = (1, 2) if on == 'both' else (1,) if on == 'stdout' else (2,)
+    out = client.fileno() if 1 in fds else a_pipe
+    err = client.fileno() if 2 in fds else a_pipe
+    try:
+        with standard_fds(out, err):
+            before = identity(1), identity(2)
+            fw._tag_own_output()
+            after = identity(1), identity(2)
+            for fd in fds:
+                os.write(fd, b'printed on fd %d\n' % fd)
+                subprocess.run(['sh', '-c', 'echo from a child on fd %d >&%d' % (fd, fd)], check=True)
+        own = next_connection(fake_journald)
+        assert own is not None
+        try:
+            expected = HEADER + b''.join(b'printed on fd %d\nfrom a child on fd %d\n' % (fd, fd) for fd in fds)
+            assert received(own, len(expected)) == expected
+            # and no more: fd 1 and fd 2 are back as they were, so the stream has ended
+            assert ended(own)
+            assert next_connection(fake_journald) is None
+        finally:
+            own.close()
+        for fd in (1, 2):
+            assert (after[fd - 1] != before[fd - 1]) is (fd in fds)
+        if on == 'both':
+            assert after[0] == after[1]
+        assert nothing_waiting(given)
     finally:
         client.close()
-        listener.close()
-    assert answer is (not outside)
+        given.close()
+    assert capsys.readouterr().err == ''
+    # R2 is off: what it prints is its own by the tag
+    assert fw._output_untagged is False
 
 
-@needs_peercred
-@PID_NAMESPACES
-@pytest.mark.parametrize('fd', [1, 2])
-def test_a_stream_whose_credentials_cannot_be_read_is_no_answer_and_the_pid_namespace_decides(journald_stream, a_pipe,
-                                                                                            monkeypatch, fd, inode):
-    # the kernel refuses the peer credentials (a unit's system call filter, say): the gate neither fails nor takes the
-    # stream for an answer, but goes on, past the other fd, to the PID namespace as for any output that is not journald's
-    # stream (in another PID namespace that is no, where the stream itself would have said yes)
-    def refused(self, *args):
-        raise OSError(errno.EPERM, 'Operation not permitted')
-
-    monkeypatch.setattr(socket.socket, 'getsockopt', refused)
-    pid_namespace(monkeypatch, inode)
-    stream = journald_stream.fileno()
-    assert asked_with(stream if fd == 1 else a_pipe, a_pipe if fd == 1 else stream) is (inode != OTHER_PID_NS)
-
-
-@PID_NAMESPACES
 @pytest.mark.parametrize('kind', ['pipes', 'closed', 'an unnamed stream', 'a stream of another service'])
-def test_where_neither_is_journalds_stream_the_pid_namespace_decides(stdout_path, a_pipe, monkeypatch, kind, inode):
-    # the output is a pipe (run by hand, or from a container's runtime), closed, a socket with no name, or a socket that is
-    # not journald's stream (here one made by this process: its PID counts as the peer's, so a gate that took any stream,
-    # whatever its name, would say yes where the namespace says no): the first PID namespace is a host's, whose journald
-    # numbers processes as it does; where /proc cannot tell, as 1.78 took it
+def test_any_other_output_stays_as_it_is(fake_journald, stdout_path, a_pipe, capsys, kind):
+    # run by hand or from a container's runtime (a pipe), closed, or a socket that is not journald's stream:
+    # nothing is opened, nothing said, and fd 1 and fd 2 are the same files after as before
     keep = []
     if kind == 'pipes':
         out = err = a_pipe
@@ -557,58 +411,222 @@ def test_where_neither_is_journalds_stream_the_pid_namespace_decides(stdout_path
     else:
         keep = list(another_stream(stdout_path + '-other'))
         out = err = keep[1].fileno()
-    pid_namespace(monkeypatch, inode)
     try:
-        answer = asked_with(out, err)
+        with standard_fds(out, err):
+            before = identity(1), identity(2)
+            fw._tag_own_output()
+            assert (identity(1), identity(2)) == before
     finally:
         for sock in keep:
             sock.close()
-    assert answer is (inode != OTHER_PID_NS)
+    assert next_connection(fake_journald) is None
+    assert capsys.readouterr().err == ''
+    # R2 is off: such output does not reach the journal as this process's
+    assert fw._output_untagged is False
 
 
-@PID_NAMESPACES
-def test_without_peer_credentials_the_streams_are_not_asked(journald_stream, monkeypatch, inode):
-    # macOS has no SO_PEERCRED (and reads no journal): the gate goes on to the PID namespace, and fails nowhere
-    monkeypatch.delattr(socket, 'SO_PEERCRED', raising=False)
-    pid_namespace(monkeypatch, inode)
-    assert asked_with(journald_stream.fileno(), journald_stream.fileno()) is (inode != OTHER_PID_NS)
+@pytest.mark.parametrize('kind', ['a pipe', 'a file'])
+def test_output_that_is_no_socket_is_looked_at_without_leaving_a_descriptor_open(a_pipe, tmp_path, kind):
+    # socket.fromfd() dups the fd, and on Python 3.7 and later leaves the dup open when the fd is no socket (ENOTSOCK): two
+    # descriptors a call, with a pipe or a file for output (1.81 as first built; a process that calls main() again and
+    # again, a test run or a wrapper, would pile them up). A descriptor that stays open takes the lowest free number.
+    def lowest_free():
+        fd = os.dup(0)
+        os.close(fd)
+        return fd
+
+    with open(str(tmp_path / 'output.txt'), 'w') as handle:
+        given = a_pipe if kind == 'a pipe' else handle.fileno()
+        with standard_fds(given, given):
+            before = lowest_free()
+            fw._tag_own_output()
+            assert lowest_free() == before
 
 
-def in_the_first_pid_namespace():
-    """Whether this process is in the first PID namespace, told by /proc and nothing the code under test knows: PID 2 there
-    is kthreadd (the kernel's own thread, which no other PID namespace shows), and /proc numbers this process as getpid()
-    does, so it is the /proc of this process's own namespace and not a host's mounted into a child. False where /proc
-    cannot say. (The kernel's own link, /proc/2/ns/pid, is readable only with CAP_SYS_PTRACE: not by a CI user, nor by
-    root in a container with Docker's default capabilities.)"""
+class _NoUnixSockets(socket.socket):
+    """A new AF_UNIX socket refused, as a unit's RestrictAddressFamilies= refuses it; an existing fd taken as before."""
+
+    def __init__(self, family=socket.AF_INET, type=socket.SOCK_STREAM, proto=0, fileno=None):
+        if fileno is None and family == socket.AF_UNIX:
+            raise OSError(errno.EAFNOSUPPORT, 'Address family not supported by protocol')
+        super().__init__(family, type, proto, fileno)
+
+
+@pytest.mark.parametrize('why', ['hidden', 'refused', 'no AF_UNIX'])
+def test_where_its_own_stream_cannot_be_opened_the_output_stays_and_one_line_says_so(fake_journald, stdout_path, capsys,
+                                                                                    monkeypatch, why):
+    # a unit that hides journald's folder (InaccessiblePaths=, TemporaryFileSystem=: the path is not there), a socket no one
+    # listens at, or a unit that allows no AF_UNIX socket (RestrictAddressFamilies=): fd 1 and fd 2 stay the stream the unit
+    # was given, which gets nothing from the attempt, and one line on stderr says why and names the tag, in words that
+    # hold whether or not the unit already sets it; R2 stays on, and tells this run's entries by the PID
+    client, given = connected(fake_journald)
     try:
-        with open('/proc/2/comm') as handle:
-            kernel_thread = handle.read().strip() == 'kthreadd'
-        return kernel_thread and os.readlink('/proc/self') == str(os.getpid())
-    except OSError:
-        return False
+        if why == 'hidden':
+            os.unlink(stdout_path)
+        elif why == 'refused':
+            fake_journald.close()
+        else:
+            monkeypatch.setattr(fw.socket, 'socket', _NoUnixSockets)
+        with standard_fds(client.fileno(), client.fileno()):
+            before = identity(1), identity(2)
+            fw._tag_own_output()
+            assert (identity(1), identity(2)) == before
+        assert nothing_waiting(given)
+    finally:
+        client.close()
+        given.close()
+    err = capsys.readouterr().err
+    assert err.count('\n') == 1 and err.startswith('firewatcher-self cannot open a journal stream of its own (')
+    assert "its lines keep the unit's tag (SyslogIdentifier=firewatcher in the unit tags them firewatcher)" in err
+    assert fw._output_untagged is True
 
 
-def test_the_first_pid_namespace_is_the_inode_the_kernel_gives_it(a_pipe):
-    # The constant is checked against the real inode of a namespace that /proc shows to be the first (a host's, or a
-    # container's with --pid=host), not against a copy of itself. In another PID namespace (a container's) this
-    # namespace's inode says nothing of the constant, so the test skips there; the gate's answer in each namespace is
-    # tested above with the inode given. fd 1 and fd 2 are pipes here, so the gate reads /proc and no run's capture or
-    # unit decides.
-    if not in_the_first_pid_namespace():
-        pytest.skip("/proc does not show this process to be in the first PID namespace (kthreadd as PID 2, and this "
-                    "process's own PID), or cannot (hidepid hides PID 2 from a user): run on a host as root or without "
-                    "hidepid, or in Docker with --pid=host")
-    assert os.stat('/proc/self/ns/pid').st_ino == fw._PROC_PID_INIT_INO
-    assert asked_with(a_pipe, a_pipe) is True
+@pytest.mark.skipif(not sys.platform.startswith('linux'), reason="SO_SNDBUFFORCE is Linux's (and journald with it)")
+def test_its_own_stream_gets_the_send_buffer_systemd_gives_a_units_where_the_kernel_allows_it(fake_journald, capsys):
+    # systemd gives a unit's stream 8 MiB with SO_SNDBUFFORCE (32), which needs CAP_NET_ADMIN; firewatcher asks the same
+    # for its own, and keeps the kernel's default where it may not (no error, no line): what the real kernel answers here
+    # decides which this run sees (the kernel doubles a buffer it is given, for its own bookkeeping)
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
+        default = probe.getsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF)
+        try:
+            probe.setsockopt(socket.SOL_SOCKET, 32, 8 * 1024 * 1024)
+            allowed = True
+        except PermissionError:
+            allowed = False
+    client, given = connected(fake_journald)
+    try:
+        with standard_fds(client.fileno(), client.fileno()):
+            fw._tag_own_output()
+            with socket.fromfd(1, socket.AF_UNIX, socket.SOCK_STREAM) as own:
+                sndbuf = own.getsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF)
+        own = next_connection(fake_journald)
+        assert own is not None and received(own, len(HEADER)) == HEADER
+        own.close()
+    finally:
+        client.close()
+        given.close()
+    assert sndbuf == (2 * 8 * 1024 * 1024 if allowed else default)
+    assert capsys.readouterr().err == '' and fw._output_untagged is False
 
 
-def test_a_loaded_copy_is_pinned_as_the_module_is(tmp_path, monkeypatch):
-    # conftest pins firewatcher's gate to a host's, so no test but the one on the real /proc above depends on the PID
-    # namespace it runs in; loaded_as makes a copy of the module, which would run the real gate, and answer no in another
-    # PID namespace
-    pid_namespace(monkeypatch, OTHER_PID_NS)
-    assert fw._journald_numbers_as_here() is True
-    assert loaded_as(tmp_path, monkeypatch, ['/opt/site/firewatch'])._journald_numbers_as_here() is True
+def test_a_send_buffer_refused_leaves_the_stream_as_the_kernel_gives_it(fake_journald, monkeypatch, capsys):
+    # the option is asked once, on the new stream before it connects, and a refusal (EPERM, or a kernel without the option)
+    # is not a failure to open the stream
+    asked = []
+    real = socket.socket.setsockopt
+
+    def refused(self, level, option, value):
+        asked.append((level, option, value))
+        if option == 32:
+            raise OSError(errno.EPERM, 'Operation not permitted')
+        return real(self, level, option, value)
+
+    monkeypatch.setattr(socket.socket, 'setsockopt', refused)
+    client, given = connected(fake_journald)
+    try:
+        with standard_fds(client.fileno(), client.fileno()):
+            before = identity(1)
+            fw._tag_own_output()
+            assert identity(1) != before
+        own = next_connection(fake_journald)
+        assert own is not None and received(own, len(HEADER)) == HEADER
+        own.close()
+    finally:
+        client.close()
+        given.close()
+    assert asked == [(socket.SOL_SOCKET, 32, 8 * 1024 * 1024)]
+    assert capsys.readouterr().err == '' and fw._output_untagged is False
+
+
+@pytest.mark.parametrize('cgroup, unit', [
+    # cgroup v1 (systemd 219 on EL7): systemd's own hierarchy names the unit; the controllers' lines are not read
+    ('11:cpuset:/\n4:cpu,cpuacct:/system.slice/other.service\n1:name=systemd:/system.slice/fw.service\n', b'fw.service'),
+    # cgroup v2
+    ('0::/system.slice/fw.service\n', b'fw.service'),
+    # the hybrid layout has both: v1's line names the unit, the unified line is the root where systemd tracks in v1
+    ('1:name=systemd:/system.slice/fw.service\n0::/\n', b'fw.service'),
+    # a template unit, alone and below a slice of its own
+    ('1:name=systemd:/system.slice/fw@a.service\n0::/system.slice/fw@a.service\n', b'fw@a.service'),
+    ('0::/system.slice/system-getty.slice/getty@tty1.service\n', b'getty@tty1.service'),
+    # the last part that ends in .service: a cgroup the service made below its own (Delegate=yes) is none, and a .service
+    # below another belongs to a systemd that runs inside it, which is the one that sends the header
+    ('0::/system.slice/fw.service/payload\n', b'fw.service'),
+    ('1:name=systemd:/system.slice/fw.service/payload\n0::/system.slice/fw.service/payload\n', b'fw.service'),
+    ('0::/system.slice/fw.service/other.service\n', b'other.service'),
+    # a service of a user manager (user@1000.service), which sends its own header
+    ('0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-x.service\n', b'app-x.service'),
+    # a container with systemd as PID 1 that shares the host's cgroup tree (no cgroup namespace) shows the whole path, with
+    # the container's own cgroups above its unit and, under nspawn, a .service among them: journald cuts such a path at its
+    # own systemd's root (cg_pid_get_path_shifted) and the header, sent by that systemd, names the unit
+    ('1:name=systemd:/system.slice/docker-0123abcd.scope/system.slice/fw.service\n', b'fw.service'),
+    ('1:name=systemd:/docker/0123abcd/system.slice/fw.service\n', b'fw.service'),
+    ('1:name=systemd:/machine.slice/machine-el7.scope/system.slice/fw.service\n', b'fw.service'),
+    ('1:name=systemd:/machine.slice/systemd-nspawn@el7.service/system.slice/fw.service\n', b'fw.service'),
+    ('1:name=systemd:/lxc/el7/system.slice/fw.service\n', b'fw.service'),
+    # a name that starts with _ (or .) has one more _ in front of it in the path (cg_escape), which systemd takes off
+    # (cg_unescape): the unit's own name is what journald looks for
+    ('0::/system.slice/__watch.service\n', b'_watch.service'),
+    ('0::/system.slice/_.hidden.service\n', b'.hidden.service'),
+    # not a service: a scope (systemd-run --scope, a login session), a slice, the root (a container's own cgroup namespace
+    # shows it), a line with no path, an empty file, no file
+    ('0::/user.slice/user-0.slice/session-3.scope\n', b''),
+    ('0::/system.slice\n', b''),
+    ('0::/\n', b''),
+    ('1:name=systemd:/\n0::/\n', b''),
+    ('0:\n', b''),
+    ('', b''),
+    (None, b''),
+], ids=['v1', 'v2', 'hybrid, v2 at the root', 'a template, hybrid', 'a template below a slice', 'below the service',
+        'below the service, hybrid', 'a nested other.service', 'a user manager', 'a container, docker systemd driver',
+        'a container, docker cgroupfs driver', 'a container, nspawn scope', 'a container, nspawn service',
+        'a container, LXC', 'a _ name', 'a . name', 'a scope', 'a slice', 'the root', 'the root, hybrid', 'no path',
+        'empty', 'no file'])
+def test_its_streams_header_names_the_service_it_runs_as(tmp_path, monkeypatch, fake_journald, cgroup, unit):
+    # as systemd's header for a unit's stream does: journald 219 takes it (from root) for the lines it reads after the
+    # process is gone, whose cgroup it can no longer read, so journalctl -u still finds firewatcher's last lines there
+    path = tmp_path / 'cgroup-of-this-process'
+    if cgroup is not None:
+        path.write_text(cgroup)
+    monkeypatch.setattr(fw, '_PROC_SELF_CGROUP', str(path))
+    assert fw._own_service() == unit
+    client, given = connected(fake_journald)
+    try:
+        with standard_fds(client.fileno(), client.fileno()):
+            fw._tag_own_output()
+        own = next_connection(fake_journald)
+        assert own is not None
+        expected = b'firewatcher\n' + unit + b'\n30\n1\n0\n0\n0\n'
+        assert received(own, len(expected)) == expected and ended(own)
+        own.close()
+    finally:
+        client.close()
+        given.close()
+
+
+def test_the_paths_the_tests_pin_are_the_real_ones():
+    # conftest points both at the test's folder; a wrong value in the module would pass every other test, and the stream
+    # would never be found (R2 off, the issue back) or the unit never named
+    assert REAL_JOURNALD_STDOUT == '/run/systemd/journal/stdout'
+    assert REAL_PROC_SELF_CGROUP == '/proc/self/cgroup'
+    # where journald runs, what is there is a socket; where /proc has the kernel's files, every line is ID:CONTROLLERS:PATH
+    if os.path.lexists(REAL_JOURNALD_STDOUT):
+        assert stat.S_ISSOCK(os.stat(REAL_JOURNALD_STDOUT).st_mode)
+    if os.path.exists('/proc/self/comm'):
+        with open(REAL_PROC_SELF_CGROUP) as handle:
+            lines = handle.read().splitlines()
+        assert lines and all(re.match(r'\d+:[^:]*:/', line) for line in lines), lines
+
+
+def test_main_opens_its_stream_before_anything_else(monkeypatch):
+    # first in main, before the options are read, so that every line of the run carries the identifier: --version's and
+    # a refused option's included
+    calls = []
+    real_parser = fw.build_parser
+    monkeypatch.setattr(fw, '_tag_own_output', lambda: calls.append('stream'))
+    monkeypatch.setattr(fw, 'build_parser', lambda: calls.append('options') or real_parser())
+    with pytest.raises(SystemExit):
+        fw.main(['--version'])
+    assert calls == ['stream', 'options']
 
 
 # --- the reader ---
@@ -659,8 +677,7 @@ needs_proc = pytest.mark.skipif(not os.path.exists('/proc/self/comm'), reason='n
 
 
 def this_process():
-    """(pid, boot id, process name, executable) of the process running the tests, as journald records them, and a pid
-    and a boot id of others"""
+    """(pid, boot id, process name, executable) of the process running the tests, as journald records them"""
     with open('/proc/sys/kernel/random/boot_id') as handle:
         boot = handle.read().strip().replace('-', '')
     with open('/proc/self/comm') as handle:
@@ -745,7 +762,8 @@ def resumed(tmp_path, monkeypatch, record, cursor_run, reverse_run, module=fw):
 
 @needs_proc
 def test_its_own_entry_under_the_interpreters_name_is_not_matched(tmp_path, monkeypatch):
-    # (a): ExecStart=/usr/bin/python3 /path/firewatch tags the service python3; 1.76 read its startup line back
+    # (a): ExecStart=/usr/bin/python3 /path/firewatch tags the service python3 where firewatcher's own stream could not be
+    # opened (conftest's R2 state); 1.76 read its startup line back
     pid, boot, comm, exe = this_process()
     own = dict(SYSLOG_IDENTIFIER='python3', _PID=pid, _BOOT_ID=boot, _COMM=comm, _EXE=exe,
                __MONOTONIC_TIMESTAMP=str(fw._STARTED_MONOTONIC + 1))
@@ -758,46 +776,37 @@ def test_its_own_entry_under_the_interpreters_name_is_not_matched(tmp_path, monk
 
 
 @needs_proc
-def test_in_a_pid_namespace_a_process_with_its_pid_number_is_matched_from_its_first_entry(tmp_path, monkeypatch):
-    # In a container with its own PID namespace that reads the host's journal, journald records the host's PID: a host
-    # process can have the number this process sees, with its process name and boot. 1.78 took that process's entries for
-    # its own and never matched them, and took this process's own entries, under the host's number, for another's: its
-    # startup line opened a capture; 1.79 told both by the command line after this process's first second. Where journald
-    # does not number processes as this process does, the PID never counts, and its own entries are told by the command
-    # line (here as journald 219 shows it; 257 is in the tests above), from the first entry on.
-    monkeypatch.setattr(fw, '_journald_numbers_as_here', lambda: False)
+def test_where_its_output_is_tagged_a_process_with_its_pid_number_is_matched_from_its_first_entry(tmp_path, monkeypatch):
+    # In a container with its own PID namespace that reads the host's journal, or a unit with PrivatePIDs=yes, journald
+    # records the host's PID: a host process can have the number this process sees, with its process name and boot.
+    # Where firewatcher opened its own stream (or its output is not journald's), R2 is off: that process is another
+    # program from its first entry, and this process's own entries, under the host's number, are its own by the tag
+    # (1.78 took the host process for itself and read its own startup line back; 1.79 told the two apart by the command
+    # line, where it could be compared; 1.80 by journald's PID numbering first, the command line a second way in).
+    monkeypatch.setattr(fw, '_output_untagged', False)
     pid, boot, comm, exe = this_process()
-    with open('/proc/self/cmdline', 'rb') as handle:
-        raw = handle.read()
-    if not (raw.endswith(b'\0') and all(32 <= byte < 127 or byte == 0 for byte in raw)):
-        pytest.skip('the command line of this test run is not printable ASCII, which R2 does not compare')
-    shown = raw[:-1].replace(b'\0', b' ').decode('ascii')
-    same = dict(SYSLOG_IDENTIFIER='python3', _BOOT_ID=boot, _COMM=comm, _EXE=exe,
-                __MONOTONIC_TIMESTAMP=str(fw._STARTED_MONOTONIC + 1))
-    host_tool = '/usr/bin/python3 /usr/local/bin/other'
+    same = dict(_BOOT_ID=boot, _COMM=comm, _EXE=exe, __MONOTONIC_TIMESTAMP=str(fw._STARTED_MONOTONIC + 1))
     host_pid = other(pid, 7)
     openers, marked = watch(
         tmp_path, monkeypatch,
-        export(1, STARTUP_HIT, _PID=host_pid, _CMDLINE=shown, **same),
-        export(2, 'HIT from a host process with its PID number', _PID=pid, _CMDLINE=host_tool, **same),
-        export(3, 'Matched line:    HIT from a host process with its PID number', _PID=host_pid, _CMDLINE=shown, **same),
-        export(4, 'HIT again from the host process', _PID=pid, _CMDLINE=host_tool, **same),
-        # no command line recorded (a writer that ended before journald read it): no evidence, and the PID does not count
-        export(5, 'HIT under its PID with no command line', _PID=pid, **same),
-        export(6, 'HIT under another PID with no command line', _PID=host_pid, **same))
+        export(1, STARTUP_HIT, SYSLOG_IDENTIFIER='firewatcher', _PID=host_pid, **same),
+        export(2, 'HIT from a host process with its PID number', SYSLOG_IDENTIFIER='python3', _PID=pid, **same),
+        export(3, 'Matched line:    HIT from a host process with its PID number', SYSLOG_IDENTIFIER='firewatcher',
+               _PID=host_pid, **same),
+        export(4, 'HIT again from the host process', SYSLOG_IDENTIFIER='python3', _PID=pid, **same))
     assert openers == ['HIT from a host process with its PID number']
-    assert marked == ['HIT again from the host process', 'HIT under its PID with no command line',
-                      'HIT under another PID with no command line']
+    assert marked == ['HIT again from the host process']
 
 
 @needs_proc
-def test_on_a_host_its_pid_is_its_own_whatever_command_line_journald_shows(tmp_path, monkeypatch):
-    # Where journald numbers processes as this process does (a host), an entry of its PID, process name and boot since its
-    # start is its own, as in 1.78, at any time: under the command line of a wrapper on the same interpreter that logged
-    # and then exec'd it (journald keeps a process's command line about a second: measured on 239 to 257), or none. 1.79
-    # took such an entry for another program's after this process's first second. Its own command line under another PID
-    # is its own too (a second way in).
-    monkeypatch.setattr(fw, '_journald_numbers_as_here', lambda: True)
+def test_where_its_output_is_untagged_its_pid_is_its_own_whatever_command_line_journald_shows(tmp_path, monkeypatch):
+    # Where its own stream could not be opened (a unit that hides journald's socket), an entry of its PID, process name and
+    # boot since its start is its own, as in 1.78, at any time: under the command line of a wrapper on the same interpreter
+    # that logged and then exec'd it (journald keeps a process's command line about a second: measured on 239 and 257), or
+    # none. An entry under another PID is another process's whatever command line it shows (1.80 took this process's own as
+    # a second way in; the reader keeps no command line, so the entries here carry it as journald writes it and the judge
+    # is tested with this process's real one in test_r2_reads_no_command_line_not_even_this_processs_own).
+    monkeypatch.setattr(fw, '_output_untagged', True)
     pid, boot, comm, exe = this_process()
     same = dict(SYSLOG_IDENTIFIER='python3', _BOOT_ID=boot, _COMM=comm, _EXE=exe)
     wrapper = '/usr/bin/python3 /usr/local/bin/wrapper'
@@ -819,21 +828,24 @@ def test_on_a_host_its_pid_is_its_own_whatever_command_line_journald_shows(tmp_p
 
 
 @needs_proc
-@pytest.mark.parametrize('answer', [True, False])
-def test_the_gate_is_asked_once_a_run_and_its_answer_kept(tmp_path, monkeypatch, answer):
-    # asked once at start, not once per entry, and every entry is judged by that answer: entries of this process's PID, boot
-    # and process name since its start, with no command line, are its own where the PID counts (a host's journald) and
-    # another process's where it does not (a PID namespace's)
-    asked = []
-    monkeypatch.setattr(fw, '_journald_numbers_as_here', lambda: asked.append(answer) or answer)
-    assert fw._OwnEntries.of_this_process().pid_counts is answer
-    del asked[:]
+@pytest.mark.parametrize('untagged', [True, False])
+def test_r2_judges_every_entry_by_what_the_stream_left(tmp_path, monkeypatch, untagged):
+    # the flag _tag_own_output() left at the start is read when the reader is made, and every entry is judged by it:
+    # entries of this process's PID, boot and process name since its start are its own where its output is untagged
+    # (its stream could not be opened) and another process's where it is tagged. Both runs end with an entry of another
+    # process, which opens a capture where the others are skipped, so that a run that read nothing cannot pass
+    monkeypatch.setattr(fw, '_output_untagged', untagged)
+    assert fw._OwnEntries.of_this_process().untagged is untagged
     pid, boot, comm, exe = this_process()
+    own = ['HIT %d' % k for k in range(1, 30)]
     openers, marked = watch(tmp_path, monkeypatch, *[
         export(k, 'HIT %d' % k, SYSLOG_IDENTIFIER='python3', _PID=pid, _BOOT_ID=boot, _COMM=comm,
-               __MONOTONIC_TIMESTAMP=str(fw._STARTED_MONOTONIC + k)) for k in range(1, 30)])
-    assert (openers, len(marked)) == (([], 0) if answer else (['HIT 1'], 28))
-    assert asked == [answer]
+               __MONOTONIC_TIMESTAMP=str(fw._STARTED_MONOTONIC + k)) for k in range(1, 30)] +
+        [export(30, 'HIT from another process', SYSLOG_IDENTIFIER='app', _PID=other(pid), _BOOT_ID=boot, _COMM='app')])
+    if untagged:
+        assert (openers, marked) == (['HIT from another process'], [])
+    else:
+        assert (openers, marked) == (['HIT 1'], own[1:] + ['HIT from another process'])
 
 
 @needs_proc

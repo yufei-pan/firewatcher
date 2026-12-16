@@ -1,6 +1,7 @@
 """Restarts of firewatcher on the real journalctl, reading journals written with systemd-journal-remote through
 `journalctl -D`. Skipped where either program is missing, unless FIREWATCHER_REQUIRE_JOURNALCTL is set (CI), which
-makes their absence a failure. With -D, journalctl 252 and later follow the folder's newest boot."""
+makes their absence a failure. With -D, journalctl 252 and later follow the folder's newest boot. The last test runs
+firewatcher's own stream against the host's own journald, and is skipped where none answers or its journal cannot be read."""
 import collections
 import json
 import os
@@ -8,6 +9,7 @@ import random
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import threading
@@ -95,14 +97,12 @@ class Journal(object):
         """The position file a stop after that entry leaves."""
         self.position.write_text(json.dumps({'cursor': next(c for c, m in self.entries() if m == message), 'time': self.T}))
 
-    def start(self, program=None, pid_counts=True):
-        """firewatcher, or program (a script that runs it, given the same arguments). journald numbers processes as it
-        does (a host's), or with pid_counts False not (a PID namespace's), whatever runs on the machine running the tests
-        (a program sets that itself)."""
+    def start(self, program=None):
+        """firewatcher, or program (a script that runs it, given the same arguments). Its output is a pipe, not journald's
+        stream, so no stream of its own is opened and R2 is off (a program sets that itself)."""
         head = [str(program)] if program else [
             sys.executable, '-c', 'import sys; sys.path.insert(0, sys.argv[1]); import firewatcher as fw; '
-            'fw._journald_present = lambda: True; fw._journald_numbers_as_here = lambda: %s; '
-            'sys.exit(fw.main(sys.argv[2:]))' % pid_counts, str(ROOT)]
+            'fw._journald_present = lambda: True; sys.exit(fw.main(sys.argv[2:]))', str(ROOT)]
         return subprocess.Popen(
             head + ['--config', str(self.conf), '-o', str(self.out), '-t', '300', '--fallback-folder', '',
                     '--position-file', str(self.position), str(self.pat)],
@@ -245,15 +245,16 @@ def test_a_restart_after_the_clock_was_set_back_takes_no_later_line_as_context(j
         [('HIT post %d' if k % 100 == 7 else 'post %d') % k for k in range(400)]
 
 
+# a copy as where its own stream could not be opened (a unit that hides journald's socket): R2 tells its entries by the PID
 COPY = ('#!%s\nimport sys\nsys.path.insert(0, %r)\nimport firewatcher as fw\nfw._journald_present = lambda: True\n'
-        'fw._journald_numbers_as_here = lambda: True\nsys.exit(fw.main(sys.argv[1:]))\n')
+        'fw._tag_own_output = lambda: None\nsys.exit(fw.main(sys.argv[1:]))\n')
 
 
 @pytest.mark.skipif(not os.path.exists('/proc/self/comm'), reason='needs /proc')
 def test_a_copy_tells_its_own_entries_by_their_fields_and_matches_a_program_by_its_name(journal, tmp_path):
-    # GitHub issue #3: a copy started as firewatch. Its own entries under any name and an earlier run's under its name
-    # are not matched; a program of that name, its interpreter under another name, and an earlier process with its PID
-    # are. Numbered as written below, 1.76 went by the name alone and matched entry 3 (this process's own) and missed
+    # GitHub issue #3: a copy started as firewatch, where its own stream could not be opened (COPY). Its own entries under
+    # any name and an earlier run's under its name are not matched; a program of that name, its interpreter under another
+    # name, and an earlier process with its PID are. Numbered as written below, 1.76 went by the name alone and matched entry 3 (this process's own) and missed
     # entry 5 (a program named firewatch); 1.77 as first built, with no check of the time, missed entry 1.
     with open('/proc/sys/kernel/random/boot_id') as handle:
         boot = handle.read().strip().replace('-', '')
@@ -302,55 +303,32 @@ def test_a_copy_tells_its_own_entries_by_their_fields_and_matches_a_program_by_i
                          'HIT from firewatcher in another process'], body
 
 
-def shown_by_257(args):
-    """A command line of printable ASCII as systemd 249 and later store it in _CMDLINE (shell_maybe_quote() in
-    src/basic/escape.c; measured on 257, 2026-12-15): an argument that holds whitespace or a shell character, or nothing,
-    in double quotes, with a backslash before "\\`$; the arguments joined with spaces."""
-    def one(arg):
-        if arg and not re.search(r'[\s"\\`$*?\[\'()<>|&;!]', arg):
-            return arg
-        return '"%s"' % re.sub(r'(["\\`$])', r'\\\1', arg)
-    return ' '.join(one(arg) for arg in args)
-
-
 @pytest.mark.skipif(not os.path.exists('/proc/self/comm'), reason='needs /proc')
-def test_the_command_line_tells_a_process_with_its_pid_number_from_its_own_entries_under_another(journal):
-    # A firewatcher in a container with its own PID namespace that reads the host's journal: journald records host PIDs,
-    # and does not number processes as firewatcher does, so its PID does not count. A host process with the number
-    # firewatcher sees, its process name and its boot is matched from the first entry (1.78 never matched it, 1.79 not in
-    # firewatcher's first second), and firewatcher's own entries under the host's number are its own (1.78 read its
-    # startup line back as a match), by _CMDLINE as journald 257, 239 and 219 show it. The command line started here holds
-    # spaces, shell characters and an empty argument (no quote or backslash: test_own_entries.py has those).
+def test_where_r2_is_off_a_process_with_its_pid_number_is_matched_and_its_own_lines_are_its_own(journal):
+    # A firewatcher in a container with its own PID namespace that reads the host's journal (or a unit with
+    # PrivatePIDs=yes): journald records host PIDs. Here its output is a pipe, no journald stream, so no stream of its own
+    # is opened and R2 is off (it is also off where the stream was opened): a host process with the number firewatcher
+    # sees, its process name and its boot is matched from the first entry (1.78 never matched it, 1.79 not in
+    # firewatcher's first second), and the entries tagged firewatcher, which this test writes under the host's number, are
+    # its own by the tag (1.78 read its startup line back as a match; 1.79 and 1.80 told them by the command line, where
+    # it could be compared).
     with open('/proc/sys/kernel/random/boot_id') as handle:
         boot = handle.read().strip().replace('-', '')
     journal.write('system.journal', (-10, 'before the start', boot))
-    proc = journal.start(pid_counts=False)
+    proc = journal.start()
     try:
         read_until(proc, 'Monitoring')
         with open('/proc/%d/comm' % proc.pid) as handle:
             comm = handle.read().strip()
-        with open('/proc/%d/cmdline' % proc.pid, 'rb') as handle:
-            raw = handle.read()
-        if not all(32 <= byte < 127 or byte == 0 for byte in raw):
-            pytest.skip('the command line of this run is not printable ASCII, which R2 does not compare')
-        args = raw.decode('ascii').split('\0')[:-1]
-        assert '' in args and any(' ' in arg for arg in args)
         now = time.time() - journal.T
         # on journald's clock, after the process started (the test reads it after the process printed)
         after = int(time.monotonic() * 1000000)
-        host = {'SYSLOG_IDENTIFIER': 'python3', '_COMM': comm, '_PID': str(proc.pid + 7)}
-        other = {'SYSLOG_IDENTIFIER': 'python3', '_COMM': comm, '_PID': str(proc.pid),
-                 '_CMDLINE': '/usr/bin/python3 /usr/local/bin/other'}
-        # all received right after the process printed its startup line (1.79 took the host process's entries for its own
-        # where that was within a second of its start: the first second itself is in test_own_entries.py)
+        own = {'SYSLOG_IDENTIFIER': 'firewatcher', '_COMM': comm, '_PID': str(proc.pid + 7)}
+        other = {'SYSLOG_IDENTIFIER': 'python3', '_COMM': comm, '_PID': str(proc.pid)}
         entries = [
-            ("Monitoring ['journalctl'] for patterns: HIT as 257 shows it", dict(host, _CMDLINE=shown_by_257(args))),
-            ("Monitoring ['journalctl'] for patterns: HIT as 219 shows it", dict(host, _CMDLINE=' '.join(args))),
-            # 239 folds the run of NULs an empty argument makes into one space (1.79's first version took this line for
-            # another program's: issue #3 back on EL8)
-            ("Monitoring ['journalctl'] for patterns: HIT as 239 shows it", dict(host, _CMDLINE=' '.join(a for a in args if a))),
+            ("Monitoring ['journalctl'] for patterns: HIT", dict(own)),
             ('HIT from a host process with its PID number', dict(other)),
-            ('Matched line:    HIT from a host process with its PID number', dict(host, _CMDLINE=shown_by_257(args))),
+            ('Matched line:    HIT from a host process with its PID number', dict(own)),
             ('HIT again from the host process', dict(other)),
             ('the last line', {})]
         for number, (text, fields) in enumerate(entries):
@@ -367,10 +345,8 @@ def test_the_command_line_tells_a_process_with_its_pid_number_from_its_own_entri
     assert [found.group(2) for found in body if found and found.group(1)] == [
         'HIT from a host process with its PID number', 'HIT again from the host process'], shown
     # its own lines are in the capture, unmarked: the context before the match, and the echo after it
-    assert [found.group(2) for found in body if found and not found.group(1)][:5] == [
-        'before the start', "Monitoring ['journalctl'] for patterns: HIT as 257 shows it",
-        "Monitoring ['journalctl'] for patterns: HIT as 219 shows it",
-        "Monitoring ['journalctl'] for patterns: HIT as 239 shows it",
+    assert [found.group(2) for found in body if found and not found.group(1)][:3] == [
+        'before the start', "Monitoring ['journalctl'] for patterns: HIT",
         'Matched line:    HIT from a host process with its PID number'], shown
 
 
@@ -494,3 +470,69 @@ def test_a_busy_capture_stopped_hundreds_of_times_loses_no_line_and_matches_none
     wrong = [stop for stop in stops if stop[0] != 'ok']
     assert not wrong, (len(wrong), wrong[:5])
     assert not [check for check in checks if check[1] or check[2]], checks
+
+
+# --- firewatcher's own stream on this host's journald (1.81) ---
+
+SYSTEMD_CAT = shutil.which('systemd-cat')
+# journald's stream socket (sd_journal_stream_fd(3)), written out here and not read from firewatcher.py: a wrong path
+# there is what the test below is for
+JOURNALD_STREAMS = '/run/systemd/journal/stdout'
+
+
+def stored_for(pid, found_all, since, wait=20):
+    """The entries journald stored for the process with that PID since that time (microseconds on the real-time clock, as
+    its __REALTIME_TIMESTAMP: an earlier process had the number too), as journalctl -o json gives them (a list of dicts),
+    asked every 0.2 s until found_all(entries) holds or wait seconds have passed: journald reads a stream a moment after
+    the process wrote it."""
+    deadline = time.time() + wait
+    while True:
+        out = subprocess.run([JOURNALCTL, '--no-pager', '--quiet', '-o', 'json', '_PID=%d' % pid], stdout=subprocess.PIPE,
+                             stderr=subprocess.DEVNULL).stdout
+        entries = [entry for entry in (json.loads(line) for line in out.decode('utf-8', 'replace').splitlines()
+                                       if line.startswith('{')) if int(entry['__REALTIME_TIMESTAMP']) >= since]
+        if found_all(entries) or time.time() > deadline:
+            return entries
+        time.sleep(0.2)
+
+
+@pytest.fixture
+def the_hosts_journald():
+    """Skips unless journald answers at its real stream socket and journalctl reads back what a command run under
+    systemd-cat wrote (a user who is not allowed to read the system journal sees none of it). That is a host with its own
+    systemd, such as GitHub's runners; a container has no journald, and the CI's Docker jobs run in one."""
+    if not (SYSTEMD_CAT and JOURNALCTL and os.path.exists(JOURNALD_STREAMS)
+            and stat.S_ISSOCK(os.stat(JOURNALD_STREAMS).st_mode)):
+        pytest.skip('no journald answers at %s, or systemd-cat or journalctl is missing' % JOURNALD_STREAMS)
+    since = int(time.time() * 1000000)
+    probe = subprocess.Popen([SYSTEMD_CAT, '-t', 'fwprobe', 'echo', 'probe'])
+    if probe.wait(timeout=60) != 0 or not stored_for(probe.pid, bool, since, wait=10):
+        pytest.skip("journalctl cannot read what a command run under systemd-cat writes (this user may not read the "
+                    "system journal)")
+
+
+def test_its_startup_line_is_stored_by_the_real_journald_under_firewatcher_at_its_streams_priority(the_hosts_journald,
+                                                                                                    tmp_path):
+    # Run under systemd-cat with another tag and priority, as a unit's output is a stream with its tag and priority: the
+    # stream firewatcher opens in its place is what journald stores its lines by, with the header's identifier and
+    # priority 30 (daemon.info: PRIORITY=6, SYSLOG_FACILITY=3), and nothing of the run is stored under the first tag. This
+    # runs against the real socket and the real journald, as the fake listeners of test_own_entries.py cannot.
+    source = tmp_path / 'src.log'
+    source.write_text('quiet\n')
+    pattern = tmp_path / 'p.txt'
+    pattern.write_text('HIT\n')
+    config = tmp_path / 'empty.conf'
+    config.write_text('')
+    tag = 'fwtest-' + uuid.uuid4().hex[:8]
+    since = int(time.time() * 1000000)
+    proc = subprocess.Popen([SYSTEMD_CAT, '-t', tag, '-p', 'warning', sys.executable, str(ROOT / 'firewatcher.py'), '--config',
+                             str(config), '--filter-only', '--log-file', str(source), '-o', str(tmp_path / 'out'),
+                             '--fallback-folder', '', str(pattern)])
+    assert proc.wait(timeout=60) == 0
+    # systemd-cat execs the command, so the process has the PID Popen gives it
+    entries = stored_for(proc.pid, lambda found: any(str(entry.get('MESSAGE')).startswith('Monitoring') for entry in found),
+                         since)
+    startup = [entry for entry in entries if str(entry.get('MESSAGE')).startswith('Monitoring')]
+    assert len(startup) == 1, entries
+    assert tuple(startup[0].get(name) for name in ('SYSLOG_IDENTIFIER', 'PRIORITY', 'SYSLOG_FACILITY')) == ('firewatcher', '6', '3')
+    assert tag not in [entry.get('SYSLOG_IDENTIFIER') for entry in entries], entries
