@@ -7,15 +7,6 @@ Open work lives here and nowhere else (RULES, "Long work: the progress file"). E
 
 ## Open work
 
-### Full gates passed, waiting for a cas-toolbox roll-up to pin them
-Each row closes when a roll-up pins its version (cas/CLAUDE.md, the Monday roll-up's gate; cas-toolbox 2026.51.1 pins 1.75). Their records: docs/progress/firewatcher-gates.md.
-- **1.76's full gate.** State: passed 2026-12-14 at first runs, no RERUN or FAILED line, the issue's reproduction on the EL7 VM's systemd 219 included. Master's CI for its push (run 49440499236) is green in all five jobs at the first attempt. A roll-up may pin 1.76.
-- **1.77's full gate.** State: passed 2026-12-14 at first runs, no RERUN or FAILED line. Master's CI for its push (run 49463415223) is green at the first attempt. A roll-up may pin 1.77.
-- **1.78's full gate.** State: passed 2026-12-15 at first runs, no RERUN or FAILED line, a real install on the EL7 VM's systemd 219 included. Master's CI for its push (run 49488683576) and for the docs push after it (run 49494445574) are green at the first attempt. A roll-up may pin 1.78.
-- **1.79's full gate.** State: passed 2026-12-15 at first runs, no RERUN or FAILED line, a real run in a PID namespace on systemd 219 included. Master's CI for its push (run 49568755586) is green at the first attempt. A roll-up may pin 1.79.
-- **1.80's full gate.** State: passed 2026-12-15 at first runs, no RERUN or FAILED line, a real unit on systemd 219 included. Master's CI for its push (run 49607583162) is green at the first attempt. A roll-up may pin 1.80.
-- **1.81's full gate.** State: passed 2026-12-15 at first runs, no RERUN or FAILED line, real units on systemd 219 included. Master's CI for its push (run 49685341759) is green at the first attempt. A roll-up may pin 1.81.
-
 ### Standing rows
 - **Deferred work** is in `docs/limitations.md` (entries of kind "deferred"); each names when it is revisited. From 1.81 the file holds known limitations only and no deferral.
 
