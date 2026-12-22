@@ -961,11 +961,13 @@ def test_a_stop_signal_while_journalctl_is_waited_for_at_a_restart_exits_cleanly
         daemon.wrap('case " $* " in *" --lines=0 "*) %s ;; esac' % stall)
     else:
         daemon.wrap('case " $* " in *" --reverse "*|*" --follow "*) ;; *" --cursor="*) %s ;; esac' % stall)
-    output = daemon.run_until(lambda: (daemon.bin_dir / 'stalled.pid').exists(), taken_by)
+    # the shell makes the file before echo writes the pid into it, and a stop in between would leave it empty
+    pid_file = daemon.bin_dir / 'stalled.pid'
+    output = daemon.run_until(lambda: pid_file.exists() and pid_file.read_text(), taken_by)
     assert EXITING.search(output) and 'journalctl ended with status' not in output
     assert 'Traceback' not in output and 'Resuming' not in output
     assert daemon.position_file.read_text() == before
-    pid = int((daemon.bin_dir / 'stalled.pid').read_text())
+    pid = int(pid_file.read_text())
     deadline = time.time() + 10
     while time.time() < deadline:
         try:
