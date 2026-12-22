@@ -31,7 +31,7 @@ import syslog
 import threading
 import zlib
 
-version = '1.81'
+version = '1.82'
 __version__ = version
 
 DEFAULT_OUTPUT_FOLDER = '/var/log/captured_messages/'
@@ -758,18 +758,24 @@ class PatternMatcher(object):
 				# fnmatch.fnmatch is fnmatchcase on POSIX; this is its compiled form.
 				self.globs.append((re.compile(fnmatch.translate(pattern)).match, pattern))
 
-	def first_match(self, line):
-		"""Label of the first matching pattern: the regex match text or the fnmatch pattern."""
+	def matches(self, line):
+		"""(pattern, label) of each pattern the line matches, in the order above. The label is what is shown: the fnmatch
+		pattern, or the text the regex matched, which can differ on every line (the regex itself where that is empty)."""
 		for regex in self.regexes:
 			matched = regex.search(line)
 			if matched:
-				return matched[0]
+				yield regex, matched[0] or regex.pattern
 		for needle, pattern in self.substrings:
 			if needle in line:
-				return pattern
+				yield pattern, pattern
 		for match, pattern in self.globs:
 			if match(line):
-				return pattern
+				yield pattern, pattern
+
+	def first_match(self, line):
+		"""Label of the first matching pattern: the regex match text or the fnmatch pattern."""
+		for _pattern, label in self.matches(line):
+			return label
 		return None
 
 	def find(self, line):
@@ -1653,15 +1659,23 @@ def _journal(priority, message, status=None):
 	print(_flatten('%s %s' % (SELF_MARKER, shown)))
 
 
-def _programmatic_title(hostname, pattern):
-	title = _flatten('%s: %s' % (hostname, pattern))
+def _generated_push(incident):
+	"""(title, lines) of a push firewatcher words itself: '{hostname}: {pattern}' of the first always_notify pattern the
+	capture holds and the first line of each, then the line that opened it, else both of the match that opened it."""
+	shown = list(incident.get('alerts', {}).values()) or [(incident.get('pattern', ''), incident.get('matched_line') or '')]
+	title = _flatten('%s: %s' % (incident.get('hostname', ''), shown[0][0]))
 	if len(title) > PROGRAMMATIC_TITLE_MAX:
 		title = title[:PROGRAMMATIC_TITLE_MAX].rstrip()
-	return title
+	lines = dict.fromkeys(line for _label, line in shown)  # a line that two patterns match is written once
+	if incident.get('matched_line'):
+		lines[incident['matched_line']] = None  # it may be the kill, under no always_notify pattern: last, unless already there
+	share = NTFY_BODY_MAX // len(lines)  # in bytes, so that a long line does not push the others out of the body
+	return title, '\n'.join(_as_utf8(_flatten(line)).encode('utf-8')[:share].decode('utf-8', 'ignore') for line in lines)
 
 
 def _http_header(text, limit):
-	flat = _flatten(text).strip()
+	# A Go server, as ntfy is, refuses a request with a control byte in a header, such as a logged color code's in the title.
+	flat = re.sub(r'[\x00-\x1f\x7f]+', ' ', _flatten(text)).strip()
 	if len(flat) > limit:
 		flat = flat[:limit].rstrip()
 	return flat.encode('latin-1', 'replace').decode('latin-1')
@@ -2022,21 +2036,20 @@ class IncidentDispatcher(object):
 			self._deliver_unjudged(incident, OVERFLOW_NOTIFY_TIMEOUT)
 			return
 		_journal(syslog.LOG_WARNING, 'analysis skipped, queue full')
-		self._deliver(incident, True, _programmatic_title(incident.get('hostname', ''), incident.get('pattern', '')), incident.get('matched_line') or '', OVERFLOW_NOTIFY_TIMEOUT)
+		title, line = _generated_push(incident)
+		self._deliver(incident, True, title, line, OVERFLOW_NOTIFY_TIMEOUT)
 
 	def _deliver_unjudged(self, incident, timeout):
 		"""events_url is set: the receiver judges. Only an always_notify capture counts as worth a push here."""
-		body_source = incident.get('always_notify_line') or incident.get('matched_line') or ''
-		title = _programmatic_title(incident.get('hostname', ''), incident.get('pattern', ''))
-		self._deliver(incident, bool(incident.get('always_notify')), title, body_source, timeout)
+		title, line = _generated_push(incident)
+		self._deliver(incident, bool(incident.get('alerts')), title, line, timeout)
 
 	def _process(self, incident):
 		if self.settings.events_url:
 			self._deliver_unjudged(incident, self.settings.ntfy_timeout)
 			return
 		should_push = True
-		title = _programmatic_title(incident.get('hostname', ''), incident.get('pattern', ''))
-		body_source = incident.get('matched_line') or ''
+		title, body_source = _generated_push(incident)
 		# No path: the capture could not be written anywhere, so there is nothing for the model to read.
 		if self.settings.llm_enabled and incident.get('path'):
 			try:
@@ -2044,16 +2057,16 @@ class IncidentDispatcher(object):
 				_append_note(incident['path'], _format_analysis(result))
 				decision = 'yes' if result['notify'] else 'no'
 				# The model reads untrusted log text, so it cannot silence an always_notify match.
-				forced = not result['notify'] and bool(incident.get('always_notify'))
+				forced = not result['notify'] and bool(incident.get('alerts'))
 				_journal(
 					syslog.LOG_INFO,
 					'analysis title=%s model_notify=%s%s summary=%s' % (result['title'], decision, ' always_notify=yes' if forced else '', _flatten(result['summary'])),
 					status='analysis title=%s model_notify=%s%s' % (result['title'][:80], decision, ' always_notify=yes' if forced else ''),
 				)
 				should_push = result['notify'] or forced
-				if incident.get('always_notify'):
-					# Log text can steer the model's title and summary too, so the push leads with the line that matched.
-					body_source = incident.get('always_notify_line') or body_source
+				if incident.get('alerts'):
+					# Log text can steer the model's title and summary too, so the push keeps the generated title and leads
+					# with the lines that matched.
 					if result['summary']:
 						body_source += '\nModel summary: ' + result['summary']
 				else:
@@ -2096,7 +2109,7 @@ class IncidentDispatcher(object):
 			'title': title,
 			'body': _notify_body(body_source, incident.get('path') or 'capture not saved; see the firewatcher journal'),
 			'push': bool(should_push),
-			'always_notify': bool(incident.get('always_notify')),
+			'always_notify': bool(incident.get('alerts')),
 			'excerpt': _event_excerpt(incident),
 			'path': _as_utf8(incident['path']) if incident.get('path') else None,
 			'time': datetime.datetime.now().astimezone().isoformat(),
@@ -2733,6 +2746,7 @@ def capture_messages(command_to_run, patterns, capture_time=300, output_folder=D
 								'pattern': matched_pattern,
 								'matched_line': line.strip(),
 								'hostname': _hostname(),
+								'alerts': {},  # always_notify pattern: (label, line), its first match in this capture
 							}
 							# Dump the buffer to file at output_folder/{Year-Month}/{pattern}_{Year-Month-DayTHour_Minute_Second}.log
 							capture = _open_capture(output_folder, fallback_folder, read_time, matched_pattern,
@@ -2799,9 +2813,9 @@ def capture_messages(command_to_run, patterns, capture_time=300, output_folder=D
 							if capture.writing:
 								_add_to_ranges(written['ranges'], processed_line_counter)
 								written['last_time'] = read_time
-						if always_matcher is not None and 'always_notify' not in incident and always_matcher.first_match(line) is not None:
-							incident['always_notify'] = True
-							incident['always_notify_line'] = line.strip()
+						if always_matcher is not None:
+							for pattern, label in always_matcher.matches(line):
+								incident['alerts'].setdefault(pattern, (label, line.strip()))
 						capture.commit()
 						if opened and journal_position is not None:
 							# Now that the capture holds the match, a crash repeats this capture after the restart rather than losing it.

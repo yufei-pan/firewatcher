@@ -1,11 +1,14 @@
 import http.server
 import json
+import re
 import socket
 import threading
+import types
 
 import pytest
 
 import firewatcher as fw
+from conftest import capture
 
 SECRET = 'SECRETTOKEN-9f3a'
 
@@ -97,6 +100,9 @@ def incident(path='/tmp/cap.log', **extra):
     return item
 
 
+ALERTS = {'HIT': ('HIT', 'HIT now')}  # incident()'s alerts for one always_notify match
+
+
 def dispatcher(settings):
     return fw.IncidentDispatcher(settings, start_thread=False)
 
@@ -146,7 +152,7 @@ def test_fallback_to_ntfy_on_refused_connection_500_and_timeout(tmp_path, server
             ntfy = server()
             settings = settings_from(tmp_path, conf(url, ntfy.url('/topic'), timeout=1))
             del records[:]
-            dispatcher(settings)._process(incident(always_notify=True, always_notify_line='HIT now'))
+            dispatcher(settings)._process(incident(alerts=ALERTS))
             assert len(ntfy.requests) == 1, url
             assert any('event post failed: ' in item[1] and '; pushing to ntfy' in item[1] for item in records)
             assert any('notification sent' in item[1] for item in records)
@@ -158,7 +164,7 @@ def test_redirect_and_client_errors_are_failures(tmp_path, server, records):
     for status, location in ((302, 'http://127.0.0.1:1/x'), (301, None), (400, None), (401, None), (403, None)):
         events, ntfy = server(status=status, location=location), server()
         settings = settings_from(tmp_path, conf(events.url(), ntfy.url('/topic')))
-        dispatcher(settings)._process(incident(always_notify=True))
+        dispatcher(settings)._process(incident(alerts=ALERTS))
         assert len(events.requests) == 1
         assert len(ntfy.requests) == 1, status
 
@@ -200,7 +206,7 @@ def test_overflow_posts_push_as_always_notify(tmp_path, server, records):
     settings = settings_from(tmp_path, conf(events2.url(), ntfy2.url('/topic')))
     dispatcher(settings)._overflow(incident())
     assert ntfy2.requests == []
-    dispatcher(settings)._overflow(incident(always_notify=True))
+    dispatcher(settings)._overflow(incident(alerts=ALERTS))
     assert len(ntfy2.requests) == 1
 
 
@@ -216,6 +222,38 @@ def test_overflow_wording_follows_events_url(tmp_path, server, records):
     dispatcher(settings)._overflow(incident())
     assert any('analysis skipped, queue full' in item[1] for item in records)
     assert len(ntfy.requests) == 1
+
+
+def test_a_full_queue_waits_only_the_overflow_timeout_for_each_service(tmp_path, monkeypatch, records):
+    # the capture thread sends it, so nothing is read from the log while a service does not answer
+    waited = []
+
+    def refuse(*args):
+        waited.append(args[-1])
+        raise RuntimeError('no answer')
+
+    monkeypatch.setattr(fw, 'post_event', refuse)
+    monkeypatch.setattr(fw, 'send_ntfy', refuse)
+    dispatcher(settings_from(tmp_path, conf('http://events.invalid/api', 'http://ntfy.invalid/topic')))._overflow(incident(alerts=ALERTS))
+    assert waited == [fw.OVERFLOW_NOTIFY_TIMEOUT] * 2
+
+
+def test_an_error_on_one_capture_does_not_end_the_worker(tmp_path, server, monkeypatch, records):
+    events = server()
+    excerpt, errors = fw._event_excerpt, [ValueError('unreadable')]
+
+    def fail_once(incident):
+        if errors:
+            raise errors.pop()
+        return excerpt(incident)
+
+    monkeypatch.setattr(fw, '_event_excerpt', fail_once)
+    worker = fw.IncidentDispatcher(settings_from(tmp_path, conf(events.url(), notify=False)))
+    worker.submit(incident(pattern='FIRST'))
+    worker.submit(incident(pattern='SECOND'))
+    worker.close()
+    assert [json.loads(request['body'].decode('utf-8'))['pattern'] for request in events.requests] == ['SECOND']
+    assert any('analysis worker error: unreadable' in item[1] for item in records)
 
 
 def test_events_only_without_ntfy(tmp_path, server, records):
@@ -236,7 +274,7 @@ def test_always_notify_and_model_fields(tmp_path, server, monkeypatch, records):
     settings = settings_from(tmp_path, conf(events.url(), notify=False))
     settings.llm_enabled = True
     monkeypatch.setattr(fw, 'call_llm', lambda s, i: pytest.fail('the receiver judges'))
-    dispatcher(settings)._process(incident(always_notify=True, always_notify_line='the line'))
+    dispatcher(settings)._process(incident(alerts={'HIT': ('HIT', 'the line')}))
     payload = json.loads(events.requests[0]['body'].decode('utf-8'))
     assert payload['always_notify'] is True
     assert 'model_notify' not in payload
@@ -248,6 +286,102 @@ def test_always_notify_and_model_fields(tmp_path, server, monkeypatch, records):
     assert 'model_notify' not in payload and payload['push'] is False
     assert payload['title'] == 'box: HIT'
     assert payload['always_notify'] is False
+
+
+# --- a capture that holds an always_notify match: its title and lines, by every way out ---
+
+TRACE = 'kernel: Call Trace:\n'
+KILL = 'kernel: Out of memory: Killed process 4242 (batch-job)'
+KILLS = {'fnmatch': {'*Killed process*'}}
+
+
+def captured(tmp_path, monkeypatch, lines, always=KILLS, **kw):
+    """The record of each capture of these lines, as the capture loop hands it over, on a host named box."""
+    jobs = []
+    with monkeypatch.context() as patch:
+        patch.setattr(fw, '_start_dispatcher', lambda settings: types.SimpleNamespace(submit=jobs.append, close=lambda: None))
+        patch.setattr(fw, '_hostname', lambda: 'box')
+        capture(tmp_path, lines, pattern='Call Trace\nOut of memory\nI/O error', always_notify_patterns=always, **kw)
+    return jobs
+
+
+DISK = 'kernel: blk_update_request: I/O error, dev sdb'
+
+
+@pytest.mark.parametrize('events_status', [200, None], ids=['events', 'ntfy alone'])
+@pytest.mark.parametrize('always, title, lines', [
+    ({'*I/O error*'}, 'box: *I/O error*', DISK + ' / ' + KILL),
+    ({'*I/O error*', '*Killed process*'}, 'box: *Killed process*', KILL + ' / ' + DISK),
+], ids=['the opening line under no always_notify pattern', 'the opening line under one'])
+def test_the_line_that_opened_the_capture_stays_in_the_push(tmp_path, server, monkeypatch, records, events_status, always, title, lines):
+    (job,) = captured(tmp_path, monkeypatch, KILL + '\n' + DISK + '\n', {'fnmatch': always})
+    events, ntfy = server(), server()
+    dispatcher(settings_from(tmp_path, conf(events.url() if events_status else '', ntfy.url('/topic'))))._process(job)
+    if events_status:
+        payload = json.loads(events.requests[0]['body'].decode('utf-8'))
+        sent = (payload['title'], payload['body'])
+    else:
+        (push,) = ntfy.requests
+        sent = (push['headers']['Title'], push['body'].decode('utf-8'))
+    assert sent[0] == title
+    assert sent[1].startswith(lines + '\n')  # each line once, and then the path
+
+
+@pytest.mark.parametrize('way_in, events_status, model', [
+    ('_process', 200, None), ('_process', 500, None), ('_overflow', 200, None), ('_overflow', 500, None),
+    ('_overflow', None, None), ('_process', None, None), ('_process', None, True), ('_process', None, False), ('_process', None, 'down'),
+], ids=['events', 'events down', 'overflow', 'overflow, events down', 'overflow, no events', 'ntfy alone', 'the model says yes',
+        'the model says no', 'the model is down'])
+def test_the_title_names_the_always_notify_pattern_that_matched(tmp_path, server, monkeypatch, records, way_in, events_status, model):
+    (job,) = captured(tmp_path, monkeypatch, TRACE + KILL + '\n' + TRACE)
+    events, ntfy = server(status=events_status or 200), server()
+    settings = settings_from(tmp_path, conf(events.url() if events_status else '', ntfy.url('/topic')))
+
+    def call_llm(settings, incident):
+        if model == 'down':
+            raise RuntimeError('no answer')
+        return {'title': 'Model title', 'summary': 'Model summary', 'notify': model}
+
+    monkeypatch.setattr(fw, 'call_llm', call_llm)
+    settings.llm_enabled = model is not None
+    getattr(dispatcher(settings), way_in)(job)
+    if events_status:
+        payload = json.loads(events.requests[0]['body'].decode('utf-8'))
+        assert payload['title'] == 'box: *Killed process*'
+        assert payload['body'].startswith(KILL)
+        assert payload['pattern'] == '*Call Trace*'  # as documented: the pattern that opened the capture
+        assert payload['push'] is payload['always_notify'] is True
+    assert len(ntfy.requests) == (0 if events_status == 200 else 1)
+    for push in ntfy.requests:
+        assert push['headers']['Title'] == 'box: *Killed process*'
+        assert push['body'].decode('utf-8').startswith(KILL)
+
+
+def test_each_part_of_a_flood_the_line_cap_cuts_is_pushed_for_the_kill_it_holds(tmp_path, server, monkeypatch, records):
+    # the model says no to all three parts; the one with no kill in it is not pushed
+    kills = ['kernel: Out of memory: Killed process %d (batch-job)' % pid for pid in (1, 2)]
+    parts = captured(tmp_path, monkeypatch, TRACE + kills[0] + '\n' + TRACE * 7 + kills[1] + '\n' + TRACE * 2, capture_line_count_max=2)
+    assert len(parts) == 3
+    monkeypatch.setattr(fw, 'call_llm', lambda settings, incident: {'title': 'Model title', 'summary': '', 'notify': False})
+    ntfy = server()
+    settings = settings_from(tmp_path, conf(ntfy_url=ntfy.url('/topic')))
+    settings.llm_enabled = True
+    worker = dispatcher(settings)
+    for part in parts:
+        worker._process(part)
+    assert [(push['headers']['Title'], push['body'].decode('utf-8').split('\n')[0]) for push in ntfy.requests] == [
+        ('box: *Killed process*', kill + ' / ' + TRACE.strip()) for kill in kills]
+
+
+def test_a_color_code_in_the_text_a_regex_matched_does_not_reach_the_title_header(tmp_path, server, monkeypatch, records):
+    # Go's HTTP server, which ntfy is built on, answers 400 to a control byte in a header: that push would reach nobody
+    line = 'app: \x1b[31mOut of memory: worker 0 killed\x1b[0m'
+    (job,) = captured(tmp_path, monkeypatch, TRACE + line + '\n', {'regex': {re.compile('(?i)out of memory.*')}})
+    ntfy = server()
+    dispatcher(settings_from(tmp_path, conf(ntfy_url=ntfy.url('/topic'))))._process(job)
+    (push,) = ntfy.requests
+    assert push['headers']['Title'] == 'box: Out of memory: worker 0 killed [0m'
+    assert push['body'].decode('utf-8').startswith(line)
 
 
 def _capture(tmp_path, text, name='cap.log'):
@@ -312,7 +446,7 @@ def test_post_failure_pushes_only_always_notify(tmp_path, server, records):
     assert ntfy.requests == []
     assert any('event post failed: ' in item[1] and '; not pushed (not always_notify)' in item[1] for item in records)
     del records[:]
-    dispatcher(settings)._process(incident(always_notify=True, always_notify_line='HIT now'))
+    dispatcher(settings)._process(incident(alerts=ALERTS))
     assert len(ntfy.requests) == 1
     assert any('event post failed: ' in item[1] and '; pushing to ntfy' in item[1] for item in records)
     assert len(events.requests) == 2
