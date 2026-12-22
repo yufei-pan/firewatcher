@@ -8,7 +8,7 @@ Open work lives here and nowhere else (RULES, "Long work: the progress file"). E
 ## Open work
 
 ### Full gates before a cas-toolbox roll-up pins them
-- **1.82's full gate.** State: not started (2026-12-22, after the push). Where: every Python in CI (main's run for the push), the EL7 VM on 3.11, the Mac, and a real run beside 1.81; its record goes to docs/progress/firewatcher-gates.md. From: cas/CLAUDE.md's Monday roll-up rule.
+- **1.82's full gate.** State: passed 2026-12-22 at first runs, no RERUN or FAILED line; its record is in docs/progress/firewatcher-gates.md. The row closes when a cas-toolbox roll-up pins 1.82. From: cas/CLAUDE.md's Monday roll-up rule.
 
 ### Standing rows
 - **Deferred work** is in `docs/limitations.md` (entries of kind "deferred"); each names when it is revisited. From 1.81 the file holds known limitations only and no deferral.
