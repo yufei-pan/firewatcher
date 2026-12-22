@@ -760,11 +760,11 @@ class PatternMatcher(object):
 
 	def matches(self, line):
 		"""(pattern, label) of each pattern the line matches, in the order above. The label is what is shown: the fnmatch
-		pattern, or the text the regex matched, which can differ on every line."""
+		pattern, or the text the regex matched, which can differ on every line (the regex itself where that is empty)."""
 		for regex in self.regexes:
 			matched = regex.search(line)
 			if matched:
-				yield regex, matched[0]
+				yield regex, matched[0] or regex.pattern
 		for needle, pattern in self.substrings:
 			if needle in line:
 				yield pattern, pattern
@@ -1672,7 +1672,8 @@ def _generated_push(incident):
 
 
 def _http_header(text, limit):
-	flat = _flatten(text).strip()
+	# A Go server, as ntfy is, refuses a request with a control byte in a header, such as a logged color code's in the title.
+	flat = re.sub(r'[\x00-\x1f\x7f]+', ' ', _flatten(text)).strip()
 	if len(flat) > limit:
 		flat = flat[:limit].rstrip()
 	return flat.encode('latin-1', 'replace').decode('latin-1')

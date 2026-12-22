@@ -1,5 +1,6 @@
 import http.server
 import json
+import re
 import socket
 import threading
 import types
@@ -316,6 +317,17 @@ def test_each_part_of_a_flood_the_line_cap_cuts_is_pushed_for_the_kill_it_holds(
         worker._process(part)
     assert [(push['headers']['Title'], push['body'].decode('utf-8').split('\n')[0]) for push in ntfy.requests] == [
         ('box: *Killed process*', kill) for kill in kills]
+
+
+def test_a_color_code_in_the_text_a_regex_matched_does_not_reach_the_title_header(tmp_path, server, monkeypatch, records):
+    # Go's HTTP server, which ntfy is built on, answers 400 to a control byte in a header: that push would reach nobody
+    line = 'app: \x1b[31mOut of memory: worker 0 killed\x1b[0m'
+    (job,) = captured(tmp_path, monkeypatch, TRACE + line + '\n', {'regex': {re.compile('(?i)out of memory.*')}})
+    ntfy = server()
+    dispatcher(settings_from(tmp_path, conf(ntfy_url=ntfy.url('/topic'))))._process(job)
+    (push,) = ntfy.requests
+    assert push['headers']['Title'] == 'box: Out of memory: worker 0 killed [0m'
+    assert push['body'].decode('utf-8').startswith(line)
 
 
 def _capture(tmp_path, text, name='cap.log'):

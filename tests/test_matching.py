@@ -29,6 +29,9 @@ def test_get_matched_pattern_returns_regex_span_or_fnmatch():
     assert fw.get_matched_pattern('host nvme0n1 timeout', patterns) == 'nvme0n1'
     assert fw.get_matched_pattern('kernel panic', {'fnmatch': {'*panic*'}}) == '*panic*'
     assert fw.get_matched_pattern('nope', patterns) is None
+    # one that only looks ahead matches no text: it is named by itself, not by nothing
+    kill = r'^(?=.*Killed process)(?=.*batch-job)'
+    assert fw.get_matched_pattern('Killed process 1 (batch-job)', {'regex': {re.compile(kill)}}) == kill
 
 
 def test_own_log_line_skips_syslog_identifier_not_random_substring():
