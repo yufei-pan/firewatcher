@@ -1661,12 +1661,14 @@ def _journal(priority, message, status=None):
 
 def _generated_push(incident):
 	"""(title, lines) of a push firewatcher words itself: '{hostname}: {pattern}' of the first always_notify pattern the
-	capture holds and the first line of each, else both of the match that opened it."""
+	capture holds and the first line of each, then the line that opened it, else both of the match that opened it."""
 	shown = list(incident.get('alerts', {}).values()) or [(incident.get('pattern', ''), incident.get('matched_line') or '')]
 	title = _flatten('%s: %s' % (incident.get('hostname', ''), shown[0][0]))
 	if len(title) > PROGRAMMATIC_TITLE_MAX:
 		title = title[:PROGRAMMATIC_TITLE_MAX].rstrip()
 	lines = dict.fromkeys(line for _label, line in shown)  # a line that two patterns match is written once
+	if incident.get('matched_line'):
+		lines[incident['matched_line']] = None  # it may be the kill, under no always_notify pattern: last, unless already there
 	share = NTFY_BODY_MAX // len(lines)  # in bytes, so that a long line does not push the others out of the body
 	return title, '\n'.join(_as_utf8(_flatten(line)).encode('utf-8')[:share].decode('utf-8', 'ignore') for line in lines)
 

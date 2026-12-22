@@ -301,8 +301,30 @@ def captured(tmp_path, monkeypatch, lines, always=KILLS, **kw):
     with monkeypatch.context() as patch:
         patch.setattr(fw, '_start_dispatcher', lambda settings: types.SimpleNamespace(submit=jobs.append, close=lambda: None))
         patch.setattr(fw, '_hostname', lambda: 'box')
-        capture(tmp_path, lines, pattern='Call Trace\nOut of memory', always_notify_patterns=always, **kw)
+        capture(tmp_path, lines, pattern='Call Trace\nOut of memory\nI/O error', always_notify_patterns=always, **kw)
     return jobs
+
+
+DISK = 'kernel: blk_update_request: I/O error, dev sdb'
+
+
+@pytest.mark.parametrize('events_status', [200, None], ids=['events', 'ntfy alone'])
+@pytest.mark.parametrize('always, title, lines', [
+    ({'*I/O error*'}, 'box: *I/O error*', DISK + ' / ' + KILL),
+    ({'*I/O error*', '*Killed process*'}, 'box: *Killed process*', KILL + ' / ' + DISK),
+], ids=['the opening line under no always_notify pattern', 'the opening line under one'])
+def test_the_line_that_opened_the_capture_stays_in_the_push(tmp_path, server, monkeypatch, records, events_status, always, title, lines):
+    (job,) = captured(tmp_path, monkeypatch, KILL + '\n' + DISK + '\n', {'fnmatch': always})
+    events, ntfy = server(), server()
+    dispatcher(settings_from(tmp_path, conf(events.url() if events_status else '', ntfy.url('/topic'))))._process(job)
+    if events_status:
+        payload = json.loads(events.requests[0]['body'].decode('utf-8'))
+        sent = (payload['title'], payload['body'])
+    else:
+        (push,) = ntfy.requests
+        sent = (push['headers']['Title'], push['body'].decode('utf-8'))
+    assert sent[0] == title
+    assert sent[1].startswith(lines + '\n')  # each line once, and then the path
 
 
 @pytest.mark.parametrize('way_in, events_status, model', [
@@ -348,7 +370,7 @@ def test_each_part_of_a_flood_the_line_cap_cuts_is_pushed_for_the_kill_it_holds(
     for part in parts:
         worker._process(part)
     assert [(push['headers']['Title'], push['body'].decode('utf-8').split('\n')[0]) for push in ntfy.requests] == [
-        ('box: *Killed process*', kill) for kill in kills]
+        ('box: *Killed process*', kill + ' / ' + TRACE.strip()) for kill in kills]
 
 
 def test_a_color_code_in_the_text_a_regex_matched_does_not_reach_the_title_header(tmp_path, server, monkeypatch, records):

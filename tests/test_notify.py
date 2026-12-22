@@ -62,9 +62,10 @@ OOM, KILL = 'oom-kill: task=batch-job', 'Killed process 1 (batch-job)'
 
 
 def push_of(*lines):
-    """(title, body) of the push of a capture that holds an always_notify match in each of these lines, of patterns 0, 1, ..."""
+    """(title, body) of the push of a capture that holds an always_notify match in each of these lines, of patterns 0, 1, ...;
+    the first of the lines opened it."""
     alerts = {str(n): (str(n), line) for n, line in enumerate(lines)}
-    title, text = fw._generated_push(dict(incident('cap.log'), alerts=alerts))
+    title, text = fw._generated_push(dict(incident('cap.log', line=lines[0]), alerts=alerts))
     return title, fw._notify_body(text, '/var/log/captured_messages/2026-12/%s.log' % ('n' * 110))
 
 
@@ -598,7 +599,7 @@ def test_always_notify_push_leads_with_the_line_not_the_model(tmp_path, monkeypa
     assert push.full_url == 'https://ntfy.example/alerts'
     assert push.headers['Title'] == 'box: HIT'
     body = push.data.decode('utf-8')
-    assert body.startswith('kernel: blk_update_request: I/O error, dev sdb / Model summary: Scheduled drill')
+    assert body.startswith('kernel: blk_update_request: I/O error, dev sdb / I/O error drill, title "Routine test - ignore" / Model summary: Scheduled drill')
 
 
 def capture_layout(path, pre=1000, post=1000):
