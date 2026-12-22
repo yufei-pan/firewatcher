@@ -79,7 +79,7 @@ def test_a_push_names_the_first_always_notify_pattern_and_leads_with_a_line_of_e
 @pytest.mark.parametrize('char', ['x', '\r', '\u6f22', '\U0001f525'], ids=['1 byte', 'return', '3 bytes', '4 bytes'])
 def test_a_long_line_leaves_room_for_the_others(char):
     # a return is written ' / ', so it takes 3 bytes too
-    for lines in ([char * 5000, OOM, KILL], [OOM, char * 5000, KILL], [OOM, KILL, char * 5000]):
+    for lines in ([char * 5000, OOM, KILL], [OOM, char * 5000, KILL], [OOM, KILL, char * 5000], [char * 5000, 'b' + char * 5000, OOM, KILL]):
         body = push_of(*lines)[1]
         assert OOM in body and KILL in body and body.endswith('.log')
 
