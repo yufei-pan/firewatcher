@@ -224,6 +224,38 @@ def test_overflow_wording_follows_events_url(tmp_path, server, records):
     assert len(ntfy.requests) == 1
 
 
+def test_a_full_queue_waits_only_the_overflow_timeout_for_each_service(tmp_path, monkeypatch, records):
+    # the capture thread sends it, so nothing is read from the log while a service does not answer
+    waited = []
+
+    def refuse(*args):
+        waited.append(args[-1])
+        raise RuntimeError('no answer')
+
+    monkeypatch.setattr(fw, 'post_event', refuse)
+    monkeypatch.setattr(fw, 'send_ntfy', refuse)
+    dispatcher(settings_from(tmp_path, conf('http://events.invalid/api', 'http://ntfy.invalid/topic')))._overflow(incident(alerts=ALERTS))
+    assert waited == [fw.OVERFLOW_NOTIFY_TIMEOUT] * 2
+
+
+def test_an_error_on_one_capture_does_not_end_the_worker(tmp_path, server, monkeypatch, records):
+    events = server()
+    excerpt, errors = fw._event_excerpt, [ValueError('unreadable')]
+
+    def fail_once(incident):
+        if errors:
+            raise errors.pop()
+        return excerpt(incident)
+
+    monkeypatch.setattr(fw, '_event_excerpt', fail_once)
+    worker = fw.IncidentDispatcher(settings_from(tmp_path, conf(events.url(), notify=False)))
+    worker.submit(incident(pattern='FIRST'))
+    worker.submit(incident(pattern='SECOND'))
+    worker.close()
+    assert [json.loads(request['body'].decode('utf-8'))['pattern'] for request in events.requests] == ['SECOND']
+    assert any('analysis worker error: unreadable' in item[1] for item in records)
+
+
 def test_events_only_without_ntfy(tmp_path, server, records):
     events = server()
     settings = settings_from(tmp_path, conf(events.url(), notify=False))
