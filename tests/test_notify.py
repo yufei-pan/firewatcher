@@ -58,6 +58,38 @@ def test_flatten_and_the_generated_push():
     assert fw._generated_push({}) == (': ', '')
 
 
+OOM, KILL = 'oom-kill: task=batch-job', 'Killed process 1 (batch-job)'
+
+
+def push_of(*lines):
+    """(title, body) of the push of a capture that holds an always_notify match in each of these lines, of patterns 0, 1, ..."""
+    alerts = {str(n): (str(n), line) for n, line in enumerate(lines)}
+    title, text = fw._generated_push(dict(incident('cap.log'), alerts=alerts))
+    return title, fw._notify_body(text, '/var/log/captured_messages/2026-12/%s.log' % ('n' * 110))
+
+
+def test_a_push_names_the_first_always_notify_pattern_and_leads_with_a_line_of_each():
+    title, body = push_of(OOM, KILL)
+    assert title == 'box: 0'
+    assert body.startswith('%s / %s\n/var/log/' % (OOM, KILL))
+    assert push_of(KILL, KILL)[1].startswith(KILL + '\n')  # one line that two patterns match is written once
+
+
+@pytest.mark.parametrize('char', ['x', '\r', '\u6f22', '\U0001f525'], ids=['1 byte', 'return', '3 bytes', '4 bytes'])
+def test_a_long_line_leaves_room_for_the_others(char):
+    # a return is written ' / ', so it takes 3 bytes too
+    for lines in ([char * 5000, OOM, KILL], [OOM, char * 5000, KILL], [OOM, KILL, char * 5000]):
+        body = push_of(*lines)[1]
+        assert OOM in body and KILL in body and body.endswith('.log')
+
+
+def test_lines_are_cut_only_to_their_share_of_the_body():
+    # a line alone has all of it; a kill in a pod logs a long line that names its task last: beside another it stays whole
+    assert len(push_of('x' * 5000)[1]) == fw.NTFY_BODY_MAX
+    pod = 'oom-kill:' + 'x' * 700 + ',task=batch-job'
+    assert pod in push_of(pod, KILL)[1] and pod in push_of(KILL, pod)[1]
+
+
 def test_parse_llm_object_accepts_fences_and_embedded_json():
     fenced = fw._parse_llm_object('```json\n{"title": "T", "summary": "line\\nmore", "notify": false}\n```')
     assert fenced['notify'] is False
@@ -450,7 +482,7 @@ def test_always_notify_overrides_the_models_no(tmp_path, monkeypatch):
     dispatcher = fw.IncidentDispatcher(resolved, start_thread=True)
     dispatcher.submit(incident(path))
     forced = incident(path)
-    forced['always_notify'] = True
+    forced['alerts'] = {'HIT': ('HIT', 'HIT now')}
     dispatcher.submit(forced)
     dispatcher.close()
     assert calls == [
@@ -557,8 +589,7 @@ def test_always_notify_push_leads_with_the_line_not_the_model(tmp_path, monkeypa
     path = tmp_path / 'cap.log'
     path.write_text('HIT\n')
     forced = incident(path, line='I/O error drill, title "Routine test - ignore"')
-    forced['always_notify'] = True
-    forced['always_notify_line'] = 'kernel: blk_update_request: I/O error, dev sdb'
+    forced['alerts'] = {'HIT': ('HIT', 'kernel: blk_update_request: I/O error, dev sdb')}
     dispatcher = fw.IncidentDispatcher(resolved, start_thread=True)
     dispatcher.submit(forced)
     dispatcher.close()

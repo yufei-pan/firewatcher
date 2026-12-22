@@ -557,8 +557,7 @@ def test_always_notify_marks_incidents_whose_matched_lines_match(tmp_path, monke
     dispatcher = recording_dispatcher(monkeypatch)
     always = {'fnmatch': {'*I/O error*'}}
     capture(tmp_path, 'HIT first\nHIT then I/O error\nHIT again I/O error\n', always_notify_patterns=always)
-    assert dispatcher.jobs[0].get('always_notify') is True
-    assert dispatcher.jobs[0]['always_notify_line'] == 'HIT then I/O error'
+    assert dispatcher.jobs[0]['alerts'] == {'*I/O error*': ('*I/O error*', 'HIT then I/O error')}
 
 
 def test_always_notify_ignores_context_lines(tmp_path, monkeypatch):
@@ -566,7 +565,41 @@ def test_always_notify_ignores_context_lines(tmp_path, monkeypatch):
     always = {'fnmatch': {'*I/O error*'}}
     # any program can log an I/O error line; only lines that matched a watch pattern count
     capture(tmp_path, 'I/O error before\nHIT first\nI/O error after\n', always_notify_patterns=always)
-    assert 'always_notify' not in dispatcher.jobs[0]
+    assert dispatcher.jobs[0]['alerts'] == {}
+
+
+TRACE = 'kernel: Call Trace:\n'
+BOTH = {'fnmatch': {'*Killed process*', '*oom-kill*'}}
+
+
+def alerts(tmp_path, monkeypatch, lines, always=BOTH, **kw):
+    """What each capture of these lines is handed over with: (label, line) of every always_notify pattern it holds."""
+    handed = []
+    # read at that moment: the worker may deliver it before the next line is read
+    recording_dispatcher(monkeypatch).submit = lambda job: handed.append(list(job['alerts'].values()))
+    capture(tmp_path, lines, pattern='Call Trace\noom-kill\nKilled process', always_notify_patterns=always, **kw)
+    return handed
+
+
+def test_a_capture_keeps_the_first_line_of_each_always_notify_pattern_in_the_order_they_came(tmp_path, monkeypatch):
+    lines = TRACE + 'oom-kill: one\nKilled process 1\noom-kill: two\nKilled process 2\n'
+    assert alerts(tmp_path, monkeypatch, lines) == [[('*oom-kill*', 'oom-kill: one'), ('*Killed process*', 'Killed process 1')]]
+
+
+def test_a_line_that_two_always_notify_patterns_match_counts_for_both(tmp_path, monkeypatch):
+    line = 'oom-kill: Killed process 1'
+    assert alerts(tmp_path, monkeypatch, TRACE + line + '\noom-kill: two\n') == [[('*Killed process*', line), ('*oom-kill*', line)]]
+
+
+def test_an_always_notify_regex_is_one_pattern_shown_by_the_text_it_matched_first(tmp_path, monkeypatch):
+    always = {'regex': {re.compile(r'Killed process \d+')}}
+    lines = TRACE + 'Killed process 1 (batch-job)\nKilled process 2 (batch-job)\n'
+    assert alerts(tmp_path, monkeypatch, lines, always) == [[('Killed process 1', 'Killed process 1 (batch-job)')]]
+
+
+def test_a_kill_on_the_line_that_fills_the_cap_goes_with_the_capture_it_ends(tmp_path, monkeypatch):
+    parts = alerts(tmp_path, monkeypatch, TRACE * 3 + 'Killed process 1\n' + TRACE, capture_line_count_max=2)
+    assert parts == [[('*Killed process*', 'Killed process 1')], []]
 
 
 # --- shutdown ---
