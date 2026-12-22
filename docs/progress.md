@@ -7,6 +7,11 @@ Open work lives here and nowhere else (RULES, "Long work: the progress file"). E
 
 ## Open work
 
+### firewatcher 1.82 (started 2026-12-21, from an operator's use of `always_notify`)
+One build on feat/182 (worktree .worktrees/firewatcher-182, from master 13b64ef), then its review and release. The build and its first review are in (2026-12-21): the titles are right; the once-per-incident part goes to fix round 1, as a match read while the first alert is still on its way was lost if that alert then failed, and a second pattern in a marked capture was never named. The delivery thread, which knows what got through, now decides (the main session's design). The branch is merged as one commit (squashed). Both rows: State: building since 2026-12-21 18:16 PST. From: another project that runs firewatcher, for its operator (every real out-of-memory kill on the phone, one push for a burst); the shape is the main session's call.
+- **An `always_notify` alert is titled by the pattern that opened the capture, not by the one that made it an alert.** A kill inside a call-trace capture reads "host: Call Trace". Where: the pattern that marks the capture is kept with it and named by the generated title in every delivery path; the event's `pattern` field stays the opener's.
+- **One incident cut by `capture_line_count_max` alerts once per part.** A flood the cap cuts into several captures alerts once for each part that holds a match. Where: a capture that opens where the line cap cut the one before is the same incident for `always_notify`, until `capture_time` passes with no match or `capture_time_max` is reached; another `always_notify` pattern still alerts. Every part is still posted.
+
 ### Standing rows
 - **Deferred work** is in `docs/limitations.md` (entries of kind "deferred"); each names when it is revisited. From 1.81 the file holds known limitations only and no deferral.
 
