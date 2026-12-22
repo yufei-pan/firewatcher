@@ -2,10 +2,12 @@ import http.server
 import json
 import socket
 import threading
+import types
 
 import pytest
 
 import firewatcher as fw
+from conftest import capture
 
 SECRET = 'SECRETTOKEN-9f3a'
 
@@ -248,6 +250,52 @@ def test_always_notify_and_model_fields(tmp_path, server, monkeypatch, records):
     assert 'model_notify' not in payload and payload['push'] is False
     assert payload['title'] == 'box: HIT'
     assert payload['always_notify'] is False
+
+
+# --- a capture that an always_notify line marked: its title and line, by every way out ---
+
+KILL = 'kernel: Out of memory: Killed process 4242 (batch-job)'
+
+
+def killed(tmp_path, monkeypatch):
+    """The record of a capture that a call trace opened and a kill in it marked, as the capture loop hands it over."""
+    jobs = []
+    with monkeypatch.context() as patch:
+        patch.setattr(fw, '_start_dispatcher', lambda settings: types.SimpleNamespace(submit=jobs.append, close=lambda: None))
+        patch.setattr(fw, '_hostname', lambda: 'box')
+        capture(tmp_path, 'kernel: Call Trace:\n%s\nkernel: Call Trace:\n' % KILL, pattern='Call Trace\nKilled process',
+                always_notify_patterns={'fnmatch': {'*Killed process*'}})
+    return jobs[0]
+
+
+@pytest.mark.parametrize('way_in, events_status, model', [
+    ('_process', 200, None), ('_process', 500, None), ('_overflow', 200, None), ('_overflow', 500, None),
+    ('_overflow', None, None), ('_process', None, None), ('_process', None, True), ('_process', None, False), ('_process', None, 'down'),
+], ids=['events', 'events down', 'overflow', 'overflow, events down', 'overflow, no events', 'ntfy alone', 'the model says yes',
+        'the model says no', 'the model is down'])
+def test_the_title_names_the_pattern_that_marked_the_capture(tmp_path, server, monkeypatch, records, way_in, events_status, model):
+    job = killed(tmp_path, monkeypatch)
+    events, ntfy = server(status=events_status or 200), server()
+    settings = settings_from(tmp_path, conf(events.url() if events_status else '', ntfy.url('/topic')))
+
+    def call_llm(settings, incident):
+        if model == 'down':
+            raise RuntimeError('no answer')
+        return {'title': 'Model title', 'summary': 'Model summary', 'notify': model}
+
+    monkeypatch.setattr(fw, 'call_llm', call_llm)
+    settings.llm_enabled = model is not None
+    getattr(dispatcher(settings), way_in)(job)
+    if events_status:
+        payload = json.loads(events.requests[0]['body'].decode('utf-8'))
+        assert payload['title'] == 'box: *Killed process*'
+        assert payload['body'].startswith(KILL)
+        assert payload['pattern'] == '*Call Trace*'  # as documented: the pattern that opened the capture
+        assert payload['push'] is payload['always_notify'] is True
+    assert len(ntfy.requests) == (0 if events_status == 200 else 1)
+    for push in ntfy.requests:
+        assert push['headers']['Title'] == 'box: *Killed process*'
+        assert push['body'].decode('utf-8').startswith(KILL)
 
 
 def _capture(tmp_path, text, name='cap.log'):

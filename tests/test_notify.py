@@ -48,12 +48,14 @@ def incident(path, pattern='HIT', line='HIT now'):
     return {'path': str(path), 'pattern': pattern, 'matched_line': line, 'hostname': 'box'}
 
 
-def test_flatten_and_programmatic_title():
+def test_flatten_and_the_generated_push():
     assert fw._flatten('a\nb\r\nc') == 'a / b / c'
-    title = fw._programmatic_title('host', 'p' * 300)
-    assert title.startswith('host:')
+    title, line = fw._generated_push(incident('cap.log', pattern='p\n' * 300))
+    assert title.startswith('box: p / p')
     assert len(title) <= fw.PROGRAMMATIC_TITLE_MAX
     assert '\n' not in title
+    assert line == 'HIT now'
+    assert fw._generated_push({}) == (': ', '')
 
 
 def test_parse_llm_object_accepts_fences_and_embedded_json():

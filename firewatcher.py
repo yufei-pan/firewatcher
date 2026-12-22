@@ -1653,11 +1653,13 @@ def _journal(priority, message, status=None):
 	print(_flatten('%s %s' % (SELF_MARKER, shown)))
 
 
-def _programmatic_title(hostname, pattern):
-	title = _flatten('%s: %s' % (hostname, pattern))
+def _generated_push(incident):
+	"""(title, line) of a push firewatcher words itself: '{hostname}: {pattern}' and the line, of the always_notify match
+	that marked the capture, else of the match that opened it."""
+	title = _flatten('%s: %s' % (incident.get('hostname', ''), incident.get('always_notify_pattern') or incident.get('pattern', '')))
 	if len(title) > PROGRAMMATIC_TITLE_MAX:
 		title = title[:PROGRAMMATIC_TITLE_MAX].rstrip()
-	return title
+	return title, incident.get('always_notify_line') or incident.get('matched_line') or ''
 
 
 def _http_header(text, limit):
@@ -2022,21 +2024,20 @@ class IncidentDispatcher(object):
 			self._deliver_unjudged(incident, OVERFLOW_NOTIFY_TIMEOUT)
 			return
 		_journal(syslog.LOG_WARNING, 'analysis skipped, queue full')
-		self._deliver(incident, True, _programmatic_title(incident.get('hostname', ''), incident.get('pattern', '')), incident.get('matched_line') or '', OVERFLOW_NOTIFY_TIMEOUT)
+		title, line = _generated_push(incident)
+		self._deliver(incident, True, title, line, OVERFLOW_NOTIFY_TIMEOUT)
 
 	def _deliver_unjudged(self, incident, timeout):
 		"""events_url is set: the receiver judges. Only an always_notify capture counts as worth a push here."""
-		body_source = incident.get('always_notify_line') or incident.get('matched_line') or ''
-		title = _programmatic_title(incident.get('hostname', ''), incident.get('pattern', ''))
-		self._deliver(incident, bool(incident.get('always_notify')), title, body_source, timeout)
+		title, line = _generated_push(incident)
+		self._deliver(incident, bool(incident.get('always_notify')), title, line, timeout)
 
 	def _process(self, incident):
 		if self.settings.events_url:
 			self._deliver_unjudged(incident, self.settings.ntfy_timeout)
 			return
 		should_push = True
-		title = _programmatic_title(incident.get('hostname', ''), incident.get('pattern', ''))
-		body_source = incident.get('matched_line') or ''
+		title, body_source = _generated_push(incident)
 		# No path: the capture could not be written anywhere, so there is nothing for the model to read.
 		if self.settings.llm_enabled and incident.get('path'):
 			try:
@@ -2052,8 +2053,8 @@ class IncidentDispatcher(object):
 				)
 				should_push = result['notify'] or forced
 				if incident.get('always_notify'):
-					# Log text can steer the model's title and summary too, so the push leads with the line that matched.
-					body_source = incident.get('always_notify_line') or body_source
+					# Log text can steer the model's title and summary too, so the push keeps the generated title and leads
+					# with the line that matched.
 					if result['summary']:
 						body_source += '\nModel summary: ' + result['summary']
 				else:
@@ -2799,9 +2800,12 @@ def capture_messages(command_to_run, patterns, capture_time=300, output_folder=D
 							if capture.writing:
 								_add_to_ranges(written['ranges'], processed_line_counter)
 								written['last_time'] = read_time
-						if always_matcher is not None and 'always_notify' not in incident and always_matcher.first_match(line) is not None:
-							incident['always_notify'] = True
-							incident['always_notify_line'] = line.strip()
+						if always_matcher is not None and 'always_notify' not in incident:
+							always_pattern = always_matcher.first_match(line)
+							if always_pattern is not None:
+								incident['always_notify'] = True
+								incident['always_notify_pattern'] = always_pattern
+								incident['always_notify_line'] = line.strip()
 						capture.commit()
 						if opened and journal_position is not None:
 							# Now that the capture holds the match, a crash repeats this capture after the restart rather than losing it.
