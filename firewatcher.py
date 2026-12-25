@@ -111,6 +111,10 @@ _EXPORT_FIELD_MAX = 4 * MAX_LINE_CHARS
 DEFAULT_UNIT_NAME = 'firewatcher'
 SYSTEMD_RUNTIME_DIR = '/run/systemd/system'
 SYSTEMD_UNIT_DIR = '/etc/systemd/system'
+# What an install waits after a start, in seconds, before it asks whether the service still runs. systemctl answers as soon as the
+# process is made, whatever becomes of it, and the unit's RestartSec=5 keeps one that ended from running again for longer than this
+# (measured on systemd 239, 2026-12-25).
+START_LOOK = 3
 SLUG_MAX_LEN = 80
 # The identifier firewatcher's lines carry: its own journal stream is opened under it (_tag_own_output), openlog() sets it,
 # and the unit --install-service writes sets it (SyslogIdentifier=); 'firewatcher.py' is the tag of a unit that starts the
@@ -3345,6 +3349,26 @@ def _names_only_config(unit):
 	return len(starts) == 1 and _CONFIG_ONLY_EXEC_START.match(starts[0]) is not None
 
 
+def _lines_lost(old, new):
+	"""What a unit file's bytes set that its successor's text does not, a line each: a setting of which the successor lacks a word, and
+	the --config path where it is another one. No more of an ExecStart is said, nor the value of a variable: either can be a secret.
+	RequiresMountsFor=, which installs up to 1.83 wrote, is not named: nobody should put it back (render_unit_file)."""
+	kept = {}
+	for line in new.splitlines():
+		key, _equals, value = line.partition('=')
+		kept.setdefault(key, set()).update(value.split())
+	lost = []
+	for line in old.decode('utf-8', 'replace').splitlines():
+		key, equals, value = line.strip().partition('=')
+		if key == 'ExecStart':
+			config = re.search(' --config %s' % _UNIT_WORD, line)
+			if config and config.group() not in new:
+				lost.append(config.group().strip())
+		elif equals and not key.startswith(('#', ';', 'RequiresMountsFor')) and not kept.get(key, set()) >= set(value.split()):
+			lost.append(key + '=...' if key == 'Environment' or key.startswith('Exec') else line.strip())
+	return lost
+
+
 def render_unit_file(args, command=None):
 	"""Render a systemd unit. Does not require systemd to be present. Its ExecStart runs command (resolve_command's words)
 	and then names only the config file, which holds every setting (any local user can read a unit, and the config is
@@ -3639,6 +3663,11 @@ def install_service(args, systemd_available=None, unit_dir=None, systemctl=None,
 		return 1
 	if wrote:
 		print(f"Wrote {unit_path}")
+		lost = _lines_lost(old_unit or b'', unit_text)
+		for line in lost:
+			print(f"The unit it replaces had {line}, and this one has not", file=sys.stderr)
+		if any(not line.startswith('--config ') for line in lost):
+			print(f"To keep a line of your own across installs, put it into a drop-in: systemctl edit -- {name}", file=sys.stderr)
 	place = _place_others_can_change(command)
 	if place:
 		print(f"Warning: the service runs {' '.join(command)} as root at every start, and accounts other than root can change {place}: "
@@ -3682,11 +3711,11 @@ def install_service(args, systemd_available=None, unit_dir=None, systemctl=None,
 		if existed:
 			print(f"A running {unit_name} keeps its old settings until it restarts: systemctl restart -- {name}")
 		return 0
-	was_active = existed and step('is-active', '--quiet', '--', unit_name) == 0
+	was_active = step('is-active', '--quiet', '--', unit_name) == 0
 	# '--': a name starting with '-' is a name, not an option.
 	status = step('enable', '--now', '--', unit_name)
 	if status:
-		# a start that fails for a unit that runs (a mount the new unit needs that cannot be made) leaves its process alone
+		# a start that fails for a unit that runs leaves its process alone
 		state = f"{unit_name} still runs with the settings it started with" if was_active else f"{unit_name} is not started"
 		files, back, _loaded = put_back()
 		# systemctl enable --now would run the unit that is there: the new one only where it was not put back
@@ -3694,38 +3723,51 @@ def install_service(args, systemd_available=None, unit_dir=None, systemctl=None,
 			  f"the same command again" + ('' if back else f", or: systemctl enable --now -- {name}"
 			  + (f" && systemctl restart -- {name}" if was_active else '')), file=sys.stderr)
 		return status
+
+	def ended():
+		"""0 when the service still runs START_LOOK seconds after a start, else is-active's exit status."""
+		time.sleep(START_LOOK)
+		return step('is-active', '--quiet', '--', unit_name)
+
+	why = f"journalctl -u {name} says why"
 	if not was_active:
+		status = ended()
+		if status:
+			print(f"{unit_name} is enabled, and ended right after its start ({why}): {written}. When what stopped it is fixed, run the "
+				  f"same command again", file=sys.stderr)
+			return status
 		print(f"Enabled and started {unit_name}")
 		return 0
 	# enable --now starts a unit that is stopped and leaves a running one alone, with the command line and settings it
 	# started with: the topic of a 1.73 unit stays in its process list until it restarts
 	status = step('restart', '--', unit_name)
-	if not status:
-		print(f"Enabled and restarted {unit_name}, which was running")
-		return 0
 	# a restart is a stop and a start: the service this run found running is stopped now, and a start may still work
-	start = step('start', '--', unit_name)
+	start = (step('start', '--', unit_name) if status else 0) or ended()
 	if start:
+		what = f"systemctl restart failed (exit {status})" if status else f"{unit_name} ended right after its restart ({why})"
 		files, back, loaded = put_back()
 		if loaded:
 			# the unit it ran with before this run
-			again = step('start', '--', unit_name)
+			again = step('start', '--', unit_name) or ended()
 			if not again:
-				print(f"systemctl restart failed (exit {status}), and so did systemctl start (exit {start}): {files}, and "
+				print(what + (f", and so did systemctl start (exit {start})" if status else '') + f": {files}, and "
 					  f"{unit_name} is started again with it. When what stopped it is fixed, run the same command again",
 					  file=sys.stderr)
-				return status
+				return status or 1
 			start = f"{start}, then {again} with the old unit"
 		# reset-failed first: systemd refuses a start for a few seconds after too many (its start limit); a daemon-reload
 		# before it where the old unit is back but not loaded, as systemd starts the unit it has loaded
 		reload = 'systemctl daemon-reload, then ' if back and not loaded else ''
-		rerun = '; when what stopped it is fixed, run the same command again' if back else ''
-		print(f"systemctl restart failed (exit {status}), and {unit_name} is stopped (systemctl start exited {start}): "
+		rerun = '; when what stopped it is fixed, run the same command again' if back or not status else ''
+		print(what + (f", and {unit_name} is stopped (systemctl start exited {start})" if status else '') + f": "
 			  f"{files}; start it with: {reload}systemctl reset-failed -- {name}, then systemctl start -- {name}{rerun}",
 			  file=sys.stderr)
-		return status
-	print(f"systemctl restart failed (exit {status}); started {unit_name} again with systemctl start, with the new "
-		  f"settings", file=sys.stderr)
+		return status or 1
+	if status:
+		print(f"systemctl restart failed (exit {status}); started {unit_name} again with systemctl start, with the new "
+			  f"settings", file=sys.stderr)
+	else:
+		print(f"Enabled and restarted {unit_name}, which was running")
 	return 0
 
 

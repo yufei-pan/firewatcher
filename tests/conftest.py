@@ -84,6 +84,8 @@ def isolated_firewatcher_config(tmp_path, monkeypatch):
     monkeypatch.setattr(fw, '_place_others_can_change', lambda command: None)
     # an install that leaves its unit_dir out writes here, not into /etc/systemd/system
     monkeypatch.setattr(fw, 'SYSTEMD_UNIT_DIR', str(tmp_path / 'system'))
+    # the doubles of systemctl know at once whether the service stays up
+    monkeypatch.setattr(fw, 'START_LOOK', 0)
     monkeypatch.delenv(fw.LLM_API_KEY_ENV, raising=False)
     monkeypatch.delenv(fw.NTFY_TOKEN_ENV, raising=False)
     monkeypatch.delenv(fw.EVENTS_TOKEN_ENV, raising=False)
