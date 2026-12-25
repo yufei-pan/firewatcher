@@ -8,6 +8,7 @@ import urllib.request
 import pytest
 
 import firewatcher as fw
+from conftest import capture
 
 
 class Body:
@@ -703,6 +704,16 @@ def test_capture_records_excerpt_marks_for_the_llm(tmp_path, monkeypatch):
     for expected in ('Matched pattern: *HIT*', 'pre-0499', '-> HIT now', 'post-0000', 'post-0499', 'End of capture'):
         assert expected in excerpt
     assert 'pre-0000' not in excerpt
+
+
+def test_a_long_matched_line_does_not_pass_max_bytes_beside_the_excerpt(tmp_path, monkeypatch):
+    sent = []
+    silence_syslog(monkeypatch)
+    monkeypatch.setattr(fw, '_open_url', lambda req, timeout=None: sent.append(req.data) or chat('{"title": "T", "summary": "s", "notify": false}'))
+    resolved = settings_from(tmp_path, '[llm]\nenabled = true\nbase_url = http://llm.example/v1\nmodel = m\nmax_bytes = 6000\n')
+    capture(tmp_path, 'HIT ' + 'x' * 200000 + '\n', notify_settings=resolved)
+    # the line as far as the body of a push takes it, beside the prompt and an excerpt of max_bytes
+    assert len(sent[0]) < 6000 + fw.NTFY_BODY_MAX + len(fw.LLM_SYSTEM_PROMPT) + 2000
 
 
 def test_excerpt_marks_from_a_moved_capture_are_not_used(tmp_path, monkeypatch):

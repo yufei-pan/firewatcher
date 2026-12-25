@@ -1238,6 +1238,14 @@ def test_overlong_lines_are_read_in_pieces(tmp_path, monkeypatch):
     assert 'after' in text
 
 
+def test_the_echo_of_a_match_fits_one_journal_entry_and_the_capture_holds_the_line_whole(tmp_path, capsys):
+    line = 'HIT ' + '\U0001f525' * 3000 + ' end'
+    out = capture(tmp_path, (line + '\n').encode('utf-8'))
+    shown = [row for row in capsys.readouterr().out.splitlines() if row.startswith('  Matched line:')]
+    assert shown == ['  Matched line:    ' + line[:500]] and len(shown[0].encode('utf-8')) < 2048
+    assert incident_logs(out)[0].read_text(encoding='utf-8').count(line) == 2
+
+
 def test_a_piece_of_a_long_line_never_stands_as_a_line_of_its_own(tmp_path, monkeypatch):
     monkeypatch.setattr(fw, 'MAX_LINE_CHARS', 16)
     # pieces of 16 characters: a marked one and the plain one after it; a line of 16 and its newline; the last line, which

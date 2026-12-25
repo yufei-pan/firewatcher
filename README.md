@@ -236,7 +236,7 @@ The receiver judges. With `events_url` set, firewatcher's own LLM analysis is of
 | `source` | always `firewatcher` |
 | `version` | the firewatcher version |
 | `host` | the host name |
-| `pattern` | the pattern that opened the capture; for a `.regex` pattern, the text it matched |
+| `pattern` | the pattern that opened the capture; for a `.regex` pattern, the text it matched, its first 200 characters |
 | `title`, `body` | what a fallback ntfy push would carry: the generated title `{hostname}: {pattern}`, and the line that matched followed by the capture path. Where `always_notify` patterns matched, the title names the first of them and the body holds the first line that matched each, then the line that opened the capture if it is none of those, joined with ` / ` (several lines share the body's 4096 bytes); else both are of the match that opened the capture; a `.regex` pattern is shown in the title by the text it matched |
 | `push` | whether firewatcher itself counts the capture as worth an alert: the same as `always_notify` |
 | `always_notify` | an `always_notify` pattern matched |

@@ -160,6 +160,9 @@ OVERFLOW_NOTIFY_TIMEOUT = 5
 PROGRAMMATIC_TITLE_MAX = 120
 NTFY_TITLE_MAX = 200
 NTFY_BODY_MAX = 4096
+# The characters of a matched line that are printed when a capture opens; the capture holds it whole. At 4 bytes each they fit in
+# one journal entry on every systemd (LineMax=: 48 KiB; 2,048 bytes on 219), so journald never makes a second one of the rest.
+LINE_SHOWN_MAX = 500
 EXCERPT_HEAD_BYTES = 2048
 # The excerpt sent with an event, measured JSON-encoded, so the whole event stays under housekeepd's 64 KiB body limit.
 EVENT_EXCERPT_JSON_MAX = 16384
@@ -777,11 +780,12 @@ class PatternMatcher(object):
 
 	def matches(self, line):
 		"""(pattern, label) of each pattern the line matches, in the order above. The label is what is shown: the fnmatch
-		pattern, or the text the regex matched, which can differ on every line (the regex itself where that is empty)."""
+		pattern, or the text the regex matched, which can differ on every line (the regex itself where that is empty), as much
+		of it as the longest title shows: an event, a title, a header and journal.log all carry it."""
 		for regex in self.regexes:
 			matched = regex.search(line)
 			if matched:
-				yield regex, matched[0] or regex.pattern
+				yield regex, (matched[0] or regex.pattern)[:NTFY_TITLE_MAX]
 		for needle, pattern in self.substrings:
 			if needle in line:
 				yield pattern, pattern
@@ -2764,11 +2768,13 @@ def capture_messages(command_to_run, patterns, capture_time=300, output_folder=D
 						matched_pattern = matcher.find(line)
 					if matched_pattern is not None:
 						opened = capture is None
+						# what an alert and the model are given of the line, which the capture holds whole: as much as the body of a push takes
+						shown = line.strip()[:NTFY_BODY_MAX]
 						if opened:
 							# Before the capture exists, so an exception in between cannot hand over the previous incident.
 							incident = {
 								'pattern': matched_pattern,
-								'matched_line': line.strip(),
+								'matched_line': shown,
 								'hostname': _hostname(),
 								'alerts': {},  # always_notify pattern: (label, line), its first match in this capture
 							}
@@ -2783,7 +2789,7 @@ def capture_messages(command_to_run, patterns, capture_time=300, output_folder=D
 							capture.write(f"{bcolors.warning}Matched pattern: {bcolors.critical}{matched_pattern}{bcolors.ENDC}\n")
 							print(f"  Matched pattern: {matched_pattern}")
 							capture.write(f"{bcolors.warning}Matched line:    {line}{bcolors.ENDC}" + ('' if line.endswith('\n') else '\n'))
-							print(f"  Matched line:    {line.strip()}")
+							print(f"  Matched line:    {shown[:LINE_SHOWN_MAX]}")
 							capture.write(f"{bcolors.warning}Captured at:     {datetime.datetime.now().isoformat()}{bcolors.ENDC}\n")
 							print(f"  Captured at:     {datetime.datetime.now().isoformat()}")
 							capture.write(bcolors.warning + '-'*80 +bcolors.ENDC + '\n')
@@ -2839,7 +2845,7 @@ def capture_messages(command_to_run, patterns, capture_time=300, output_folder=D
 								written['last_time'] = read_time
 						if always_matcher is not None:
 							for pattern, label in always_matcher.matches(line):
-								incident['alerts'].setdefault(pattern, (label, line.strip()))
+								incident['alerts'].setdefault(pattern, (label, shown))
 						capture.commit()
 						if opened and journal_position is not None:
 							# Now that the capture holds the match, a crash repeats this capture after the restart rather than losing it.

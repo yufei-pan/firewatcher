@@ -439,6 +439,24 @@ def test_excerpt_with_control_chars_stays_under_budget(tmp_path, server, records
     assert len(events.requests[0]['body']) < 64 * 1024
 
 
+@pytest.mark.parametrize('char', ['x', '\x01', '\u6f22', '\U0001f525'], ids=['1 byte', 'control', '3 bytes', '4 bytes'])
+@pytest.mark.parametrize('always', [False, True], ids=['', 'always_notify'])
+def test_an_event_stays_under_64k_whatever_the_line_that_matched_holds(tmp_path, server, monkeypatch, records, char, always):
+    jobs = []
+    monkeypatch.setattr(fw, '_start_dispatcher', lambda settings: types.SimpleNamespace(submit=jobs.append, close=lambda: None))
+    patterns = {'regex': {re.compile('disk .*fail')}} if always else None
+    out = capture(tmp_path, 'disk ' + char * 60000 + ' fail\n', pattern='disk .*fail', regex=True, always_notify_patterns=patterns)
+    events = server()
+    dispatcher(settings_from(tmp_path, conf(events.url(), notify=False)))._process(jobs[0])
+    (request,) = events.requests
+    assert len(request['body']) < 64 * 1024
+    payload = json.loads(request['body'].decode('utf-8'))
+    # the text a .regex pattern matched is shown as far as the longest title goes; the capture holds the line whole
+    assert payload['pattern'].startswith('disk ') and len(payload['pattern']) == fw.NTFY_TITLE_MAX
+    assert len((out / 'journal.log').read_text(encoding='utf-8')) < 1000
+    assert ' fail\n' in open(payload['path'], encoding='utf-8').read()
+
+
 def test_post_failure_pushes_only_always_notify(tmp_path, server, records):
     events, ntfy = server(status=500), server()
     settings = settings_from(tmp_path, conf(events.url(), ntfy.url('/topic')))
