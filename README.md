@@ -95,7 +95,14 @@ sudo firewatcher --uninstall-service
 
 `systemctl reload firewatcher` reloads the pattern files without a restart; see SIGHUP above.
 
-Capture files follow the process umask. A systemd service defaults to `UMask=0022`, so captures are readable by every local user, while the journal they copy from is normally readable only by root and the `adm`/`systemd-journal` groups. On a host with untrusted local users, add `UMask=0027` to the unit, for example with `systemctl edit firewatcher`.
+Captures, their month folders, `journal.log` and the archives are for the user firewatcher runs as and for the folder's group; other users get no access, whatever the umask, as the journal they copy from is not for them either. The group gets what the umask gives it (read, under systemd's default). To let a group read them, here `adm`, give it the folder and the setgid bit, which passes the group on to whatever is made there:
+
+```bash
+sudo chgrp -R adm /var/log/captured_messages
+sudo find /var/log/captured_messages -type d -exec chmod g+s {} +
+```
+
+What 1.82 and earlier made is open to every local user until the folders are closed: `sudo chmod o-rwx /var/log/captured_messages /var/lib/firewatcher/captured_messages`. firewatcher changes no folder that is there, as it may be open on purpose; it says at start, and at an install, when one is.
 
 If systemd is not available, `--install-service` and `--uninstall-service` print a warning and exit. `--print-unit` still works so you can copy the unit elsewhere. It writes nothing: the settings given to it go into the config only at an install, as it says on stderr.
 

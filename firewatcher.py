@@ -261,6 +261,21 @@ def _freed_by_delete(st):
 	# A file with other hard links frees nothing when this name goes.
 	return st.st_blocks * 512 if stat.S_ISDIR(st.st_mode) or st.st_nlink == 1 else 0
 
+def _open_folder_warning(folder):
+	"""The line for an output folder in which other users can read what firewatcher made there, else None: 1.82 and earlier left that
+	to the umask. It may be meant (a share that everybody reads), so the line says what closes it and nothing is changed."""
+	try:
+		if not os.stat(folder).st_mode & stat.S_IXOTH:
+			return None
+		readable = [name for name in os.listdir(folder) if (name == 'journal.log' or _month_of(name))
+					and os.lstat(os.path.join(folder, name)).st_mode & stat.S_IROTH]
+	except OSError:
+		return None
+	if not readable:
+		return None
+	names = min(readable) + (' and %d more' % (len(readable) - 1) if len(readable) > 1 else '')
+	return f"Warning: every local user can read {names} in {folder} (made by 1.82 or earlier); to close them: chmod o-rwx {shlex.quote(folder)}"
+
 class Log_Compressor:
 	def __init__(self, logsDir, compressAfterMonths, deleteLogAfterMonths, background=False, guard=None):
 		self.logsDir = logsDir
@@ -390,6 +405,9 @@ class Log_Compressor:
 		# stat, not lstat: the folder may be a link, and the months are on what it points to.
 		device = os.stat(self.logsDir).st_dev
 		pathsList = os.listdir(self.logsDir)
+		warning = _open_folder_warning(self.logsDir)
+		if warning:
+			print(warning)
 		# First, so the space they took counts for this run's compressions.
 		self.removeStalePartials(pathsList)
 		pathToDelete = []
@@ -3370,11 +3388,14 @@ def install_service(args, systemd_available=None, unit_dir=None, systemctl=None,
 		if stops(problem + ', so it is not installed', 'Warning: ' + problem + ' until the files are there'):
 			return 2
 	try:
-		os.makedirs(resolved.output_folder, exist_ok=True)
+		os.makedirs(resolved.output_folder, mode=0o750, exist_ok=True)  # as the service makes it: not for other users
 	except OSError as exc:
 		# a capture makes it too, and goes on in the fallback folder where it cannot: no reason to stop the install
 		print(f"Warning: cannot make the output folder {resolved.output_folder}: {exc.strerror or exc}; each capture tries "
 			  f"again", file=sys.stderr)
+	warning = _open_folder_warning(resolved.output_folder)
+	if warning:
+		print(warning, file=sys.stderr)
 	# Each file is written whole (a new config by an exclusive create, the others by a rename) and is valid by itself (the
 	# config was read back, the unit's command line holds no setting), and the same command, run again, writes the same two
 	# files and runs the same steps: so a step that fails leaves what is written, and its line says what is there and what to
@@ -4358,12 +4379,17 @@ def main(argv=None):
 	previous_sighup = None
 	if not _isatty(sys.stdin):
 		previous_sighup = signal.signal(signal.SIGHUP, _request_reload)
+	# A capture holds lines of the journal, which is for root and its groups: nothing a watch makes (captures, their folders,
+	# journal.log, archives) is for other users, whatever the umask. A group gets what the umask gives it.
+	kept_umask = os.umask(0o077)
+	os.umask(kept_umask | 0o007)
 	try:
 		# A stop from the first line printed on is acted on at the next wait for the log.
 		with _stops_wake_reads():
 			print(f"Starting firewatcher v{version}")
 			return _watch(resolved)
 	finally:
+		os.umask(kept_umask)
 		if previous_sighup is not None:
 			signal.signal(signal.SIGHUP, previous_sighup)
 
