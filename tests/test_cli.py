@@ -138,10 +138,17 @@ def test_a_typed_filter_only_asks_the_model_still_and_pushes_nothing(tmp_path, m
 
 
 @pytest.mark.parametrize('typed', [True, False], ids=['typed', 'in the config'])
-def test_a_typed_filter_only_has_no_free_space_floor(tmp_path, monkeypatch, typed):
+def test_a_typed_filter_only_stops_at_the_free_space_floor_and_deletes_nothing_for_it(tmp_path, monkeypatch, typed):
     told_and_asked(monkeypatch)
-    monkeypatch.setattr(fw, '_free_space', lambda path: (0, 10 ** 12))  # disks with nothing above the floor
-    assert bool(list(run_over(tmp_path, '', typed).rglob('hit_*.log'))) == typed
+    out = tmp_path / 'out'
+    old_month(out, '2001-01')
+    then = time.time() - 2 * 86400
+    (out / '2001-01' / 'big.log').write_bytes(os.urandom(1 << 20))  # more than the room that is missing
+    for path in (out / '2001-01' / 'big.log', out / '2001-01'):
+        os.utime(str(path), (then, then))
+    monkeypatch.setattr(fw, '_free_space', lambda path: (0, 10 ** 6))  # disks that stay full whatever goes
+    assert not list(run_over(tmp_path, '', typed).rglob('hit_*.log'))
+    assert (out / '2001-01').is_dir() == typed
 
 
 @pytest.mark.parametrize('umask, folders, files', [(0o022, 0o750, 0o640), (0o002, 0o770, 0o660), (0o077, 0o700, 0o600)])

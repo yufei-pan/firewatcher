@@ -1303,7 +1303,7 @@ def resolve_settings(args, environ=None, watching=False):
 		# A typed --filter-only tries patterns out on what is there: it captures and prints. The telling and the folder's upkeep are the
 		# service's, and filter_only in the config does all of it. Where events_url is set the model was off, and stays off.
 		settings.llm_enabled = settings.llm_enabled and not settings.events_url
-		settings.notify_enabled, settings.events_url, settings.clean_up, settings.min_free_percent = False, '', False, 0
+		settings.notify_enabled, settings.events_url, settings.clean_up = False, '', False
 	return settings
 
 
