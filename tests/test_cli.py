@@ -147,7 +147,8 @@ def test_a_typed_filter_only_stops_at_the_free_space_floor_and_deletes_nothing_f
     for path in (out / '2001-01' / 'big.log', out / '2001-01'):
         os.utime(str(path), (then, then))
     monkeypatch.setattr(fw, '_free_space', lambda path: (0, 10 ** 6))  # disks that stay full whatever goes
-    assert not list(run_over(tmp_path, '', typed).rglob('hit_*.log'))
+    # without the compressor, which may have the month in hand just when the capture asks for room
+    assert not list(run_over(tmp_path, '[watch]\ncompress_after_months = 0\n', typed).rglob('hit_*.log'))
     assert (out / '2001-01').is_dir() == typed
 
 

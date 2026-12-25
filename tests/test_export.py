@@ -260,9 +260,9 @@ def test_saw_saves_the_cursor_and_stored_second(tmp_path):
     path = tmp_path / 'journal.position'
     position = fw.JournalPosition(str(path), now=T)
     position.saw(cursor(1), T + 1, 100.0)
-    assert not path.exists()  # saved when the next line comes, so a save covers only handled lines
     position.saw(cursor(1), T + 1, 100.5)  # a later line of the same entry
-    assert json.loads(path.read_text()) == {'cursor': cursor(1), 'time': T + 1, 'exe': None}
+    assert not path.exists()  # saved when the next entry comes, so a save covers only those whose every line was handled
     position.saw(cursor(2), T + 2, 100.6)
+    assert json.loads(path.read_text()) == {'cursor': cursor(1), 'time': T + 1, 'exe': None}
     position.save()
     assert json.loads(path.read_text()) == {'cursor': cursor(2), 'time': T + 2, 'exe': None}

@@ -329,6 +329,15 @@ def test_a_color_code_in_the_text_a_regex_matched_does_not_reach_the_title_heade
     assert push['body'].decode('utf-8').startswith('app: Out of memory: worker 0 killed / kernel: Call Trace:')
 
 
+@pytest.mark.parametrize('title', ['Disk errors on sda \u2014 drive failing', 'caf\u00e9', '\u78c1\u76d8 \U0001f525'])
+def test_a_title_reaches_ntfy_as_utf8(tmp_path, server, records, title):
+    # a model's dash or quote, or a line in another script; it went out as Latin-1, with a ? for the rest
+    ntfy = server()
+    tell(settings_from(tmp_path, conf(ntfy_url=ntfy.url('/topic'))), alerts=[dict(kill_alert(), title=title)])
+    (push,) = ntfy.requests
+    assert push['headers']['Title'].encode('latin-1').decode('utf-8') == title  # (http.server reads a header as Latin-1)
+
+
 def _capture(tmp_path, text, name='cap.log'):
     path = tmp_path / name
     path.write_bytes(text.encode('utf-8') if isinstance(text, str) else text)

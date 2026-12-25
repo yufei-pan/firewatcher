@@ -292,6 +292,7 @@ def loaded_as(tmp_path, monkeypatch, argv, script='firewatcher.py'):
     loader = importlib.machinery.SourceFileLoader('firewatcher_copy', path)
     module = importlib.util.module_from_spec(importlib.util.spec_from_file_location('firewatcher_copy', path, loader=loader))
     loader.exec_module(module)
+    module._uptime = fw._uptime  # conftest's, not the machine's, which may have been booted a minute ago, as every hosted CI runner is
     return module
 
 

@@ -77,7 +77,8 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   the receiver is down was judged acceptable.
 - Revisit when: the delay matters in practice (a burst of alerts while the receiver is down).
 - Approved: 2026-11-01, the user chose "Known limitation". (In 1.83 an alert also waited behind other captures, by chief's decision
-  C1351, 2026-12-25; from 1.84 a line of `always_notify` waits behind none.) The sentence on a finished capture that is not
+  C1351, 2026-12-25, not the user's words, whose undo is in docs/progress/questions-decided.md; from 1.84 a line of `always_notify`
+  waits behind none.) The sentence on a finished capture that is not
   posted again: chief's decision C1373, 2026-12-25, not the user's words.
 
 ### A URL whose password starts with digits and a `/` shows those digits as the port
@@ -191,8 +192,10 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 ### A line of `always_notify` can reach you six minutes late, and past a number only as a number
 - Kind: known limitation
 - What the operator sees: once the four pushes have gone, or after a push of such a line failed, the next goes 6 minutes
-  later, however brief the fault. Of a flood of one kind (the same pattern from the same user) a push names 16 lines, and
-  32 in all; the rest is a number; they are in the capture files and the journal.
+  later, however brief the fault. Once 16 alerts wait, whatever they are, a further one of a kind that is among them (the
+  same pattern from the same user) is only counted; the first of another kind finds a place up to 24, or up to 32 where
+  it is a line of `always_notify` from the kernel or root. A push names 32 lines. The rest is a number; they are in the
+  capture files and the journal.
 - Why: the limit stays under ntfy.sh's 250 a day, and a flood cannot buy a way past it (the user, 2026-12-25: "A limit,
   the rest merged").
 - Revisit when: an operator needs a late or counted line sooner.

@@ -1043,7 +1043,7 @@ _CONFIG = (
 	('watch', 'tail_lines', 'tail_lines', 'str', 'Initial lines to read; +N starts at line N when reading a file.'),
 	('watch', 'filter_only', 'filter_only', 'bool',
 	 'Process existing logs only instead of following new messages: of the journal, its last tail_lines lines\n'
-	 '(a typed --filter-only reads all of it, and only captures and prints).'),
+	 '(a typed --filter-only reads all of it: it pushes, posts and cleans up nothing, but asks a model that is on).'),
 	('watch', 'compress_after_months', 'compress_after_months', 'int',
 	 'Compress a month\'s captures this many whole months after it ended; 0 disables.'),
 	('watch', 'delete_after_months', 'delete_after_months', 'int',
@@ -1144,7 +1144,7 @@ def _config_name(text):
 
 def _config_oddities(text, path):
 	"""A line for each place in a config file that does not do what it looks like: a key that is no setting, and a path or a text that
-	took in the indented line after it. Each names the key, never the value, which can be a secret."""
+	took in the indented line after it, or a comment behind it. Each names the key, never the value, which can be a secret."""
 	kinds = dict(((section, key), kind) for section, key, _attr, kind in _CONFIG_KEYS)
 	kinds['llm', 'note'] = 'note'
 	lines = []
@@ -1153,6 +1153,8 @@ def _config_oddities(text, path):
 			lines.append('Warning: %s: %s.%s is not a setting of firewatcher, so it does nothing' % (path, section, key))
 		elif kinds[section, key] in ('path', 'str') and '\n' in value:
 			lines.append('Warning: %s: %s.%s took in the line after it, which is indented' % (path, section, key))
+		elif kinds[section, key] in ('path', 'str') and re.search(r'\s[#;]', value):
+			lines.append('Warning: %s: %s.%s took in the comment behind it, which needs a line of its own' % (path, section, key))
 	return lines
 
 
@@ -1876,13 +1878,15 @@ def _alerts_in(record):
 
 
 def _http_header(text, limit=None):
-	# _flatten leaves no control character: a Go server, as ntfy is, refuses a request with one in a header
+	# _flatten leaves no control character: a Go server, as ntfy is, refuses a request with one in a header. The bytes of its UTF-8, which
+	# ntfy reads in a header, each as the character that http.client writes as that byte (it writes Latin-1).
 	flat = _flatten(text).strip()[:limit]
-	return flat.rstrip().encode('latin-1', 'replace').decode('latin-1')
+	return _as_utf8(flat.rstrip()).encode('utf-8').decode('latin-1')
 
 
 def _notify_body(text, path):
-	suffix = '\n' + _as_utf8(path)
+	"""text, and under it the path of its capture (None: it was not saved; '': not named), NTFY_BODY_MAX bytes at most."""
+	suffix = '' if path == '' else '\n' + _as_utf8(path or NO_CAPTURE)
 	suffix_b = suffix.encode('utf-8')
 	if len(suffix_b) >= NTFY_BODY_MAX:
 		return suffix_b[:NTFY_BODY_MAX].decode('utf-8', 'ignore')
@@ -2307,8 +2311,8 @@ class IncidentDispatcher(object):
 			self._tell()
 		left = len(self.captures) + len(self.owed) + self.unlisted
 		if left:
-			_journal(syslog.LOG_ERR, 'stopping with %d alerts not sent' % left)
-		for alert in self.untold().get('owed', []):
+			_journal(syslog.LOG_ERR, 'stopping with %d %s' % (left, 'alerts not sent' if self.tells else 'captures not analyzed'))
+		for alert in self.untold().get('owed', []) if self.tells else ():
 			# printed without the title, which a pattern may look for where firewatcher reads this line back
 			_journal(syslog.LOG_ERR, 'not told before the end: %s, %s' % (alert['title'], alert['path'] or NO_CAPTURE),
 					 status='not told before the end: %s' % (alert['path'] or NO_CAPTURE))
@@ -2406,56 +2410,69 @@ class IncidentDispatcher(object):
 
 	def _send(self, alerts, unlisted):
 		"""Whether the events service took one push for all of these, or else ntfy did. Its title is the first one's and how many others
-		there are; its body the first line of each, a capture's under its title, and then their other lines."""
-		more = len(alerts) - 1 + unlisted
+		there are; its body the first line of each, a capture's under its title, and then their other lines, counted where it has no room."""
+		first = alerts[0]
+		lines = [alert['lines'][0] if alert['always'] or alert is first else '%s: %s' % (alert['title'], alert['lines'][0]) for alert in alerts]
+		lines = list(dict.fromkeys(lines + [line for alert in alerts for line in alert['lines'][1:]]))
+		most = ALERTS_LISTED if alerts[1:] else FIRST_LINES_MAX
+		more = len(alerts) - 1 + unlisted + len(lines[most:])
 		others = ' and %d more' % more if more else ''
-		title = alerts[0]['title'][:NTFY_TITLE_MAX - len(others)] + others
-		firsts = [alert['lines'][0] if alert['always'] or alert is alerts[0] else '%s: %s' % (alert['title'], alert['lines'][0]) for alert in alerts]
-		body = '\n'.join(_shared(firsts + [line for alert in alerts for line in alert['lines'][1:]], ALERTS_LISTED if alerts[1:] else FIRST_LINES_MAX))
+		title = first['title'][:NTFY_TITLE_MAX - len(others)] + others
+		body = '\n'.join(_shared(lines, most))
+
+		def refused(send):
+			"""Why send did not get it through, None where it did. A refusal (HTTP 4xx, but 429, the server's limit) may be for what one line
+			holds, by a filter in front of the server. Every later push would hold that line too, and none would ever go: so this one goes
+			once more, without a word of the log, which a capture's name is too."""
+			failure = send(first, title, body)
+			if failure and re.match('HTTP 4(?!29)', failure):
+				_journal(syslog.LOG_ERR, 'refused: %s; once more without the text: %s' % (failure, title), status='an alert was refused')
+				failure = send(dict(first, pattern='', path=''), '%s: %d alert(s)' % (first['hostname'], len(alerts) + unlisted),
+							   'The server refused their text (%s); the journal and the captures hold it.' % failure[:len('HTTP 4xx')])
+			return failure
+
 		# A capture is for the events service to judge, where there is one: ntfy does not get one that a killed run left.
-		to_ntfy = self.settings.notify_enabled and (alerts[0]['always'] or not self.settings.events_url)
+		to_ntfy = self.settings.notify_enabled and (first['always'] or not self.settings.events_url)
 		if self.settings.events_url:
-			failure = self._post_event(alerts[0], title, body)
+			failure = self._post_event(first, title, body) if to_ntfy else refused(self._post_event)
 			if failure is None:
 				return True
 			_journal(syslog.LOG_ERR, 'event post failed: %s; %s' % (failure, 'pushing to ntfy' if to_ntfy else 'not told yet: ' + title),
 					 status='event post failed')
 		if not to_ntfy:
 			return False
-
-		def push(title, text):
-			send_ntfy(self.settings.ntfy_url, title, _notify_body(text, alerts[0]['path'] or NO_CAPTURE), self.settings.ntfy_priority,
-					  self.settings.ntfy_token, self.settings.ntfy_timeout)
-
-		try:
-			try:
-				push(title, body)
-			except RuntimeError as exc:
-				# A refusal (but 429, the server's limit) may be for what one line holds, by a filter in front of the server. Every later push
-				# would hold that line too, and none would ever go: so this one goes once more, without a word of the log.
-				if not re.match('HTTP 4(?!29)', str(exc)):
-					raise
-				push('%s: %d alert(s)' % (alerts[0]['hostname'], more + 1),
-					 'The server refused their text (%s); the journal and the captures hold it.' % str(exc)[:len('HTTP 4xx')])
-		except Exception as exc:
-			_journal(syslog.LOG_ERR, 'ntfy failed: %s; not told yet: %s' % (exc, title), status='ntfy failed')
+		failure = refused(self._push)
+		if failure is not None:
+			_journal(syslog.LOG_ERR, 'ntfy failed: %s; not told yet: %s' % (failure, title), status='ntfy failed')
 			return False
 		_journal(syslog.LOG_WARNING, 'notification sent title=%s' % title, status='notification sent')
 		return True
 
+	def _push(self, alert, title, body):
+		"""Push an alert to ntfy; None when accepted, else the reason it was not."""
+		try:
+			send_ntfy(self.settings.ntfy_url, title, _notify_body(body, alert['path']), self.settings.ntfy_priority, self.settings.ntfy_token,
+					  self.settings.ntfy_timeout)
+		except Exception as exc:
+			return _flatten(exc)
+		return None
+
 	def _post_event(self, alert, title, body):
 		"""POST an alert, or a finished capture; None when accepted, else the reason it was not."""
 		try:
+			excerpt = ''
+			with contextlib.suppress(RuntimeError):  # not read in time, on a share that does not answer: the event goes without it
+				excerpt = _within(self.settings.ntfy_timeout, _event_excerpt, alert)
 			post_event(self.settings.events_url, self.settings.events_token, {
 				'source': 'firewatcher',
 				'version': version,
 				'host': alert['hostname'],
 				'pattern': alert['pattern'],
 				'title': title,
-				'body': _notify_body(body, alert['path'] or NO_CAPTURE),
+				'body': _notify_body(body, alert['path']),
 				'push': alert['always'],
 				'always_notify': alert['always'],
-				'excerpt': _event_excerpt(alert),
+				'excerpt': excerpt,
 				'path': _as_utf8(alert['path']) if alert['path'] else None,
 				'time': datetime.datetime.now().astimezone().isoformat(),
 			}, self.settings.ntfy_timeout)
@@ -2669,13 +2686,16 @@ class CaptureFile(object):
 	first, so the filesystem (an NFS server too) has seen every byte. A line that would leave less than
 	MIN_HEADROOM moves the capture on before it is written. A move for space carries nothing over: what
 	was written is safe where it is.
+
+	opened(path), when given, is called for each file the capture is written to.
 	"""
 
-	def __init__(self, paths, sync_interval, headroom=None):
+	def __init__(self, paths, sync_interval, headroom=None, opened=None):
 		self.remaining = list(paths)
 		self.path = self.remaining[0]
 		self.sync_interval = sync_interval
 		self.headroom = headroom
+		self.opened = opened
 		self.written = 0  # since free space was last checked
 		self.check_after = float('inf')
 		self.handle = None
@@ -2747,6 +2767,8 @@ class CaptureFile(object):
 			self.handle, self.path, self.saved = handle, path, True
 			self._room_left(room)
 			self.written = pending or 0
+			if self.opened is not None:
+				self.opened(path)
 			return
 		self.unsynced = []
 		self.unsynced_size = 0
@@ -2876,17 +2898,19 @@ def _open_capture(output_folder, fallback_folder, read_time, matched_pattern, he
 	while any(os.path.lexists(os.path.join(root, month, name)) for root in roots):
 		n += 1
 		name = f"{base}-{n}.log"
-	capture = CaptureFile([os.path.abspath(os.path.join(root, month, name)) for root in roots], CAPTURE_SYNC_INTERVAL, headroom=headroom)
-	if capture.saved:
+
+	def listed(path):
 		# also record a journal of all logs captured in {folder}/journal.log, next to the month folders; the output folder itself
 		# may be a link that the operator made
-		journal_file_name = os.path.join(os.path.realpath(os.path.dirname(os.path.dirname(capture.path))), 'journal.log')
+		journal_file_name = os.path.join(os.path.realpath(os.path.dirname(os.path.dirname(path))), 'journal.log')
 		try:
 			with open(journal_file_name, "a", encoding='utf-8', errors='surrogateescape', opener=_open_own) as journal_file:
-				journal_file.write(f"{stamp.isoformat()} Captured logs for {matched_pattern} to {capture.path}\n")
+				journal_file.write(f"{stamp.isoformat()} Captured logs for {matched_pattern} to {path}\n")
 		except OSError as exc:
 			_journal(syslog.LOG_ERR, 'cannot write %s: %s' % (journal_file_name, exc))
-	return capture
+
+	paths = [os.path.abspath(os.path.join(root, month, name)) for root in roots]
+	return CaptureFile(paths, CAPTURE_SYNC_INTERVAL, headroom=headroom, opened=listed)
 
 def _end_capture(capture, captured_line_counter, capture_line_count_max, incident=None, dispatcher=None, capture_time_max=None):
 	if not capture or capture.closed:
@@ -2923,7 +2947,8 @@ def capture_messages(command_to_run, patterns, capture_time=300, output_folder=D
 	capture_line_count_max bounds the lines written after it, a journal entry counting as one.
 	A matched line that also matches always_notify_patterns (load_patterns() output) is pushed as it is
 	read, while its capture goes on. After a SIGHUP, reload_patterns() supplies new
-	(patterns, always_notify_patterns) at the next line; if it raises, the old ones stay.
+	(patterns, always_notify_patterns) at the next line; if it raises, the old ones stay, and those of always_notify
+	stay where it gives none.
 	With journal_position (a JournalPosition), command_to_run is journalctl's follow command for a first start, the
 	journal is read on from the saved position (_JournalSource), each line read is recorded there, and the lines read
 	back from before the saved entry only refill the context.
@@ -3067,10 +3092,11 @@ def capture_messages(command_to_run, patterns, capture_time=300, output_folder=D
 								_journal(syslog.LOG_ERR, 'reloading patterns failed, keeping the old ones: %s' % exc)
 							else:
 								matcher = _as_matcher(new_patterns)
-								always_matcher = _as_matcher(new_always) if new_always else None
+								if new_always:  # where none loads any more, those it had stay, as the watch patterns do
+									always_matcher = _as_matcher(new_always)
 								_journal(syslog.LOG_INFO, 'reloaded patterns: %d regex, %d plain%s' % (
 									len(matcher.regexes), len(set(pattern for _test, pattern in matcher.substrings + matcher.globs)),
-									', always_notify too' if always_matcher else ''))
+									', always_notify too' if new_always else ''))
 
 					line_time = read_time
 					# The journal says who wrote each entry, so its fields decide there, never the text: whether the line
@@ -3202,8 +3228,9 @@ def capture_messages(command_to_run, patterns, capture_time=300, output_folder=D
 							# More may be untold now than at the last save, which a later line of one entry does not call for by itself.
 							journal_position.changed = True
 							if opened:
-								# Now that the capture holds the match, a crash repeats this capture after the restart rather than losing it.
-								journal_position.save(now)
+								# The capture holds the match, so the save is due now: it comes with the next entry, or as the read waits for one, when
+								# every line of this entry was handled. A crash before it repeats the capture after the restart, one after it its alert.
+								journal_position.next_save = 0
 						# If a match is found, set to capture the next capture_time seconds; 1 where it is 0, so that the echo of the match,
 						# where it comes back in what is read, falls into this capture and opens none
 						capture_until = now + (capture_time or 1)
@@ -3512,8 +3539,8 @@ def _names_only_config(unit):
 def _lines_lost(old, new):
 	"""What a unit file's bytes set that its successor's text does not, a line each: a setting of which the successor lacks a word, and
 	the --config path where it is another one. No more of an ExecStart is said, nor the value of a variable or a credential: each can be a
-	secret. What firewatcher's own rules wrote is not named, as nobody should put it back (render_unit_file): RequiresMountsFor=, which
-	installs up to 1.83 wrote, TimeoutStopSec= and the mounts in After=, which follow the settings."""
+	secret. What firewatcher's own rules wrote is not named, as nobody should put it back (render_unit_file): RequiresMountsFor= and the
+	remote-fs.target in After=, which installs up to 1.83 wrote, TimeoutStopSec= and the mounts in After=, which follow the settings."""
 	kept = {}
 	for line in new.splitlines():
 		key, _equals, value = line.partition('=')
@@ -3527,7 +3554,7 @@ def _lines_lost(old, new):
 			if config and config.group() not in new:
 				lost.append(config.group().strip())
 		elif equals and not key.startswith(('#', ';', 'RequiresMountsFor', 'TimeoutStopSec')) and not kept.get(key, set()) >= set(
-				word for word in value.split() if key != 'After' or not word.endswith('.mount')):
+				word for word in value.split() if key != 'After' or not word.endswith(('.mount', 'remote-fs.target'))):
 			lost.append(key + '=...' if key == 'Environment' or key.startswith(('Exec', 'SetCredential')) else line.strip())
 	return lost
 
@@ -3552,14 +3579,13 @@ def render_unit_file(args, command=None):
 	command = list(command or resolve_command())
 	words = command + ['--config', resolved.config_path]
 	exec_start = ' '.join([_quote_unit_arg(words[0], program=True)] + [_quote_unit_arg(word) for word in words[1:]])
-	# The mounts that the operator's own paths lie on, tried before the service starts, whether they come or not; one that is asked for by
-	# --requires-mounts-for is started too (a noauto one). RequiresMountsFor= would keep the service down where one fails, for good: Restart=
-	# does not cover a start that never happened. No other mount is waited for: a file server that is down can take minutes to say so.
-	default = Settings()
+	# The mounts that its paths can lie on (a share can be mounted at the default folder too), tried before the service starts, whether they
+	# come or not; one that is asked for by --requires-mounts-for is started too (a noauto one). RequiresMountsFor= would keep the service
+	# down where one fails, for good: Restart= does not cover a start that never happened. No other mount is waited for: a file server that
+	# is down can take minutes to say so.
 	asked = _mount_units(_service_path(path.strip(), True) for path in getattr(raw, 'requires_mounts_for', None) or ())
-	written = _mount_units(getattr(resolved, attr) for attr in ('output_folder', 'fallback_folder', 'position_file', 'log_file')
-						   if getattr(resolved, attr) != getattr(default, attr))
-	after = ['network-online.target'] + list(dict.fromkeys(asked + written))
+	used = _mount_units(getattr(resolved, attr) for attr in ('output_folder', 'fallback_folder', 'position_file', 'log_file'))
+	after = ['network-online.target'] + list(dict.fromkeys(asked + used))
 	if not resolved.log_file:
 		after.insert(0, 'systemd-journald.socket')
 	lines = [
@@ -3993,7 +4019,7 @@ def build_parser():
 	parser.add_argument('--tail_lines', '--tail-lines', type=str, default=None, help='Number of lines to tail from the log file. Default: 20 lines. ( Note: Use +N to tail from the Nth line.) ( Note: +N does not work with journalctl.)')
 
 	filt = parser.add_mutually_exclusive_group()
-	filt.add_argument('--filter_only', '--filter-only', dest='filter_only', action='store_true', help='Only filter logs and do not wait for new lines. A file is read whole (cat), and so is the journal, unless --tail-lines is given with it; filter_only in the config reads the last tail_lines lines of the journal. Typed, it only captures and prints: it pushes nothing, posts nothing to an events service and cleans nothing up (no compressing, no deleting, no free-space floor). filter_only in the config does all that a watch does. '
+	filt.add_argument('--filter_only', '--filter-only', dest='filter_only', action='store_true', help='Only filter logs and do not wait for new lines. A file is read whole (cat), and so is the journal, unless --tail-lines is given with it; filter_only in the config reads the last tail_lines lines of the journal. Typed, it only captures and prints: it pushes nothing, posts nothing to an events service and cleans nothing up (no compressing, no deleting; near the free-space floor it stops writing). A model that is on is asked about each capture still (--no-llm). filter_only in the config does all that a watch does. '
 					  'Lines arrive faster than real time, so -t and --capture-time-max do not bound a capture: it runs to --capture_line_count_max lines or the end of the input.')
 	filt.add_argument('--no-filter_only', '--no-filter-only', dest='filter_only', action='store_false', help='Follow new log lines. Overrides filter_only from the config file.')
 	parser.add_argument('--compress-after-months', type=int, default=None, help='Compress a month of captures once this many whole months have passed since it ended. Default: 3.')
@@ -4009,7 +4035,7 @@ def build_parser():
 	svc.add_argument('--print-unit', action='store_true', help='Print the systemd unit that --install-service would write, then exit. Works without systemd. It runs the config checks, not the install\'s pattern and program checks.')
 	svc.add_argument('--uninstall-service', action='store_true', help='Disable and remove the systemd unit. Warns and exits if systemd is not available.')
 	parser.add_argument('--unit-name', type=str, default=DEFAULT_UNIT_NAME, help='systemd unit name (default: firewatcher).')
-	parser.add_argument('--requires-mounts-for', action='append', default=[], metavar='PATH', help='Have the mount that holds this path started and tried before the service starts, which starts in any case (repeatable). The mounts of the output folder and the other paths set are waited for without it, if something else starts them, as fstab does (README, "An output folder on a network share").')
+	parser.add_argument('--requires-mounts-for', action='append', default=[], metavar='PATH', help='Have the mount that holds this path started and tried before the service starts, which starts in any case (repeatable). The mounts of the output folder and the other paths set are waited for without it, if something else starts them, as fstab does (README, "An output folder on a network share"). Symlinks are not followed: name the path that the share is mounted on.')
 	parser.add_argument('--no-enable', action='store_true', help='With --install-service, write the settings into the config and the unit (whose ExecStart has no flag but --config), and daemon-reload, but do not enable, start or restart it. A pattern source with no pattern file or none usable, or no file for the unit to run, is then a warning, not a refusal.')
 
 	parser.add_argument('--config', default=None, help='INI config file. Default: /etc/firewatcher/firewatcher.conf when that file exists. An explicit path must exist. CLI flags override the file.')
@@ -4022,7 +4048,7 @@ def build_parser():
 	parser.add_argument('--llm-max-bytes', type=int, default=None, help='Maximum capture bytes sent to the LLM. Default: 48000.')
 	parser.add_argument('--llm-notes', default=None, metavar='TEXT', help="Short note sent to the LLM with each capture, for example what is normal on this host. Default: none; '' clears a note set in the config. A one-word note starting with '-' needs the --llm-notes=TEXT form.")
 	notify = parser.add_mutually_exclusive_group()
-	notify.add_argument('--notify', dest='notify', action='store_true', help='Push a notification for finished captures (with --llm, only when the model asks for one), and for each line of --always-notify as it is read. At most %d at once, then one each %d minutes, which tells or counts all that came meanwhile.' % (PUSH_BURST, PUSH_GAP // 60))
+	notify.add_argument('--notify', dest='notify', action='store_true', help='Push a notification for finished captures (with --llm, those that the model asks for or did not judge), and for each line of --always-notify as it is read. At most %d at once, then one each %d minutes, which tells or counts all that came meanwhile.' % (PUSH_BURST, PUSH_GAP // 60))
 	notify.add_argument('--no-notify', dest='notify', action='store_false', help='Disable notifications, overriding the config file.')
 	parser.add_argument('--ntfy-url', default=None, help='ntfy topic URL, for example https://ntfy.sh/mytopic.')
 	parser.add_argument('--ntfy-priority', type=int, default=None, help='ntfy priority 1-5. Default: 4.')
@@ -4479,7 +4505,7 @@ class JournalPosition(object):
 	changed (_OwnEntries, R3). A file without it (1.77 and earlier) gives none, and 1.77 reads past it.
 
 	It holds what no push has told too (IncidentDispatcher.untold), the open capture's alert among it, and the next start tells it. At
-	worst it is told twice.
+	worst, after a kill within the second that follows its push, it is told once more.
 	"""
 
 	def __init__(self, path, resume_max=DEFAULT_RESUME_MAX, context_time=0, tail_lines='20', now=None):
@@ -4574,11 +4600,11 @@ class JournalPosition(object):
 
 	def saw(self, cursor, stored, now):
 		"""Record the entry behind a line as read, before the line is handled. The periodic save (at most once per
-		POSITION_SAVE_INTERVAL) runs first, so it never covers a line still being handled."""
-		if self.changed and now >= self.next_save:
-			self.save(now)
+		POSITION_SAVE_INTERVAL) runs first, and only with a new entry, so it never covers one that has lines still to be handled."""
 		if cursor == self.last_cursor:
 			return
+		if self.changed and now >= self.next_save:
+			self.save(now)
 		self.last_cursor = cursor
 		self.stamp_time = stored
 		self.changed = True
@@ -4716,7 +4742,8 @@ def _load_pattern_sets(pattern_sources, always_notify_sources):
 		always_notify_patterns = load_patterns(always_notify_sources)
 		if not any(always_notify_patterns.values()):
 			# Capturing matters more than this override, so keep watching, and say so where it will be seen.
-			_journal(syslog.LOG_ERR, 'no usable always_notify patterns in %s; going on as if always_notify were blank' % always_notify_sources)
+			_journal(syslog.LOG_ERR, 'no usable always_notify patterns in %s; a reload keeps those it had, a start goes on as if always_notify '
+					 'were blank' % always_notify_sources)
 			always_notify_patterns = None
 	return patterns, always_notify_patterns
 

@@ -579,9 +579,8 @@ def test_helper_edges(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(fw.syslog, 'syslog', lambda *args: (_ for _ in ()).throw(OSError('no syslog')))
     fw._journal(fw.syslog.LOG_INFO, 'z' * (fw.JOURNAL_LINE_MAX + 50), status='short status')
     assert 'short status' in capsys.readouterr().out
-    header = fw._http_header('héllo\n' + ('y' * 400), 12)
-    assert '\n' not in header
-    assert len(header) <= 12
+    assert fw._http_header('héllo\n' + ('y' * 400), 12).encode('latin-1').decode('utf-8') == 'héllo / yyyy'
+    assert fw._http_header('caf\udcc3\udca9 \ud800').encode('latin-1').decode('utf-8') == 'café \ufffd'
     assert fw._http_header('kill\x1b[0m\x00\x7f', 100) == 'kill\\x00\\x7f'
     huge = fw._notify_body('hi', 'p' * 5000)
     assert len(huge.encode('utf-8')) <= fw.NTFY_BODY_MAX
@@ -638,6 +637,20 @@ def test_llm_without_notify_writes_report_only(tmp_path, monkeypatch):
     dispatcher.close()
     assert calls == ['http://llm.example/v1/chat/completions']
     assert 'stored only' in path.read_text()
+
+
+def test_a_run_that_tells_nobody_says_how_many_captures_the_model_did_not_get_to(tmp_path, monkeypatch):
+    # a typed --filter-only over a long journal, say: it says that it pushes nothing, so no alert was not sent
+    records = silence_syslog(monkeypatch)
+    monkeypatch.setattr(fw, 'CLOSE_SPARE', 0)
+    gate, asked = gated_model(monkeypatch)
+    settings = settings_from(tmp_path, LLM + 'timeout = 1\n[notify]\ntimeout = 1\n')
+    worker = tell(settings, *[incident(pattern='P%d' % index) for index in range(3)])
+    said = [item[1] for item in records]
+    gate.set()
+    for thread in worker.threads:  # else it goes on with the captures in the next test
+        thread.join(5)
+    assert said == ['firewatcher-self stopping with 3 captures not analyzed']
 
 
 def test_a_model_reply_with_a_lone_surrogate_is_still_written_and_judged(tmp_path, monkeypatch):

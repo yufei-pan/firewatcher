@@ -510,6 +510,8 @@ def test_write_error_mid_capture_continues_in_the_fallback_folder(tmp_path, monk
     for expected in ('line-1', 'BREAK line-2', 'line-3', 'End of capture'):
         assert expected in text
     assert [job['path'] for job in dispatcher.jobs] == [str(moved)]
+    # each folder lists the file it has
+    assert [(folder / 'journal.log').read_text().split(' to ')[1:] for folder in (out, fallback)] == [['%s\n' % primary], ['%s\n' % moved]]
 
 
 def test_fsync_error_moves_the_capture_with_its_unsynced_lines(tmp_path, monkeypatch):
@@ -1659,6 +1661,19 @@ def test_sighup_reload_failure_keeps_the_old_patterns(tmp_path, monkeypatch, cap
     printed = capsys.readouterr().out
     assert 'reloading patterns failed, keeping the old ones: no usable patterns in' in printed
     assert 'OLD still watched' in incident_logs(out)[0].read_text()
+
+
+def test_a_reload_that_finds_no_always_notify_pattern_keeps_those_it_had(tmp_path, monkeypatch, capsys):
+    # a slip in the file, or a file that is being written: from then on no kill was told but by its capture, and as the model saw it
+    dispatcher = recording_dispatcher(monkeypatch)
+    new, always = tmp_path / 'new.txt', tmp_path / 'always.regex'
+    new.write_text('NEW\n')
+    always.write_text('(broken\n')
+    _hangup_capture(tmp_path, monkeypatch, ['quiet\n', 'NEW: Killed process 1\n'], 'quiet', always_notify_patterns=BOTH,
+                    reload_patterns=lambda: fw._load_pattern_sets([str(new)], [str(always)]))
+    printed = capsys.readouterr().out
+    assert [alert['lines'] for alert in dispatcher.alerts] == [['NEW: Killed process 1']]
+    assert 'no usable always_notify patterns in' in printed and 'reloaded patterns: 0 regex, 1 plain\n' in printed
 
 
 def test_sighup_without_a_reloader_changes_nothing(tmp_path, monkeypatch, capsys):

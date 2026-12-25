@@ -255,6 +255,11 @@ def test_a_push_names_as_many_lines_as_it_has_room_for(tmp_path, server):
     del server.pushes[:]
     tell(settings(tmp_path), alerts=[dict(kill_alert('a', 'A'), title='t' * fw.NTFY_TITLE_MAX), kill_alert('b', 'B')])
     assert server.pushes[0][1] == 't' * (fw.NTFY_TITLE_MAX - 11) + ' and 1 more'
+    # what came beside a kill and finds no room is counted, as a kill is
+    del server.pushes[:]
+    tell(settings(tmp_path), alerts=[kill_alert('kill %d.' % n, 'P%d' % n, ['beside %d.' % n]) for n in range(20)])
+    ((_at, title, body),) = server.pushes
+    assert ['beside %d.' % n in body for n in range(20)] == [n < 12 for n in range(20)] and title == 'box: P0 and %d more' % (19 + 8)
 
 
 # --- a server that does not take it ---
@@ -340,23 +345,80 @@ def test_a_stop_goes_on_without_a_call_that_hangs_and_names_what_it_leaves(tmp_p
     assert named == ['stopping with %d alerts not sent' % len(left)] + ['not told before the end: box: %s, /tmp/cap.log' % pattern for pattern in left]
 
 
-def test_a_push_that_the_server_refuses_for_its_text_does_not_hold_up_the_later_ones(tmp_path, monkeypatch, server):
-    # a filter in front of the server: with the line in it no push would ever go, and any user can write one
-    def refuse(url, title, body, *args):
-        if '${jndi' in title + body:
+def test_a_stop_tells_the_kill_that_the_limit_held_back_while_the_model_hangs(tmp_path, monkeypatch, server):
+    gate, calls = threading.Event(), []
+    monkeypatch.setattr(fw, 'CLOSE_SPARE', 0.3)
+    monkeypatch.setattr(fw, '_stop_requested', True)
+    monkeypatch.setattr(fw, '_append_note', lambda path, text: None)
+    monkeypatch.setattr(fw, 'call_llm', lambda *args: calls.append(1) or gate.wait(20) and {'title': 't', 'summary': 's', 'notify': False})
+    worker = fw.IncidentDispatcher(settings(tmp_path, LLM + 'timeout = 1\n' + NOTIFY.replace('timeout = 2', 'timeout = 1')))
+    worker.full_at = time.monotonic() + 10000
+    worker.submit(finished())
+    until(lambda: calls)
+    worker.owe([kill_alert(kill(1), '*Killed process*')])
+    assert not server.pushes
+    worker.close()
+    gate.set()
+    for thread in worker.threads:
+        thread.join(5)
+    assert [title for _at, title, _body in server.pushes] == ['box: *Killed process*']
+
+
+ALONE = '[notify]\n' + EVENTS  # no ntfy beside the events service
+
+
+@pytest.mark.parametrize('config', [NOTIFY, ALONE], ids=['ntfy', 'the events service alone'])
+def test_a_push_that_the_server_refuses_for_its_text_does_not_hold_up_the_later_ones(tmp_path, monkeypatch, server, config):
+    # a filter in front of the server: with the line in it no push would ever go, and any user can write one. Behind a .regex pattern the
+    # name of the capture is a line's text too
+    def take(title, body, *more):
+        if 'jndi' in str((title, body) + more):
             raise RuntimeError('HTTP 403 from https://ntfy.example: blocked')
         server.pushes.append((time.monotonic(), title, body))
 
-    monkeypatch.setattr(fw, 'send_ntfy', refuse)
-    worker = fw.IncidentDispatcher(settings(tmp_path))
-    worker.owe([kill_alert(kill(1, '${jndi:x}'), 'P'), kill_alert(kill(2), 'P')])
+    monkeypatch.setattr(fw, 'send_ntfy', lambda url, title, body, *args: take(title, body))
+    monkeypatch.setattr(fw, 'post_event', lambda url, token, event, timeout: take(*(event[name] for name in ('title', 'body', 'pattern', 'path', 'excerpt'))))
+    worker = fw.IncidentDispatcher(settings(tmp_path, config))
+    of_the_line = finished('/c/jndix.log', '${jndi:x}')
+    worker.owe([kill_alert(kill(1, '${jndi:x}'), 'P', incident=of_the_line), kill_alert(kill(2), 'P', incident=of_the_line)])
     until(lambda: server.pushes)
     worker.owe([kill_alert(kill(3), 'P')])
     until(lambda: len(server.pushes) == 2)
     worker.close()
     assert [push[1:] for push in server.pushes] == [
-        ('box: 2 alert(s)', 'The server refused their text (HTTP 403); the journal and the captures hold it.\n/tmp/cap.log'),
+        ('box: 2 alert(s)', 'The server refused their text (HTTP 403); the journal and the captures hold it.'),
         ('box: P', kill(3) + '\n/tmp/cap.log')]
+    # the journal, where that sends the reader, names what was refused and why
+    assert [line for line in server.records if 'refused' in line] == [
+        'firewatcher-self refused: HTTP 403 from https://ntfy.example: blocked; once more without the text: box: P and 1 more']
+
+
+@pytest.mark.parametrize('config', [NOTIFY, ALONE], ids=['ntfy', 'the events service alone'])
+def test_what_a_server_refuses_without_its_text_too_stays_owed(tmp_path, monkeypatch, server, config):
+    # a token that ran out, a topic that is gone
+    tries = []
+
+    def refuse(*args):
+        tries.append(args)
+        raise RuntimeError('HTTP 401 from https://ntfy.example')
+
+    monkeypatch.setattr(fw, 'send_ntfy', refuse)
+    monkeypatch.setattr(fw, 'post_event', refuse)
+    worker = tell(settings(tmp_path, config), alerts=[kill_alert(kill(1), 'P')])
+    assert [alert['lines'] for alert in worker.owed] == [[kill(1)]] and tries and len(tries) % 2 == 0
+    assert any('not told before the end: box: P, /tmp/cap.log' in line for line in server.records)
+
+
+def test_a_capture_that_cannot_be_read_in_time_costs_its_event_the_excerpt_and_no_more(tmp_path, monkeypatch, server):
+    # on a share that does not answer; every later alert waited behind it
+    gate = threading.Event()
+    monkeypatch.setattr(fw, '_event_excerpt', lambda alert: gate.wait(20) and 'too late')
+    started = time.monotonic()
+    tell(settings(tmp_path, NOTIFY.replace('timeout = 2', 'timeout = 1') + EVENTS), alerts=[kill_alert(kill(1), 'P')])
+    took = time.monotonic() - started
+    gate.set()
+    ((_at, event),) = server.events
+    assert took < 10 and event['excerpt'] == '' and event['body'].startswith(kill(1)) and not server.pushes
 
 
 # --- kept in the position file ---
@@ -473,6 +535,26 @@ def test_the_file_holds_a_kill_on_a_later_line_of_an_entry(tmp_path, monkeypatch
     run(tmp_path, monkeypatch, [entry(0, 'HIT ' + kill(1)), 0.5, of_lines(2, 'a line\nHIT %s\n' % kill(2)), 1.0],
         fw.JournalPosition(str(path), now=T), notify_settings=settings(tmp_path), always_notify_patterns=KILLS)
     assert len(server.pushes) == 1 and any(kill(2) in str(record.get('owed')) for record in files[:-2])  # not only by the saves at the end
+
+
+@pytest.mark.parametrize('first', ['HIT opens', 'a line'], ids=['whose first line opens the capture', 'whose kill opens it'])
+def test_no_file_says_that_an_entry_was_read_without_the_kill_on_its_last_line(tmp_path, monkeypatch, server, first):
+    # a kill -9 or a power cut then would lose it: a start reads on after the entry that the file names
+    path = tmp_path / 'journal.position'
+    files, real_save = [], fw.JournalPosition.save
+
+    def save(self, now=None):
+        real_save(self, now)
+        files.append(json.loads(path.read_text()) if path.exists() else {})
+
+    server.down = True
+    monkeypatch.setattr(fw.JournalPosition, 'save', save)
+    body = '%s\nmore\nHIT %s\n' % (first, kill(2))
+    # quiet for longer than a save's interval before it, so that one is due as its later lines are handled
+    run(tmp_path, monkeypatch, [entry(0, 'quiet'), 1.2, of_lines(2, body)], fw.JournalPosition(str(path), now=T),
+        notify_settings=settings(tmp_path), always_notify_patterns=KILLS)
+    named = [record for record in files if record.get('cursor') == cursor(2, body[:8])]
+    assert named and all(kill(2) in str(record.get('owed')) for record in named)
 
 
 def test_captures_that_wait_for_the_model_are_in_the_file(tmp_path, monkeypatch, server):

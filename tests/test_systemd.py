@@ -59,7 +59,7 @@ def test_render_unit_file_has_the_unit_settings_and_names_only_the_config():
     unit = fw.render_unit_file(parsed, command=['/usr/local/bin/firewatcher'])
     assert 'Description=firewatcher:' in unit
     assert 'nebula' not in unit.lower()
-    assert 'After=systemd-journald.socket network-online.target mnt.mount mnt-logs.mount mnt-logs-captured_messages.mount\n' in unit
+    assert 'After=systemd-journald.socket network-online.target mnt.mount mnt-logs.mount mnt-logs-captured_messages.mount ' in unit
     assert 'KillSignal=SIGINT' in unit
     assert 'ExecReload=/bin/kill -HUP $MAINPID' in unit
     assert 'Restart=always' in unit
@@ -941,12 +941,14 @@ def test_a_service_whose_unit_is_not_in_the_folder_of_the_install_is_restarted_t
 
 def test_an_install_names_what_the_unit_it_replaces_had_and_the_new_one_has_not(tmp_path, capsys):
     unit, _old, _args = over_a_174_unit(tmp_path)
-    unit.write_text(unit_174('/etc/site.conf') + '# a note\nUMask=0027\nUser=nobody\nRequiresMountsFor=/mnt/logs\n'
+    unit.write_text(unit_174('/etc/site.conf') + '# a note\nUMask=0027\nUser=nobody\n'
+                    'After=systemd-journald.socket network-online.target remote-fs.target\nRequiresMountsFor=/mnt/logs\n'
                     'Environment=FIREWATCHER_NTFY_TOKEN=private-token\nExecStartPre=/bin/sh -c private\nTimeoutStopSec=30\n'
                     'Environment = A=1 \\\n  TOKEN=private\nSetCredential=token:private\n')
     argv = ['--install-service', '--no-enable', P]
     assert fw.install_service(parse_cli(argv), systemd_available=True, unit_dir=str(unit.parent), command=['/bin/sh'], systemctl=ok_systemctl) == 0
-    # (not the RequiresMountsFor=, which 1.83 wrote and 1.84 means to be gone, nor the TimeoutStopSec=, which follows the settings)
+    # (not the RequiresMountsFor= and the remote-fs.target, which 1.83 wrote and 1.84 means to be gone, nor the TimeoutStopSec=, which
+    # follows the settings)
     had = ['--config /etc/site.conf', 'UMask=0027', 'User=nobody', 'Environment=...', 'ExecStartPre=...', 'Environment=...', 'SetCredential=...']
     assert capsys.readouterr().err == ''.join('The unit it replaces had %s, and this one has not\n' % line for line in had) + (
         'To keep a line of your own across installs, put it into a drop-in: systemctl edit -- firewatcher.service\n')
@@ -2408,17 +2410,19 @@ def test_quote_unit_arg_keeps_a_bare_semicolon_and_newlines_inside_one_argument(
 # --- an output folder on a network share ---
 
 @pytest.mark.parametrize('flags, after, wants', [
-    ([], '', ''),  # nothing on a share: no file server that is down holds the start back
-    (['--requires-mounts-for', ''], '', ''),
-    (['-o', '/mnt/my-logs/a b/', '--log-file', '/srv/.x/log', '--position-file', ''],
-     r' mnt.mount mnt-my\x2dlogs.mount mnt-my\x2dlogs-a\x20b.mount srv.mount srv-.x.mount srv-.x-log.mount', ''),
-    (['-o', '/mnt/logs/fw', '--requires-mounts-for', '/mnt/logs', '--requires-mounts-for', '/.m%\n'],
-     r' mnt.mount mnt-logs.mount \x2em\x25.mount mnt-logs-fw.mount', r' mnt.mount mnt-logs.mount \x2em\x25.mount'),
-    (['-o', '/mnt/' + 'n' * 300], ' mnt.mount', ''),  # longer than a unit's name may be
+    ([], ' out.mount back.mount state.mount state-p.mount', ''),  # a share can be mounted at a default folder too
+    (['--requires-mounts-for', '', '--fallback-folder', '', '--position-file', ''], ' out.mount', ''),
+    (['-o', '/mnt/my-logs/a b/', '--fallback-folder', '/var/f', '--position-file', '/mnt/p', '--log-file', '/srv/.x/log'],
+     r' mnt.mount mnt-my\x2dlogs.mount mnt-my\x2dlogs-a\x20b.mount var.mount var-f.mount mnt-p.mount srv.mount srv-.x.mount srv-.x-log.mount', ''),
+    (['-o', '/mnt/logs/fw', '--requires-mounts-for', '/mnt/logs', '--requires-mounts-for', '/.m%\n', '--position-file', ''],
+     r' mnt.mount mnt-logs.mount \x2em\x25.mount mnt-logs-fw.mount back.mount', r' mnt.mount mnt-logs.mount \x2em\x25.mount'),
+    (['-o', '/mnt/' + 'n' * 300, '--fallback-folder', '', '--position-file', ''], ' mnt.mount', ''),  # longer than a unit's name may be
 ])
-def test_the_unit_starts_once_the_mounts_of_its_paths_were_tried_and_needs_none(flags, after, wants):
+def test_the_unit_starts_once_the_mounts_of_its_paths_were_tried_and_needs_none(monkeypatch, flags, after, wants):
     # RequiresMountsFor= kept the service down for good where a mount failed at boot: systemd then drops the start, which
     # Restart=always does not cover (measured on systemd 219 and 239). An order alone waits, for a nofail mount too.
+    for name, path in (('OUTPUT_FOLDER', '/out/'), ('FALLBACK_FOLDER', '/back/'), ('POSITION_FILE', '/state/p')):
+        monkeypatch.setattr(fw, 'DEFAULT_' + name, path)
     unit = fw.render_unit_file(parse_cli(['--print-unit'] + flags + ['p.d']), command=['/bin/sh'])
     journald = '' if '--log-file' in flags else 'systemd-journald.socket '
     assert '\nAfter=%snetwork-online.target%s\nWants=network-online.target%s\n' % (journald, after, wants) in unit and 'Requires' not in unit
