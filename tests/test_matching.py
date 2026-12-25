@@ -162,9 +162,10 @@ def test_example_sys_msg_fnmatch_hits():
     'kernel: thermal thermal_zone0: critical temperature reached (105 C), shutting down',
     # arch/arm64/kernel/stacktrace.c
     'kernel: Call trace:',
-    # smartd.cpp of smartmontools; the second with -C 197+
+    # smartd.cpp of smartmontools; the second with -C 197+, the third once when it is over
     'smartd[812]: Device: /dev/sda [SAT], 8 Currently unreadable (pending) sectors',
     'smartd[812]: Device: /dev/sda [SAT], 9 Total unreadable (pending) sectors (changed +1)',
+    'smartd[812]: Device: /dev/sda [SAT], No more Currently unreadable (pending) sectors, warning condition reset after 1 email',
     'smartd[812]: Device: /dev/sda [SAT], FAILED SMART self-check. BACK UP DATA NOW!',
 ])
 def test_the_example_patterns_match_what_a_failing_disk_or_machine_logs(line):
@@ -182,7 +183,7 @@ def test_the_example_patterns_match_what_a_failing_disk_or_machine_logs(line):
     'smartd[812]: Device: /dev/sda [SAT], SMART Usage Attribute: 197 Current_Pending_Sector changed from 200 to 100',
     'smartd[812]: Device: /dev/sda [SAT], previous self-test completed without error',
 ])
-def test_the_example_patterns_pass_over_what_only_looks_like_it(line):
+def test_the_plain_example_patterns_pass_over_what_only_looks_like_it(line):
     assert not fw.match_patterns('Dec 25 00:00:00 host ' + line, example_messages())
 
 

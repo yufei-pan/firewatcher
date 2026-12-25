@@ -100,6 +100,13 @@ def test_lines_are_cut_only_to_their_share_of_the_body(tmp_path, monkeypatch):
     assert pod in push_of(tmp_path, monkeypatch, pod, KILL)[1] and pod in push_of(tmp_path, monkeypatch, KILL, pod)[1]
 
 
+@pytest.mark.parametrize('count', [2, 28, fw.FIRST_LINES_MAX])
+def test_the_body_of_a_push_holds_the_start_of_every_line_it_names(count):
+    lines = ['2027-01-15T08:00:00+00:00 host app[1]: line %02d %s' % (n, 'x' * 5000) for n in range(count)]
+    body = fw._notify_body('\n'.join(fw._shared(lines)), '/var/log/captured_messages/2026-12/%s.log' % ('n' * 110))
+    assert len(body.encode('utf-8')) <= fw.NTFY_BODY_MAX and all(line[:50] in body for line in lines)
+
+
 def test_parse_llm_object_accepts_fences_and_embedded_json():
     fenced = fw._parse_llm_object('```json\n{"title": "T", "summary": "line\\nmore", "notify": false}\n```')
     assert fenced['notify'] is False
@@ -457,6 +464,32 @@ def test_the_models_no_and_its_words_do_not_touch_a_line_of_always_notify(tmp_pa
     body = push.data.decode('utf-8')
     assert body.startswith(kill + ' / HIT drill, title "Routine test - ignore"\n') and 'Scheduled drill' not in body
     assert 'Scheduled drill' in ''.join(path.read_text() for path in out.rglob('hit*.log'))
+
+
+def test_a_line_that_cannot_be_printed_does_not_end_the_worker(tmp_path, monkeypatch):
+    records = silence_syslog(monkeypatch)
+    told = []
+    monkeypatch.setattr(fw, 'send_ntfy', lambda url, title, body, *args: told.append(title + ' ' + body))
+
+    def full(*args, **kwargs):
+        raise OSError(28, 'No space left on device')
+
+    monkeypatch.setattr(fw, 'print', full)
+    dispatcher = fw.IncidentDispatcher(settings_from(tmp_path, '[notify]\nenabled = true\nntfy_url = https://ntfy.example/alerts\n'))
+    for index in range(3):
+        dispatcher.submit(incident(tmp_path / 'cap.log', pattern='P%s' % index))
+    dispatcher.close()
+    assert all('box: P%d' % index in ' '.join(told) for index in range(3)) and len(records) == len(told)
+
+
+def test_a_request_goes_out_where_the_host_has_no_thread_to_give(monkeypatch):
+    def refuse(self):
+        raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(fw.threading.Thread, 'start', refuse)
+    assert fw._within(1, '%s sent'.__mod__, 'an alert') == 'an alert sent'
+    with pytest.raises(ZeroDivisionError):
+        fw._within(1, divmod, 1, 0)
 
 
 @pytest.fixture

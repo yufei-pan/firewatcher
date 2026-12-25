@@ -4,6 +4,7 @@ import json
 import os
 import re
 import signal
+import stat
 import subprocess
 import sys
 import time
@@ -1146,6 +1147,12 @@ def test_a_match_that_opens_a_capture_saves_the_position_at_once(tmp_path, monke
     assert saves == [cursor(0, 'quiet'), cursor(0, 'HIT one'), cursor(0, 'after')]
 
 
+def of_lines(offset, body):
+    """The entry stored at T + offset whose message has the lines of body."""
+    text = body.encode()
+    return entry(offset, body[:8])[:-len('MESSAGE=\n\n') - 8] + b'MESSAGE\n' + len(text).to_bytes(8, 'little') + text + b'\n\n'
+
+
 def test_without_a_notifier_the_position_file_holds_no_alert(tmp_path, monkeypatch):
     files = []
     real_save = fw.JournalPosition.save
@@ -1160,14 +1167,15 @@ def test_an_alert_names_the_first_line_of_each_user_that_a_pattern_matched(tmp_p
 
     handed = []
     monkeypatch.setattr(fw, '_start_dispatcher', lambda settings: types.SimpleNamespace(submit=handed.append, untold=lambda incident=None: {}, captures=[], close=lambda: None))
-    run(tmp_path, monkeypatch, [by(1000, 0, 'HIT of a user'), by(1000, 1, 'HIT again'), by(None, 2, 'HIT of the kernel'),
-                                by(0, 3, 'HIT of root'), by(None, 4, 'HIT of the kernel again')]
-        + [by(uid, 5, 'HIT of one of many') for uid in range(2000, 2100)], fw.JournalPosition(str(tmp_path / 'journal.position'), now=T))
+    run(tmp_path, monkeypatch, [by(1000, 0, 'HIT of a user'), by(1000, 1, 'HIT again')]
+        + [by(uid, 2, 'HIT of one of many') for uid in range(2000, 2100)]
+        + [by(None, 3, 'HIT of the kernel'), by(0, 4, 'HIT of root'), by(None, 5, 'HIT of the kernel again')],
+        fw.JournalPosition(str(tmp_path / 'journal.position'), now=T))
     (job,) = handed
-    # a line that anybody can log does not stand in for the kernel's under the same pattern
+    # one for each user, however many others there are before the kernel's
     assert fw._untold_alert(job)['lines'] == [jline(offset, text).strip() for offset, text in (
-        (0, 'HIT of a user'), (2, 'HIT of the kernel'), (3, 'HIT of root'), (5, 'HIT of one of many'))]
-    assert len(job['first_lines']) == fw.ALERTS_LISTED
+        (0, 'HIT of a user'), (2, 'HIT of one of many'), (3, 'HIT of the kernel'), (4, 'HIT of root'))]
+    assert len(job['first_lines']) == fw.FIRST_LINES_MAX // 2 + 2
 
 
 def test_a_clock_that_is_set_back_holds_up_neither_the_end_of_a_capture_nor_the_saves(tmp_path, monkeypatch):
@@ -1278,10 +1286,6 @@ def test_lines_read_back_keep_their_age_in_the_context(tmp_path, monkeypatch):
 
 
 def test_a_journal_entry_counts_once_toward_the_line_cap(tmp_path, monkeypatch):
-    def of_lines(offset, body):
-        text = body.encode()
-        return entry(offset, body[:8])[:-len('MESSAGE=\n\n') - 8] + b'MESSAGE\n' + len(text).to_bytes(8, 'little') + text + b'\n\n'
-
     many = of_lines(1, ''.join('row-%04d\n' % n for n in range(50)))
     for name, events, whole in (('one', [many, entry(2, 'plain'), entry(3, 'last')], True),
                                 ('own', [entry(n, 'plain') for n in range(1, 5)] + [entry(5, 'last')], False)):

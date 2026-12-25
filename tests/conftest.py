@@ -223,7 +223,7 @@ def write_log(tmp_path, text, name='src.log'):
     if isinstance(text, bytes):
         src.write_bytes(text)
     else:
-        src.write_text(text)
+        src.write_text(text, encoding='utf-8')
     return src
 
 

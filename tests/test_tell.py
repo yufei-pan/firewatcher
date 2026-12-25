@@ -1,6 +1,7 @@
 """When and how the operator is told: each line of always_notify as it is read, a finished capture, one push for all that waits."""
 import json
 import re
+import stat
 import threading
 import time
 
@@ -8,7 +9,7 @@ import pytest
 
 import firewatcher as fw
 from conftest import finished, kill_alert, tell
-from test_position import FOLLOW, FakeJournalctl, T, cursor, entry, jline, run
+from test_position import FOLLOW, FakeJournalctl, T, cursor, entry, jline, of_lines, run
 
 NOTIFY = '[notify]\nenabled = true\nntfy_url = https://ntfy.example/alerts\ntimeout = 2\n'
 EVENTS = 'events_url = http://127.0.0.1:1/e\n'
@@ -283,6 +284,7 @@ def test_a_stop_that_cannot_tell_names_it_and_leaves_it_in_the_file(tmp_path, mo
     record = json.loads(path.read_text())
     assert [alert['lines'] for alert in record['owed']] == [[jline(n, 'HIT ' + kill(n + 1)).strip()] for n in (0, 1)]
     assert sum('not told before the end: box: *Killed process*, ' in line for line in server.records) == 2
+    assert [line for line in server.records if 'stopping' in line] == ['firewatcher-self stopping with 2 alerts not sent']
 
 
 def start_again(tmp_path, monkeypatch, path, quiet=0.0, **kw):
@@ -331,6 +333,7 @@ def test_what_a_kill_leaves_at_any_moment_is_told_by_the_next_start(tmp_path, mo
         patch.setattr(fw.JournalPosition, 'save', save)
         run(tmp_path, monkeypatch, [entry(0, 'HIT saved')], fw.JournalPosition(str(path), now=T), notify_settings=settings(tmp_path))
     assert 'owed' in json.loads(files[0])  # from the save that comes with the opening on
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600  # it holds log lines
     server.down = False
     for left in set(files):
         del server.pushes[:]
@@ -339,6 +342,21 @@ def test_what_a_kill_leaves_at_any_moment_is_told_by_the_next_start(tmp_path, mo
         ((_at, title, body),) = server.pushes
         assert title == 'box: *HIT*' and body.startswith(jline(0, 'HIT saved').strip() + '\n') and body.endswith('.log')
         assert 'owed' not in json.loads(path.read_text())
+
+
+def test_the_file_holds_a_match_on_a_later_line_of_an_entry(tmp_path, monkeypatch, server):
+    # the entry's first line had its position saved, so the later ones call for no save by themselves
+    path = tmp_path / 'journal.position'
+    files, real_save = [], fw.JournalPosition.save
+
+    def save(self, now=None):
+        real_save(self, now)
+        files.append(json.loads(path.read_text()))
+
+    monkeypatch.setattr(fw.JournalPosition, 'save', save)
+    run(tmp_path, monkeypatch, [of_lines(0, 'the first line\nHIT on the second\n')], fw.JournalPosition(str(path), now=T),
+        notify_settings=settings(tmp_path))
+    assert [alert['lines'] for record in files for alert in record.get('owed', [])][:1] == [['HIT on the second']]
 
 
 def test_captures_that_wait_for_the_model_are_in_the_file(tmp_path, monkeypatch, server):

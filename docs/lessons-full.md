@@ -170,8 +170,8 @@ entries go last, in the same commit as the change:
 - Lesson: a copy of something with an audience is made for that audience by the program that makes it, not by its environment. State the way to widen it (here a group on the folder) beside the change, and where what is already there may be open on purpose, say so with the command that closes it instead of changing it.
 
 ## 2026-12-25 firewatcher 1.83: what a log line's writer chooses has a size and a form from where it enters
-- Changed: a line is read in pieces of 64 KiB (1 MiB before), 256 KiB of a journal message are kept (4 MiB before), its later lines are indented by 128 at the most, and the prefix is one line. An entry counts once toward `capture_line_count_max`. The kept lines count as an eighth of their text at the least. The text a regex matched is 200 characters where it is made. A color code is left out as a line is read, and any other control character but a tab becomes `\xNN`, so what is matched, kept, written, sent and printed is one text.
-- Why we had to change: sizes were bounded where each was used (the title, the body, the excerpt), so every new use of a line, a label or a name needed a bound of its own, and the event's `pattern` and `journal.log` had none. The width of a prefix and the number of a message's lines were each bounded, their product was not.
+- Changed: a line is read in pieces of 64 KiB (1 MiB before), 256 KiB of a journal message are kept (4 MiB before), its later lines are indented by 128 at the most, what follows its first 10,000 lines is one line, and the prefix is one line. An entry counts once toward `capture_line_count_max`. The kept lines count as an eighth of their text at the least. The text a regex matched is 200 characters where it is made. A color code is left out as a line is read, and any other control character but a tab becomes `\xNN`, so what is matched, kept, written, sent and printed is one text.
+- Why we had to change: sizes were bounded where each was used (the title, the body, the excerpt), so every new use of a line, a label or a name needed a bound of its own, and bounds on the parts did not bound the whole.
 - Original design was wrong because: it took the usual shape of a log line for its limit, and treated each place that shows a line as the place to clean it.
 - Lesson: text that others write gets its size and its form once, where it enters or where it is made, before anything uses it; a bound at each use is one short. Look at products of two bounded sizes, at what compressed data is written out as, and at what one record can hold many of.
 
@@ -182,7 +182,7 @@ entries go last, in the same commit as the change:
 - Lesson: the thread that must keep up only hands work over. Where the worker falls behind, the worker does less for each piece (it knows how many wait), and a full queue makes the producer wait rather than lose or do the work. A request has one deadline, over the connection, the headers and the body.
 
 ## 2026-12-25 firewatcher 1.83: an open capture's alert is saved with the position
-- Changed: while a capture is open, the position file holds what the notifier is to be handed at its end (key `alert`), and a start that finds one there hands it over.
+- Changed: while a capture is open, the position file holds what the notifier is to be handed at its end (key `alert`), and a start that finds one there hands it over with the first entry it reads.
 - Why we had to change: the position is saved as soon as a match opens a capture, so a restart does not match that line again, while the alert goes out only when the capture ends, minutes to an hour later. A run that was killed in between, or a host that went down with the incident, told nobody.
 - Original design was wrong because: it saved that the match was seen, not that its alert was still owed.
 - Lesson: when saved progress moves past a record, save with it, in the same write, what is still owed for that record. Prefer telling it twice to not at all.
@@ -195,7 +195,7 @@ entries go last, in the same commit as the change:
 
 ## 2026-12-25 firewatcher 1.83: the tag firewatcher marks an own line only from root and from its own user
 - Changed: on the journal read through a position file, an entry under the identifier `firewatcher` or `firewatcher.py` is firewatcher's own when journald recorded root or the user it runs as for it, or no user. Before, the identifier alone was enough. A second firewatcher that another user runs is another program to it.
-- Why we had to change: the identifier is the writer's choice, and a line taken as own is matched against nothing.
+- Why we had to change: the identifier is the writer's choice.
 - Original design was wrong because: it held that a writer could hide only lines of its own that way, while a line's identifier and its author are not always the same person's choice.
 - Lesson: a mark the writer chooses tells your own records only together with a fact the recorder sets (here the user id): the mark says which program, the fact says who may be believed.
 

@@ -13,22 +13,25 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   line) that holds `firewatcher-self`, or `NAME[PID]:` for `firewatcher`, `firewatcher.py` or the name it was started
   under, is taken as firewatcher's own, whoever wrote it, and is not matched.
   - However it reads, what it prints can be matched where it does not carry the tag `firewatcher`. From 1.83 its startup
-    lines hold no pattern's text, so what is left is the echo of a match (`Matched pattern:`, `Matched line:`, the
-    capture's file name), and an error line, its own or of a program it starts (`journalctl`, `tar`), that names a capture
-    or a pattern file. While the capture is open such a line only goes into it, marked `->`. Read again by a start that
-    reads from before it (a first start, which reads the last `--tail-lines` lines, or from a recent boot on (1.84), or one
-    after a hard kill or after the journal lost the saved entry), it opens one more capture, pushed when the line also holds an `always_notify` pattern.
+    lines hold no pattern's text (but for a regex that does not compile, which is named), so what is left is the echo of a
+    match (`Matched pattern:`, `Matched line:`, the capture's file name), the title a model gives a capture
+    (`analysis title=`), and an error line, its own or of a program it starts (`journalctl`, `tar`), that names a capture or
+    a pattern file. Such a line that arrives while a capture is open only goes into it, marked `->`. One that arrives while
+    none is open opens a capture at once, and so does one that a start reads again (a first start, which reads the last
+    `--tail-lines` lines, or from a recent boot on (1.84), or one after a hard kill, after a stop before journald had
+    delivered the last lines, or after the journal lost the saved entry). That capture is pushed like any other.
   - The lines without the tag are: what another program writes to the log for it (a container runtime's journald driver,
     which docker's tags with the container's id, or `logger`) and output sent straight into the log file it reads; the
     lines of a unit that hides journald's socket from it or allows it no Unix socket, which it says at start (there an
-    entry of this run is still told by its boot id, PID and process name, but not in a PID namespace other than
+    entry this process wrote is still told by its boot id, PID and process name, but not in a PID namespace other than
     journald's, as with `PrivatePIDs=yes`; an earlier run's only under the copy's own name, with this process's executable
     or the one the position file records); and the lines of a run of 1.80 or earlier. A startup line of 1.82 or earlier
     without the tag still holds the patterns. The unit `--install-service` writes sets the tag;
     `SyslogIdentifier=firewatcher` in a unit written by hand and `--log-opt tag=firewatcher` for docker do the same.
 - Why: a line of text has no boot id, process name or executable beside its PID, and on a central syslog file identical
   nodes share boot-time PIDs, so a PID rule there would hide one node's lines on every node. On the journal, an entry that
-  another process wrote carries that process's fields, and an earlier run's or a child's its own, so only the tag tells it.
+  another process wrote carries that process's fields, and an earlier run's or a child's its own, so only the tag tells it,
+  and that only where journald recorded root or the user firewatcher runs as.
 - Revisit when: an operator hits it.
 - Approved: chief's decisions, not the user's words (each undo is in docs/progress/questions-decided.md): C763,
   2026-12-14, text told by name; C806 and C808, 2026-12-15, lines written by another process, and a first start among the
@@ -56,9 +59,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Why: systemd writes a unit's settings into the start of the stream it makes, where firewatcher cannot read them back, and
   reading them from the unit would copy systemd's rules; journald 219 takes a unit's name from a stream only when root opened
   it, and the process's cgroup is gone once it has exited; the kernel lets only `CAP_NET_ADMIN` pass `net.core.wmem_max`.
-- Revisit when: an operator needs one of the three, or the part needs another fix. Since the startup lines hold no pattern
-  (1.83), the stream only keeps the echo of a match from being read back in a unit written by hand without the tag, so
-  taking the stream out, which ends this entry, is then to be weighed before another fix.
+- Revisit when: an operator needs one of the three.
 - Approved: chief's decisions of 2026-12-15, not the user's words (each undo is in docs/progress/questions-decided.md): C843
   (the settings), C844 (the 219 unit's name), C845, widened by C855 and confirmed by C860 (the send buffer).
 
