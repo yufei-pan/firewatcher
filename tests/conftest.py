@@ -77,6 +77,9 @@ def isolated_firewatcher_config(tmp_path, monkeypatch):
     # R2 as where firewatcher's own stream could not be opened (the module's value until main() runs), whatever a main()
     # run by an earlier test left: R2 takes the PID unless a test says not
     monkeypatch.setattr(fw, '_output_untagged', True)
+    # a host that has been up for ten days, however long the machine running the tests has been: a start with no saved
+    # position then reads the last lines
+    monkeypatch.setattr(fw, '_uptime', lambda: 864000.0)
     # whatever the modes of the folders the tests and their Python are in
     monkeypatch.setattr(fw, '_place_others_can_change', lambda command: None)
     # an install that leaves its unit_dir out writes here, not into /etc/systemd/system

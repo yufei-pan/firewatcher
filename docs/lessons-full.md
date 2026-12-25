@@ -216,3 +216,9 @@ entries go last, in the same commit as the change:
 - Why we had to change: `priority = 7` in the config ended the service at its next start, and `Restart=always` then started it every 5 seconds: nothing was captured, for a setting that capturing does not use.
 - Original design was wrong because: it checked all settings as one, so the least of them could stop the most important part. A refusal helps where somebody reads it, at the install; a service that starts at boot has nobody to tell.
 - Lesson: let a mistake in the settings of a part take that part only, where the rest can do its job without it, and say so where it is seen. Refuse the whole at the step where the person who made the mistake is there to mend it.
+
+## 2026-12-25 firewatcher 1.84: a start with no saved position reads from a recent boot
+- Changed: where no position is saved (or it cannot be read, or lies ahead of the clock and its entry is gone), a start matches every line since the boot, if the host booted less than `--resume-max` ago; else the last `--tail-lines` lines, as before.
+- Why we had to change: on a node that keeps nothing from one boot to the next, every boot is a first start, so whatever the kernel logged before the last 20 lines was never matched, the hardware errors of the boot among it.
+- Original design was wrong because: it took "no position" for "somebody has just installed this and wants to see it work", the case of a terminal, and not for the case that repeats for the life of a stateless node.
+- Lesson: when a program that resumes finds nothing to resume from, ask what else bounds what it has not seen (here the boot) before it falls back to a sample. Reading again costs a duplicate, a sample costs the event.

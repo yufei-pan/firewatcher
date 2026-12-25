@@ -196,6 +196,38 @@ def test_no_saved_position_reads_the_last_lines(tmp_path, monkeypatch, capsys):
     assert len(incident_logs(out)) == 1 and 'No journal position saved' in capsys.readouterr().out
 
 
+@pytest.mark.parametrize('held', [None, 'no json'], ids=['no file', 'an unreadable one'])
+@pytest.mark.parametrize('up, resume_max, since', [(100.4, 3600, T - 101), (3600, 3600, None), (100, 0, None)],
+                         ids=['booted just now', 'booted long ago', 'reads nothing back'])
+def test_with_no_position_every_line_since_a_recent_boot_is_matched(tmp_path, monkeypatch, capsys, held, up, resume_max, since):
+    # a node that keeps no state from one boot to the next has no position at any start: 1.83 read the last 20 lines, so what
+    # the kernel logged of the hardware at the boot was never matched
+    path = tmp_path / 'journal.position'
+    if held is not None:
+        path.write_text(held)
+    monkeypatch.setattr(fw, '_uptime', lambda: up)
+    position = fw.JournalPosition(str(path), resume_max=resume_max, now=T)
+    boot = [entry(-99, 'HIT of the hardware')] + [entry(n - 90, 'line %d' % n) for n in range(40)]
+    out, journalctl = resume(tmp_path, monkeypatch, position, since=(boot, 0), follow=(boot[-1:] + [entry(1, 'later')], 0),
+                             first=(boot[-20:], 0))
+    if since is None:
+        assert journalctl.kinds() == ['first'] and not incident_logs(out)
+        assert 'reading the last 20 lines' in capsys.readouterr().out
+        return
+    assert journalctl.calls[0][-1] == '--since=@%d' % since and journalctl.kinds() == ['since', 'follow']
+    (log,) = incident_logs(out)
+    assert log.read_text().count('line 39') == 1 and 'later' in log.read_text()
+    assert 'matching every line since the boot, 100 seconds ago.' in capsys.readouterr().out
+
+
+def test_a_position_ahead_of_the_clock_after_a_boot_reads_from_the_boot(tmp_path, monkeypatch):
+    # the hardware clock was far behind and is not corrected yet: the lines of this boot carry its time
+    monkeypatch.setattr(fw, '_uptime', lambda: 50)
+    position = saved_at(tmp_path, 0, 'saved', now=T - 5000)
+    position.lost(T - 5000)  # as when the journal does not hold the entry
+    assert position.since == T - 5050 and 'is in the future; matching every line since the boot, 50 seconds ago' in position.note
+
+
 def test_the_constructor_only_reads_the_file(tmp_path, monkeypatch):
     def no_journalctl(*args, **kwargs):
         raise AssertionError('journalctl started before the capture loop')
@@ -721,7 +753,7 @@ class Daemon(object):
         if stop_taken_by is None:
             # as on a journald host, whatever runs on the machine running the tests
             argv = ['-c', 'import sys; sys.path.insert(0, sys.argv[1]); import firewatcher as fw; '
-                    'fw._journald_present = lambda: True; sys.exit(fw.main(sys.argv[2:]))', str(ROOT)] + argv
+                    'fw._journald_present, fw._uptime = (lambda: True), (lambda: 864000.0); sys.exit(fw.main(sys.argv[2:]))', str(ROOT)] + argv
         else:
             argv = ['-c', LAUNCH, str(ROOT), stop_taken_by, str(int(signal.SIGTERM))] + argv
         proc = subprocess.Popen(

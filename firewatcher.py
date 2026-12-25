@@ -4234,6 +4234,11 @@ class _JournalSource(object):
 		return ''
 
 
+def _uptime():
+	"""Seconds since the boot: Linux's CLOCK_MONOTONIC, which no step of the clock moves."""
+	return time.monotonic()
+
+
 class JournalPosition(object):
 	"""How far the journal was read, kept in a small file so a restart resumes after it.
 
@@ -4263,6 +4268,7 @@ class JournalPosition(object):
 		self.saved_time = None
 		self.shown = None
 		self.tail_lines = tail_lines
+		self.resume_max = resume_max
 		# The last entry read in this run, and the second journald stored it.
 		self.last_cursor = None
 		self.stamp_time = None
@@ -4292,11 +4298,9 @@ class JournalPosition(object):
 			self.kept = _alerts_in(record)
 			saved_time = int(record['time'])
 			shown = datetime.datetime.fromtimestamp(saved_time).isoformat()
-		except FileNotFoundError:
-			self.note = 'No journal position saved in %s yet; reading the last %s lines.' % (path, tail_lines)
-			return
 		except (OSError, ValueError, TypeError, KeyError, OverflowError) as exc:
-			self.note = 'Cannot read the journal position in %s (%s); reading the last %s lines.' % (path, exc, tail_lines)
+			none_yet = isinstance(exc, FileNotFoundError)
+			self.unknown('No journal position saved in %s yet' % path if none_yet else 'Cannot read the journal position in %s (%s)' % (path, exc), now)
 			return
 		if now - saved_time > resume_max:
 			self.since = int(now - resume_max)
@@ -4315,13 +4319,23 @@ class JournalPosition(object):
 		# A 1.69 file, or no cursor in it that passes the check.
 		self.lost(now)
 
+	def unknown(self, why, now):
+		"""No position at all: every line since the boot, where that is less than resume_max ago, else the last lines. Where nothing is
+		kept from one boot to the next, every boot is a first start, and what the kernel says of the hardware comes long before the
+		last lines."""
+		up = _uptime()
+		if up < self.resume_max:
+			self.since = int(now - up)
+			self.note = '%s; matching every line since the boot, %d seconds ago.' % (why, up)
+		else:
+			self.note = '%s; reading the last %s lines.' % (why, self.tail_lines)
+
 	def lost(self, now):
 		"""No entry to resume at (rotated away, a volatile journal after a reboot, a crash that lost it, a 1.69 file): by
 		time, as journalctl itself would go."""
 		self.cursor = None
 		if self.saved_time > now + 60:
-			self.note = 'The journal position in %s, %s, is in the future; reading the last %s lines.' % (
-				self.path, self.shown, self.tail_lines)
+			self.unknown('The journal position in %s, %s, is in the future' % (self.path, self.shown), now)
 			return
 		self.since = self.context_since
 		self.note = 'Cannot find the last entry read before the stop (%s) in the journal; matching every line from %s.' % (

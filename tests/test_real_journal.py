@@ -102,7 +102,7 @@ class Journal(object):
         stream, so no stream of its own is opened and R2 is off (a program sets that itself)."""
         head = [str(program)] if program else [
             sys.executable, '-c', 'import sys; sys.path.insert(0, sys.argv[1]); import firewatcher as fw; '
-            'fw._journald_present = lambda: True; sys.exit(fw.main(sys.argv[2:]))', str(ROOT)]
+            'fw._journald_present, fw._uptime = (lambda: True), (lambda: 864000.0); sys.exit(fw.main(sys.argv[2:]))', str(ROOT)]
         return subprocess.Popen(
             head + ['--config', str(self.conf), '-o', str(self.out), '-t', '300', '--fallback-folder', '',
                     '--position-file', str(self.position), str(self.pat)],
@@ -247,7 +247,7 @@ def test_a_restart_after_the_clock_was_set_back_takes_no_later_line_as_context(j
 
 # a copy as where its own stream could not be opened (a unit that hides journald's socket): R2 tells its entries by the PID
 COPY = ('#!%s\nimport sys\nsys.path.insert(0, %r)\nimport firewatcher as fw\nfw._journald_present = lambda: True\n'
-        'fw._tag_own_output = lambda: None\nsys.exit(fw.main(sys.argv[1:]))\n')
+        'fw._uptime = lambda: 864000.0\nfw._tag_own_output = lambda: None\nsys.exit(fw.main(sys.argv[1:]))\n')
 
 
 @pytest.mark.skipif(not os.path.exists('/proc/self/comm'), reason='needs /proc')
@@ -406,7 +406,7 @@ def test_a_busy_capture_stopped_hundreds_of_times_loses_no_line_and_matches_none
             while done < 50 and reached != cursors[-1]:
                 proc = subprocess.Popen(
                     [sys.executable, '-c', 'import sys; sys.path.insert(0, sys.argv[1]); import firewatcher as fw; '
-                     'fw._journald_present = lambda: True; sys.exit(fw.main(sys.argv[2:]))', str(ROOT),
+                     'fw._journald_present, fw._uptime = (lambda: True), (lambda: 864000.0); sys.exit(fw.main(sys.argv[2:]))', str(ROOT),
                      '--config', str(journal.conf), '-o', str(out), '-t', '10', '--fallback-folder', '',
                      '--position-file', str(position), str(journal.pat)],
                     stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=journal.env)

@@ -95,7 +95,8 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   often a boot whose hardware clock was that far behind and was corrected before firewatcher started; a clock set
   back by hand does it too (shown without a reboot on systemd 219 to 257, 2026-11-25). Started while the clock is
   still more than a minute behind the saved line, firewatcher takes the position for one from the future and reads
-  only the last `--tail-lines` lines. 1.68 did the same, and was worse (it skipped the whole second it could not find).
+  only from the boot (1.84), or the last `--tail-lines` lines where that was longer than `--resume-max` ago. 1.68 did the
+  same, and was worse (it skipped the whole second it could not find).
 - Why: where the saved line is gone, firewatcher can only go by time, and so does journalctl: a cursor from another
   boot lands by its time (tested on systemd 219, 2026-11-23). Where the saved line is still there (a persistent
   journal), a clock set back does not change where the resume starts; the age of the position (`--resume-max`) is

@@ -22,6 +22,7 @@ LAUNCH = r'''
 import os, signal, sys, threading, time
 sys.path.insert(0, sys.argv[1])
 import firewatcher as fw
+fw._uptime = lambda: 864000.0  # as in the tests themselves (conftest)
 who, signum = sys.argv[2], int(sys.argv[3])
 if who == 'a line being handled':
     find = fw.PatternMatcher.find
