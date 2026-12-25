@@ -387,8 +387,8 @@ def test_a_color_code_in_the_text_a_regex_matched_does_not_reach_the_title_heade
     ntfy = server()
     dispatcher(settings_from(tmp_path, conf(ntfy_url=ntfy.url('/topic'))))._process(job)
     (push,) = ntfy.requests
-    assert push['headers']['Title'] == 'box: Out of memory: worker 0 killed [0m'
-    assert push['body'].decode('utf-8').startswith(line)
+    assert push['headers']['Title'] == 'box: Out of memory: worker 0 killed'
+    assert push['body'].decode('utf-8').startswith('app: Out of memory: worker 0 killed / kernel: Call Trace:')
 
 
 def _capture(tmp_path, text, name='cap.log'):

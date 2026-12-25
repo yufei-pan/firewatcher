@@ -1335,8 +1335,14 @@ def test_a_carriage_return_in_a_message_cannot_start_a_line_of_its_own(tmp_path,
               position)
     assert saved(tmp_path) == {'cursor': cursor(2, 'after'), 'time': T + 2, 'exe': this_exe()}
     logs = incident_logs(out)
-    # one line, the CR in it as it came (read_text would turn it into a line break)
-    assert len(logs) == 1 and b'app[1]: x\r2026-13-01T00:00:00Z HIT poison' in logs[0].read_bytes()
+    assert len(logs) == 1 and b'app[1]: x\\x0d2026-13-01T00:00:00Z HIT poison' in logs[0].read_bytes()
+
+
+def test_the_context_read_back_holds_no_control_character(tmp_path, monkeypatch):
+    position = saved_at(tmp_path, 0, 'saved')
+    out, _ = resume(tmp_path, monkeypatch, position, cursor=([entry(0, 'saved'), entry(5, 'HIT after')], 0),
+                    reverse=([entry(0, 'saved'), entry(-5, 'con\x07text')], 0))
+    assert 'app[1]: con\\x07text\n' in incident_logs(out)[0].read_text()
 
 
 def test_a_stop_between_lines_keeps_the_last_one_read(tmp_path, monkeypatch):

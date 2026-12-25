@@ -1700,8 +1700,29 @@ def test_storm_captures_do_not_decompress_what_earlier_ones_hold(tmp_path, monke
 
 def test_a_carriage_return_does_not_split_a_line(tmp_path):
     out = capture(tmp_path, 'x\r2000-01-01T00:00:00Z HIT that looks like its own entry\nafter\n')
-    data = incident_logs(out)[0].read_bytes()
-    assert b'Matched line:    x\r2000-01-01T00:00:00Z HIT' in data
+    # nor does it take a terminal back to the start of the line
+    assert b'Matched line:    x\\x0d2000-01-01T00:00:00Z HIT' in incident_logs(out)[0].read_bytes()
+
+
+def test_a_control_character_in_a_line_is_written_as_its_name_and_a_color_code_left_out(tmp_path, capsys):
+    lines = ['\x1b[1;31mred\x1b[0m before', '\x1b]0;title\x07\x1b[2J\x00\x9b1A\x7f\tHIT\x1b[31m now', 'a \x1b[\x1b[0m31m b', 'windows line\r']
+    out = capture(tmp_path, ('\n'.join(lines) + '\n').encode('utf-8'))
+    shown = '\\x1b]0;title\\x07\\x1b[2J\\x00\\x9b1A\\x7f\tHIT now'
+    text = incident_logs(out)[0].read_bytes().decode('utf-8')
+    assert '\nred before\n' in text and '-> %s\x1b[0m\n' % shown in text and '\na \\x1b[31m b\n' in text and '\nwindows line\r\n' in text
+    printed = capsys.readouterr().out
+    assert '  Matched line:    %s\n' % shown in printed
+    # what is left of them is firewatcher's own color
+    assert not re.search("[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]", re.sub("\x1b\\[(93|91|0)m", "", text + printed))
+
+
+def test_an_analysis_of_a_server_is_written_without_control_characters(tmp_path, capsys):
+    path = tmp_path / 'cap.log'
+    path.write_text('HIT\n')
+    fw._append_note(str(path), 'title: \x1b[2Jcalm\nsummary:\n\x07ring')
+    fw._journal(fw.syslog.LOG_INFO, 'analysis title=\x1b[2Jcalm \x1b[32mgreen\x1b[0m')
+    assert path.read_text() == 'HIT\n\nfirewatcher-self title: \\x1b[2Jcalm\nfirewatcher-self summary:\nfirewatcher-self \\x07ring\n'
+    assert capsys.readouterr().out == 'firewatcher-self analysis title=\\x1b[2Jcalm green\n'
 
 
 def test_context_buffer_compresses_many_short_lines_early():

@@ -903,10 +903,23 @@ class Settings(object):
 		self.requires_mounts_for = []
 
 
+_COLOR_RE = re.compile('\x1b\\[[0-9;]*m')
+# What a terminal acts on instead of showing it: every control character but the tab and a line's own end (\n, \r\n).
+_CONTROL_RE = re.compile('[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]|\r(?!\n)')
+
+
+def _visible(text):
+	"""text that others wrote, as it is matched, kept and shown: its color codes left out, as journalctl leaves them out, so what
+	is colored in a capture is firewatcher's own mark; any other control character as the \\xNN that names it."""
+	if text[:-1].isprintable() and (text[-1:] == '\n' or text[-1:].isprintable()):
+		return text  # nearly every line, and every line read comes here
+	return _CONTROL_RE.sub(lambda found: '\\x%02x' % ord(found.group()), _COLOR_RE.sub('', text))
+
+
 def _flatten(text):
-	"""One physical line. Newlines become a visible separator."""
+	"""One physical line, its control characters visible. Newlines become a visible separator."""
 	text = str(text).replace('\r\n', '\n').replace('\r', '\n')
-	return text.replace('\n', ' / ')
+	return _visible(text.replace('\n', ' / '))
 
 
 def _hostname():
@@ -1731,8 +1744,8 @@ def _generated_push(incident):
 
 
 def _http_header(text, limit=None):
-	# A Go server, as ntfy is, refuses a request with a control byte in a header, such as a logged color code's in the title.
-	flat = re.sub(r'[\x00-\x1f\x7f]+', ' ', _flatten(text)).strip()[:limit]
+	# _flatten leaves no control character: a Go server, as ntfy is, refuses a request with one in a header
+	flat = _flatten(text).strip()[:limit]
 	return flat.rstrip().encode('latin-1', 'replace').decode('latin-1')
 
 
@@ -2044,7 +2057,7 @@ def _append_note(path, text):
 	with open(path, 'a', encoding='utf-8', opener=_open_own) as handle:
 		handle.write('\n')
 		for row in rows:
-			handle.write('%s %s\n' % (SELF_MARKER, row))
+			handle.write('%s %s\n' % (SELF_MARKER, _visible(row)))
 
 
 def _format_analysis(result):
@@ -2768,6 +2781,7 @@ def capture_messages(command_to_run, patterns, capture_time=300, output_folder=D
 					cut = not line.endswith('\n') and len(line) >= MAX_LINE_CHARS
 					if not cut and not line.endswith('\n'):
 						line += '\n'  # the last line of a file that ends in none: only a piece goes on without one
+					line = _visible(line)  # before anything uses it: matched, kept, written and sent, it is one text
 					read_time = time.time()
 					processed_line_counter += 1
 					if _reload_requested:
@@ -3934,7 +3948,7 @@ def _journal_before(journalctl, cursor, since, now, own=None):
 		while entry is not None and entry[1] >= since:
 			newest = min(newest, entry[1])
 			for line in reversed(entry[2]):
-				yield newest, line, entry[3]
+				yield newest, _visible(line), entry[3]
 			entry = reader.entry()
 	finally:
 		proc.kill()

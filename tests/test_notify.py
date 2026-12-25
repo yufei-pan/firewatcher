@@ -455,7 +455,7 @@ def test_helper_edges(tmp_path, monkeypatch, capsys):
     header = fw._http_header('héllo\n' + ('y' * 400), 12)
     assert '\n' not in header
     assert len(header) <= 12
-    assert fw._http_header('kill\x1b[0m\x00\x7f', 100) == 'kill [0m'
+    assert fw._http_header('kill\x1b[0m\x00\x7f', 100) == 'kill\\x00\\x7f'
     huge = fw._notify_body('hi', 'p' * 5000)
     assert len(huge.encode('utf-8')) <= fw.NTFY_BODY_MAX
     path = tmp_path / 'odd.log'
