@@ -16,8 +16,8 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
     lines hold no pattern's text, so what is left is the echo of a match (`Matched pattern:`, `Matched line:`, the
     capture's file name), and an error line, its own or of a program it starts (`journalctl`, `tar`), that names a capture
     or a pattern file. While the capture is open such a line only goes into it, marked `->`. Read again by a start that
-    reads from before it (a first start, which reads the last `--tail-lines` lines, or one after a hard kill or after the
-    journal lost the saved entry), it opens one more capture, pushed when the line also holds an `always_notify` pattern.
+    reads from before it (a first start, which reads the last `--tail-lines` lines, or from a recent boot on (1.84), or one
+    after a hard kill or after the journal lost the saved entry), it opens one more capture, pushed when the line also holds an `always_notify` pattern.
   - The lines without the tag are: what another program writes to the log for it (a container runtime's journald driver,
     which docker's tags with the container's id, or `logger`) and output sent straight into the log file it reads; the
     lines of a unit that hides journald's socket from it or allows it no Unix socket, which it says at start (there an
@@ -139,9 +139,8 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 ### A crash after a failed install over a unit with settings on its ExecStart starts the new unit
 - Kind: known limitation
 - What the operator sees: an install over a running firewatcher whose unit has the settings on its `ExecStart` (as 1.73
-  and earlier wrote it, the ntfy URL among them), where `enable --now` fails,
-  exits 1, says the service still runs and that the old unit is not put back, and leaves the
-  process running. If it dies, or the host reboots, before the operator fixes the cause and runs the same command again,
+  and earlier wrote it, the ntfy URL among them), where `enable --now` fails, exits 1, says the
+  service still runs and that the old unit is not put back, and leaves the process running. If it dies, or the host reboots, before the operator fixes the cause and runs the same command again,
   systemd starts the new unit, which fails the same way, and the service stays down. 1.74 put the old unit back, and the
   service came back. A running service whose unit has no flag but `--config` on its `ExecStart` (the program, then the
   file it runs where the program's name starts with `python`, `pypy` or `platform-python`, then `--config PATH`) is put
