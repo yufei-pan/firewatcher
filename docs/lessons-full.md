@@ -192,3 +192,9 @@ entries go last, in the same commit as the change:
 - Why we had to change: an install writes the examples into `patterns.d` once and never over what is there, so a better example reaches no host that has the old one.
 - Original design was wrong because: it copied a default into a file of the operator's, where it cannot be told from a choice, with no way to better it later.
 - Lesson: where a default was copied out as plain text, read the exact old value as the new one at the one place that reads it, and leave the file and every other value alone. An example that others copy is held to the cost it has on the worst input, as it runs on what others write.
+
+## 2026-12-25 firewatcher 1.83: the tag firewatcher marks an own line only from root and from its own user
+- Changed: on the journal read through a position file, an entry under the identifier `firewatcher` or `firewatcher.py` is firewatcher's own when journald recorded root or the user it runs as for it, or no user. Before, the identifier alone was enough. A second firewatcher that another user runs is another program to it.
+- Why we had to change: the identifier is the writer's choice, and a line taken as own is matched against nothing.
+- Original design was wrong because: it held that a writer could hide only lines of its own that way, while a line's identifier and its author are not always the same person's choice.
+- Lesson: a mark the writer chooses tells your own records only together with a fact the recorder sets (here the user id): the mark says which program, the fact says who may be believed.

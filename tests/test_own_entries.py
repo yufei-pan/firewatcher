@@ -43,7 +43,7 @@ def judge(saved_exe=None, untagged=True, **facts):
     values = dict((name, value.encode('utf-8', 'surrogateescape') if isinstance(value, str) else value)
                   for name, value in values.items())
     return fw._OwnEntries(*(values[name] for name in ('pid', 'boot', 'comm', 'exe', 'started_as')), started=STARTED,
-                          saved_exe=saved_exe, untagged=untagged)
+                          saved_exe=saved_exe, untagged=untagged, uid=b'1234')
 
 
 def fields(**values):
@@ -57,6 +57,11 @@ def fields(**values):
     (dict(SYSLOG_IDENTIFIER='firewatcher', _PID='9', _BOOT_ID='d' * 32, _COMM='tar', _EXE='/usr/bin/tar'), True),
     (dict(SYSLOG_IDENTIFIER='firewatcher.py', _PID='9'), True),
     (dict(SYSLOG_IDENTIFIER='firewatcher'), True),
+    # root's and this process's own user's (1234 below), no other's
+    (dict(SYSLOG_IDENTIFIER='firewatcher', _PID='9', _UID='0'), True),
+    (dict(SYSLOG_IDENTIFIER='firewatcher', _PID='9', _UID='1234'), True),
+    (dict(SYSLOG_IDENTIFIER='firewatcher', _PID='9', _UID='1000'), False),
+    (dict(SYSLOG_IDENTIFIER='firewatcher', _PID='9', _UID=''), False),
     # R2 (the judge is made untagged here, as after a stream that could not be opened): this process, under any name,
     # received by journald since it started (at its start, or after)
     (dict(SYSLOG_IDENTIFIER='python3', _PID='4242', _BOOT_ID='c' * 32, _COMM='python3', _EXE='/usr/bin/python3.11',

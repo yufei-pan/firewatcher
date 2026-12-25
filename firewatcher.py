@@ -3729,9 +3729,9 @@ def build_parser():
 class _OwnEntries(object):
 	"""Whether a journal entry is firewatcher's own, by its fields (names and values as bytes), never by its text.
 	journald sets the fields that start with _ itself; a writer names itself in SYSLOG_IDENTIFIER, which journald does not
-	check (R1 is that name, kept on purpose, as any local user could already hide their own lines so). Own when:
-	(R1) that name is firewatcher's: what this process and its children print on the stream it opened under that name
-	(_tag_own_output), an earlier run, another firewatcher;
+	check, so a name counts only with a field that journald sets. Own when:
+	(R1) that name is firewatcher's, and the entry is root's or of the user this process runs as (_UID): what this process and its
+	children print on the stream it opened under that name (_tag_own_output), an earlier run, another firewatcher;
 	(R2) only where this process's output reaches the journal under another name (untagged: its own stream could not be
 	opened, _output_untagged): _BOOT_ID, _PID and _COMM are this process's, whatever the name (the unit's, the
 	interpreter's), and the entry was received by journald since this process started: the boot id because PIDs repeat
@@ -3749,9 +3749,10 @@ class _OwnEntries(object):
 
 	NAMES = frozenset(name.encode('ascii') for name in _FIREWATCHER_IDENTS)
 
-	def __init__(self, pid, boot, comm, exe, started_as, started, saved_exe=None, untagged=True):
+	def __init__(self, pid, boot, comm, exe, started_as, started, saved_exe=None, untagged=True, uid=None):
 		self.pid, self.boot, self.comm, self.exe, self.started_as, self.started = pid, boot, comm, exe, started_as, started
 		self.untagged = untagged
+		self.uids = frozenset((b'0', uid, None))  # None: an entry without the field (imported, or an old journal's)
 		self.exes = frozenset(known for known in (exe, saved_exe) if known)
 
 	@classmethod
@@ -3767,11 +3768,12 @@ class _OwnEntries(object):
 				return b''
 		boot = read('/proc/sys/kernel/random/boot_id').rstrip(b'\n').replace(b'-', b'')
 		return cls(str(os.getpid()).encode('ascii'), boot or None, read('/proc/self/comm').rstrip(b'\n') or None,
-				   _own_exe(), os.fsencode(_STARTED_AS) or None, _STARTED_MONOTONIC, saved_exe, _output_untagged)
+				   _own_exe(), os.fsencode(_STARTED_AS) or None, _STARTED_MONOTONIC, saved_exe, _output_untagged,
+				   str(os.getuid()).encode('ascii'))
 
 	def __call__(self, fields):
 		name = fields.get(b'SYSLOG_IDENTIFIER')
-		if name in self.NAMES:
+		if name in self.NAMES and fields.get(b'_UID') in self.uids:
 			return True
 		stamp = fields.get(b'__MONOTONIC_TIMESTAMP')
 		if self.untagged and self.boot and self.comm and fields.get(b'_BOOT_ID') == self.boot and \
