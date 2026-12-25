@@ -165,6 +165,14 @@ def ok_systemctl(*cmd):
     return R()
 
 
+def filter_only_in_config(tmp_path):
+    """--config of a file that says filter_only: a run that ends with its input and does all that a watch does, which a typed
+    --filter-only does not (it only captures and prints)."""
+    conf = tmp_path / 'filter_only.conf'
+    conf.write_text('[watch]\nfilter_only = true\n')
+    return ['--config', str(conf)]
+
+
 def exec_start_words(unit):
     """The words of a unit's ExecStart as shlex splits them (double quotes, \\ and \" escapes), then %% and $$ undone.
     systemd also reads C escapes such as \\n there, which this keeps as two characters."""

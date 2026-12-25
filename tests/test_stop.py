@@ -156,14 +156,13 @@ def test_a_stop_ends_the_run_at_once_whichever_thread_takes_it(tmp_path, who, si
 
 @pytest.mark.parametrize('signum', [signal.SIGTERM, signal.SIGINT], ids=['SIGTERM', 'SIGINT'])
 def test_a_stop_ends_the_last_wait_of_a_run_that_read_its_input_to_the_end(tmp_path, signum):
-    # --filter-only waits for the compressor at the end of its input; 1.71 ended there with a traceback
+    # filter_only in the config waits for the compressor at the end of its input; 1.71 ended there with a traceback
     log, out, pat, conf = tmp_path / 'app.log', tmp_path / 'out', tmp_path / 'p.txt', tmp_path / 'fw.conf'
     pat.write_text('HIT\n')
-    conf.write_text('')
+    conf.write_text('[watch]\nfilter_only = true\n')
     log.write_text('one\nHIT two\n')
     old_month(out)
-    proc = start(tmp_path, 'MainThread', signum, ['--config', conf, '-o', out, '--fallback-folder', '', '--filter-only',
-                                                  '--log-file', log, pat])
+    proc = start(tmp_path, 'MainThread', signum, ['--config', conf, '-o', out, '--fallback-folder', '', '--log-file', log, pat])
     try:
         seen = read_until(proc, 'End of capture')
         deadline = time.time() + 20

@@ -4,7 +4,7 @@ import re
 import pytest
 
 import firewatcher as fw
-from conftest import P, REAL_OUTPUT_FOLDER, exec_start_words, install_over, ok_systemctl, parse_cli, service_settings
+from conftest import P, REAL_OUTPUT_FOLDER, exec_start_words, filter_only_in_config, install_over, ok_systemctl, parse_cli, service_settings
 
 
 def test_missing_default_config_uses_builtins():
@@ -203,10 +203,11 @@ def test_a_value_that_cannot_be_used_does_not_stop_the_capturing(tmp_path, monke
     monkeypatch.setattr(fw, 'post_event', lambda url, token, payload, timeout: posts.append(timeout))
     monkeypatch.setattr(fw, 'call_llm', lambda *args: pytest.fail('the model was asked'))
     conf, src, pat = tmp_path / 'fw.conf', tmp_path / 'src.log', tmp_path / 'p.txt'
-    conf.write_text(text)
+    # filter_only in the config, under a spelling of [watch] that no case here uses: the run ends with its input and tells as a watch does
+    conf.write_text(text + '[WATCH]\nfilter_only = true\n')
     src.write_text('HIT the disk\n')
     pat.write_text('HIT\n')
-    assert fw.main(['--config', str(conf), '--filter_only', '--log-file', str(src), '-o', str(tmp_path / 'out'), str(pat)]) == 0
+    assert fw.main(['--config', str(conf), '--log-file', str(src), '-o', str(tmp_path / 'out'), str(pat)]) == 0
     assert len(list((tmp_path / 'out').rglob('hit*.log'))) == 1
     errors = [line for priority, line in records if priority == fw.syslog.LOG_ERR]
     assert len(errors) == len(lines) and all(re.match('firewatcher-self %s$' % line, error) for line, error in zip(lines, errors))
@@ -432,7 +433,7 @@ def test_main_announces_enabled_llm_and_notify(tmp_path, monkeypatch, capsys):
     pat = tmp_path / 'p.txt'
     pat.write_text('HIT\n')
     rc = fw.main([
-        '--filter_only', '--log-file', str(src), '-o', str(tmp_path / 'out'),
+        *filter_only_in_config(tmp_path), '--log-file', str(src), '-o', str(tmp_path / 'out'),
         '--llm', '--llm-base-url', 'http://127.0.0.1:9/v1', '--llm-model', 'm',
         '--notify', '--ntfy-url', 'https://ntfy.example/t',
         str(pat),
@@ -528,7 +529,7 @@ def test_main_does_not_print_the_ntfy_topic(tmp_path, monkeypatch, capsys):
     pat = tmp_path / 'p.txt'
     pat.write_text('HIT\n')
     rc = fw.main([
-        '--filter_only', '--log-file', str(src), '-o', str(tmp_path / 'out'),
+        *filter_only_in_config(tmp_path), '--log-file', str(src), '-o', str(tmp_path / 'out'),
         '--llm', '--llm-base-url', 'http://user:hunter2@127.0.0.1:9/v1', '--llm-model', 'm',
         '--notify', '--ntfy-url', 'https://ntfy.example/secret-topic-123',
         str(pat),
@@ -591,7 +592,7 @@ def test_main_passes_the_disk_and_memory_limits(tmp_path, monkeypatch, capsys):
     pat.write_text('HIT\n')
     src = tmp_path / 'log'
     src.write_text('x\n')
-    assert fw.main(['--filter_only', '--log-file', str(src), '--min-free-percent', '3', '--buffer-max-mb', '2', str(pat)]) == 0
+    assert fw.main(filter_only_in_config(tmp_path) + ['--log-file', str(src), '--min-free-percent', '3', '--buffer-max-mb', '2', str(pat)]) == 0
     assert (seen['min_free_percent'], seen['buffer_max_mb']) == (3, 2)
     assert 'Keeping at least 3% free' in capsys.readouterr().out
 

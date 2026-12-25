@@ -940,6 +940,7 @@ class Settings(object):
 		self.fallback_folder = DEFAULT_FALLBACK_FOLDER
 		self.tail_lines = '20'
 		self.filter_only = False
+		self.clean_up = True  # whether old months are compressed and deleted; a typed --filter-only does neither
 		self.compress_after_months = 3
 		self.delete_after_months = 0
 		self.capture_line_count_max = 10000
@@ -1042,7 +1043,7 @@ _CONFIG = (
 	('watch', 'tail_lines', 'tail_lines', 'str', 'Initial lines to read; +N starts at line N when reading a file.'),
 	('watch', 'filter_only', 'filter_only', 'bool',
 	 'Process existing logs only instead of following new messages: of the journal, its last tail_lines lines\n'
-	 '(a typed --filter-only reads all of it).'),
+	 '(a typed --filter-only reads all of it, and only captures and prints).'),
 	('watch', 'compress_after_months', 'compress_after_months', 'int',
 	 'Compress a month\'s captures this many whole months after it ended; 0 disables.'),
 	('watch', 'delete_after_months', 'delete_after_months', 'int',
@@ -1297,6 +1298,11 @@ def resolve_settings(args, environ=None, watching=False):
 	settings.unit_name = getattr(args, 'unit_name', None) or DEFAULT_UNIT_NAME
 	settings.no_enable = bool(getattr(args, 'no_enable', False))
 	validate_settings(settings, wrong)
+	if watching and getattr(args, 'filter_only', None):
+		# A typed --filter-only tries patterns out on what is there: it captures and prints. The telling and the folder's upkeep are the
+		# service's, and filter_only in the config does all of it. Where events_url is set the model was off, and stays off.
+		settings.llm_enabled = settings.llm_enabled and not settings.events_url
+		settings.notify_enabled, settings.events_url, settings.clean_up, settings.min_free_percent = False, '', False, 0
 	return settings
 
 
@@ -2906,7 +2912,7 @@ def _end_capture(capture, captured_line_counter, capture_line_count_max, inciden
 				dispatcher.submit(job)
 
 
-def capture_messages(command_to_run, patterns, capture_time=300, output_folder=DEFAULT_OUTPUT_FOLDER, compress_after_months=3, delete_after_months=0,capture_line_count_max=10000, notify_settings=None, capture_time_max=DEFAULT_CAPTURE_TIME_MAX, fallback_folder=None, always_notify_patterns=None, min_free_percent=0, buffer_max_mb=DEFAULT_BUFFER_MAX_MB, purge_interval=DEFAULT_PURGE_INTERVAL, reload_patterns=None, journal_position=None):
+def capture_messages(command_to_run, patterns, capture_time=300, output_folder=DEFAULT_OUTPUT_FOLDER, compress_after_months=3, delete_after_months=0,capture_line_count_max=10000, notify_settings=None, capture_time_max=DEFAULT_CAPTURE_TIME_MAX, fallback_folder=None, always_notify_patterns=None, min_free_percent=0, buffer_max_mb=DEFAULT_BUFFER_MAX_MB, purge_interval=DEFAULT_PURGE_INTERVAL, reload_patterns=None, journal_position=None, clean_up=True):
 	"""Tail the log file and process lines with buffer management.
 
 	capture_time_max bounds how long one capture runs however often its pattern repeats (0: no bound).
@@ -2927,9 +2933,11 @@ def capture_messages(command_to_run, patterns, capture_time=300, output_folder=D
 	context = ContextBuffer(max(0, capture_time), buffer_max_mb * 1024 * 1024)
 	# The guard comes first, so the compressors' first runs already keep to its floor.
 	disk_guard = DiskGuard(min_free_percent, purge_interval=purge_interval)
-	log_compressors = [Log_Compressor(output_folder, compress_after_months, delete_after_months, background=True, guard=disk_guard)]
+	folders = [output_folder]
 	if fallback_folder and os.path.abspath(fallback_folder) != os.path.abspath(output_folder):
-		log_compressors.append(Log_Compressor(fallback_folder, compress_after_months, delete_after_months, background=True, guard=disk_guard))
+		folders.append(fallback_folder)
+	log_compressors = [Log_Compressor(folder, compress_after_months, delete_after_months, background=True, guard=disk_guard)
+					   for folder in (folders if clean_up else [])]
 	capture_until = None
 	capture_ends_by = None  # capture_time_max after the capture opened; capture_until never passes it
 	capture = None
@@ -3984,7 +3992,7 @@ def build_parser():
 	parser.add_argument('--tail_lines', '--tail-lines', type=str, default=None, help='Number of lines to tail from the log file. Default: 20 lines. ( Note: Use +N to tail from the Nth line.) ( Note: +N does not work with journalctl.)')
 
 	filt = parser.add_mutually_exclusive_group()
-	filt.add_argument('--filter_only', '--filter-only', dest='filter_only', action='store_true', help='Only filter logs and do not wait for new lines. A file is read whole (cat), and so is the journal, unless --tail-lines is given with it; filter_only in the config reads the last tail_lines lines of the journal. What is found is captured, and told, as by a watch. '
+	filt.add_argument('--filter_only', '--filter-only', dest='filter_only', action='store_true', help='Only filter logs and do not wait for new lines. A file is read whole (cat), and so is the journal, unless --tail-lines is given with it; filter_only in the config reads the last tail_lines lines of the journal. Typed, it only captures and prints: it pushes nothing, posts nothing to an events service and cleans nothing up (no compressing, no deleting, no free-space floor). filter_only in the config does all that a watch does. '
 					  'Lines arrive faster than real time, so -t and --capture-time-max do not bound a capture: it runs to --capture_line_count_max lines or the end of the input.')
 	filt.add_argument('--no-filter_only', '--no-filter-only', dest='filter_only', action='store_false', help='Follow new log lines. Overrides filter_only from the config file.')
 	parser.add_argument('--compress-after-months', type=int, default=None, help='Compress a month of captures once this many whole months have passed since it ended. Default: 3.')
@@ -4890,8 +4898,11 @@ def _watch(resolved):
 		print(f"Fallback folder: {resolved.fallback_folder}")
 	if resolved.min_free_percent:
 		print(f"Keeping at least {resolved.min_free_percent:g}% free where captures are written.")
-	print(f"Compress logs after {resolved.compress_after_months} months.")
-	print(f"Delete logs after {resolved.delete_after_months} months.")
+	if resolved.clean_up:
+		print(f"Compress logs after {resolved.compress_after_months} months.")
+		print(f"Delete logs after {resolved.delete_after_months} months.")
+	else:
+		print("A typed --filter-only only captures and prints: it pushes nothing, posts nothing to an events service and cleans nothing up.")
 	if resolved.llm_enabled and resolved.events_url:
 		print("LLM analysis off: events_url is set, so the events service judges captures.")
 	elif resolved.llm_enabled:
@@ -4920,6 +4931,7 @@ def _watch(resolved):
 			buffer_max_mb=resolved.buffer_max_mb,
 			reload_patterns=lambda: _load_pattern_sets(resolved.pattern_file, resolved.always_notify),
 			journal_position=journal_position,
+			clean_up=resolved.clean_up,
 		)
 	finally:
 		if position_lock is not None and position_lock >= 0:
