@@ -24,7 +24,7 @@ Open work lives here and nowhere else (RULES, "Long work: the progress file"). E
   - A node without a saved position (every boot of a stateless node) reads the last 20 lines only, so what the kernel logged at the boot before them is never matched: where the host booted less than `--resume-max` ago, read from the boot.
   - A second install without the flags of the first drops, without a word, what only the unit held (the mount, another `--config`): it is to name each line that goes. The install says "Enabled and started" without looking: one look after 3 seconds.
   - Settings that are read as nothing or as something else without a word (`[LLM]`, `capture-time`, a path in quotes, a key under the wrong section, a line indented by one blank): read what is meant, one line for the rest. A pattern copied from a log line that holds `[...]` never matches.
-  - `delete_after_months = 1` can delete a capture two days after it was made (off by default).
+  - `delete_after_months = 1` can delete a capture two days after it was made (off by default); after a boot with a clock far behind, the month is archived, or deleted, minutes later: a month that was changed within the last day is left alone.
   - What could go: the list of settings kept twice (the config writer and the example), the rules by which an old unit is put back.
 
 ### Standing rows
