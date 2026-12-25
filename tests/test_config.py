@@ -4,7 +4,7 @@ import re
 import pytest
 
 import firewatcher as fw
-from conftest import P, exec_start_words, install_over, ok_systemctl, parse_cli, service_settings
+from conftest import P, REAL_OUTPUT_FOLDER, exec_start_words, install_over, ok_systemctl, parse_cli, service_settings
 
 
 def test_missing_default_config_uses_builtins():
@@ -691,7 +691,15 @@ def test_notes_survive_a_generated_config_round_trip(tmp_path):
     assert notes_of(empty) == ''
 
 
-def test_example_config_has_an_empty_notes_setting():
-    import os
+def test_the_example_config_is_what_an_install_writes():
+    # written by hand, it had lost events_url and events_token; below its own opening lines it is the text for these settings
+    settings = fw.Settings()
+    settings.pattern_file = ['/etc/firewatcher/patterns.d']
+    settings.output_folder, settings.fallback_folder = REAL_OUTPUT_FOLDER, '/var/lib/firewatcher/captured_messages/'
+    settings.position_file = '/var/lib/firewatcher/journal.position'
+    settings.llm_base_url, settings.llm_model = 'http://127.0.0.1:11434/v1', 'llama3.1'
+    settings.ntfy_url = 'https://ntfy.sh/firewatcher-myhost-REPLACE_ME'
     example = os.path.join(os.path.dirname(fw.__file__), 'examples', 'firewatcher.conf')
-    assert notes_of(example) == ''
+    with open(example, encoding='utf-8') as handle:
+        written = [line.rstrip() for line in fw.render_config_text(settings).splitlines()]  # `key = ` where it has no value
+        assert handle.read().partition('\n\n')[2].splitlines() == written

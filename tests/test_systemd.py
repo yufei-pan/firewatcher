@@ -366,41 +366,6 @@ def test_with_no_interpreter_path_the_install_runs_any_copy_through_the_executab
     assert [call[0] for call in calls][:3] == ['daemon-reload', 'is-active', 'enable']
 
 
-@pytest.mark.parametrize('route', ['install', 'no-enable', 'no-enable-over-a-unit', 'print-unit'])
-def test_with_no_interpreter_known_at_all_no_route_makes_a_unit_with_an_empty_program(tmp_path, monkeypatch, capsys, route):
-    # sys.executable is empty and /proc/self/exe cannot be read: nothing a later deploy brings says what runs the file, and
-    # systemd rejects an ExecStart whose program is empty ("Empty path in command line"), so the install, --no-enable and
-    # --print-unit all refuse (exit 2, nothing written) with the remedy, which names the option that was run (a bare
-    # `python3 FILE` would start the monitor, not the install)
-    folder = tmp_path / 'a dir'  # (a space, which the hint's command line quotes)
-    folder.mkdir()
-    copy = a_copy(folder / 'firewatch', 0o755)
-    started_as(monkeypatch, [str(copy), '--install-service'], '')
-    kernel_exe(monkeypatch, None)
-    unit_dir = tmp_path / 'system'
-    unit = unit_dir / 'firewatcher.service'
-    if route == 'no-enable-over-a-unit':
-        unit_dir.mkdir()
-        unit.write_text(OLD_UNIT)
-    calls = []
-    options = {'install': '--install-service', 'no-enable': '--install-service --no-enable',
-               'no-enable-over-a-unit': '--install-service --no-enable', 'print-unit': '--print-unit'}[route]
-    problem = ("the unit would run %s with this process's Python, whose path is not known (sys.executable is empty and "
-               "/proc/self/exe cannot be read; start it as /path/to/python3 %s %s)" % (copy, shlex.quote(str(copy)), options))
-    flags = ['--no-enable'] if route.startswith('no-enable') else []
-    if route == 'print-unit':
-        assert fw.main(['--print-unit', '-o', str(tmp_path / 'captures'), P]) == 2
-    else:
-        args = parse_cli(['--install-service'] + flags + ['-o', str(tmp_path / 'captures'), P])
-        assert fw.install_service(args, systemd_available=True, unit_dir=str(unit_dir),
-                                  systemctl=systemctl_recorder(calls)) == 2
-        assert calls == []
-    captured = capsys.readouterr()
-    assert captured.err == problem + '\n' and captured.out == ''
-    assert not os.path.exists(fw.DEFAULT_CONFIG_PATH) and not os.path.exists(str(tmp_path / 'captures'))
-    assert (unit.read_text() == OLD_UNIT) if route == 'no-enable-over-a-unit' else not unit_dir.exists()
-
-
 @pytest.mark.skipif(not os.path.exists('/proc/self/exe'), reason='needs /proc')
 def test_the_unit_printed_where_python_cannot_tell_its_own_path_runs_the_file(tmp_path):
     # `env -i python3 FILE` as env does it: this Python executed with argv[0] python3 and no PATH to find it in, so

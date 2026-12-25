@@ -986,42 +986,63 @@ def _coerce_int(value, key):
 	raise ConfigError('invalid integer for %s' % key)
 
 
-# Every setting the config file holds, as (section, key, Settings attribute, kind), in the order a new config lists
-# them. The reader takes each by its kind, and an install writes the settings it is given by the same table. [llm] note
-# is also read for notes (see _config_values).
-_CONFIG_KEYS = (
-	('watch', 'patterns', 'pattern_file', 'patterns'),
-	('watch', 'log_file', 'log_file', 'path'),
-	('watch', 'capture_time', 'capture_time', 'int'),
-	('watch', 'capture_time_max', 'capture_time_max', 'int'),
-	('watch', 'output_folder', 'output_folder', 'path'),
-	('watch', 'fallback_folder', 'fallback_folder', 'path'),
-	('watch', 'tail_lines', 'tail_lines', 'str'),
-	('watch', 'filter_only', 'filter_only', 'bool'),
-	('watch', 'compress_after_months', 'compress_after_months', 'int'),
-	('watch', 'delete_after_months', 'delete_after_months', 'int'),
-	('watch', 'capture_line_count_max', 'capture_line_count_max', 'int'),
-	('watch', 'buffer_max_mb', 'buffer_max_mb', 'int'),
-	('watch', 'min_free_percent', 'min_free_percent', 'float'),
-	('watch', 'purge_interval', 'purge_interval', 'int'),
-	('watch', 'position_file', 'position_file', 'path'),
-	('watch', 'resume_max', 'resume_max', 'int'),
-	('llm', 'enabled', 'llm_enabled', 'bool'),
-	('llm', 'base_url', 'llm_base_url', 'str'),
-	('llm', 'model', 'llm_model', 'str'),
-	('llm', 'api_key', 'llm_api_key', 'str'),
-	('llm', 'timeout', 'llm_timeout', 'int'),
-	('llm', 'max_bytes', 'llm_max_bytes', 'int'),
-	('llm', 'notes', 'llm_notes', 'str'),
-	('notify', 'enabled', 'notify_enabled', 'bool'),
-	('notify', 'ntfy_url', 'ntfy_url', 'str'),
-	('notify', 'token', 'ntfy_token', 'str'),
-	('notify', 'priority', 'ntfy_priority', 'int'),
-	('notify', 'timeout', 'ntfy_timeout', 'int'),
-	('notify', 'events_url', 'events_url', 'str'),
-	('notify', 'events_token', 'events_token', 'str'),
-	('notify', 'always_notify', 'always_notify', 'patterns'),
+# Every setting the config file holds, as (section, key, Settings attribute, kind, the comment above it in a new config), in the
+# order a new config lists them. The reader takes each by its kind, an install writes the settings it is given by the same table,
+# and examples/firewatcher.conf is what it renders. [llm] note is also read for notes (see _config_values).
+_CONFIG = (
+	('watch', 'patterns', 'pattern_file', 'patterns', 'Pattern files or directories, comma-separated or one per indented line.'),
+	('watch', 'log_file', 'log_file', 'path', 'Leave blank to use journald, then /var/log/syslog or /var/log/messages.'),
+	('watch', 'capture_time', 'capture_time', 'int', 'Seconds of context to capture after a match.'),
+	('watch', 'capture_time_max', 'capture_time_max', 'int',
+	 'Longest one capture may run, in seconds, however often its pattern repeats; 0 disables.'),
+	('watch', 'output_folder', 'output_folder', 'path', 'Directory for incident captures and journal.log.'),
+	('watch', 'fallback_folder', 'fallback_folder', 'path',
+	 'Where a capture continues when output_folder cannot be written; leave blank to disable.'),
+	('watch', 'tail_lines', 'tail_lines', 'str', 'Initial lines to read; +N starts at line N when reading a file.'),
+	('watch', 'filter_only', 'filter_only', 'bool', 'Process existing logs only instead of following new messages.'),
+	('watch', 'compress_after_months', 'compress_after_months', 'int',
+	 'Compress a month\'s captures this many whole months after it ended; 0 disables.'),
+	('watch', 'delete_after_months', 'delete_after_months', 'int',
+	 'Delete a month\'s captures this many whole months after it ended; 0 disables.'),
+	('watch', 'capture_line_count_max', 'capture_line_count_max', 'int',
+	 'Maximum lines written after a match; the lines before it are bounded by capture_time and buffer_max_mb.'),
+	('watch', 'buffer_max_mb', 'buffer_max_mb', 'int',
+	 'Memory, in MiB, for the lines kept before a match, compressed; the oldest are dropped past it.'),
+	('watch', 'min_free_percent', 'min_free_percent', 'float',
+	 'Free-space floor in percent (0 to 50; 0 disables). Near it, old months may be deleted (see the README),\n'
+	 'then captures move to the fallback folder or stop.'),
+	('watch', 'purge_interval', 'purge_interval', 'int',
+	 'Least seconds between two deletions of old months in one folder for free space; 0: no wait.'),
+	('watch', 'position_file', 'position_file', 'path',
+	 'Where firewatcher remembers how far it read the journal, so a restart resumes there;\n'
+	 'leave blank to read the last tail_lines lines at every start instead.'),
+	('watch', 'resume_max', 'resume_max', 'int',
+	 'At start, the most seconds of journal read back: lines logged while stopped, then context; 0: none.'),
+	('llm', 'enabled', 'llm_enabled', 'bool', 'Set true after configuring your OpenAI-compatible API and model.'),
+	('llm', 'base_url', 'llm_base_url', 'str', 'API root, e.g. http://127.0.0.1:11434/v1; do not add /chat/completions.'),
+	('llm', 'model', 'llm_model', 'str', 'Model name accepted by the API, e.g. llama3.1.'),
+	('llm', 'api_key', 'llm_api_key', 'str', 'Optional secret; FIREWATCHER_LLM_API_KEY overrides this value.'),
+	('llm', 'timeout', 'llm_timeout', 'int', 'Seconds a whole request may take.'),
+	('llm', 'max_bytes', 'llm_max_bytes', 'int', 'Maximum capture bytes sent to the model.'),
+	('llm', 'notes', 'llm_notes', 'note', 'Optional note sent to the model with each capture, e.g. what is normal on this host.'),
+	('notify', 'enabled', 'notify_enabled', 'bool', 'Enable pushes; when LLM analysis is on, the model decides whether to notify.'),
+	('notify', 'ntfy_url', 'ntfy_url', 'str',
+	 'Subscribe to this topic in ntfy; keep unprotected topic URLs private.\n'
+	 'If no URL is supplied, generate firewatcher-<hostname>-<12 random characters>.'),
+	('notify', 'token', 'ntfy_token', 'str', 'Optional secret; FIREWATCHER_NTFY_TOKEN overrides this value.'),
+	('notify', 'priority', 'ntfy_priority', 'int', 'ntfy priority: 1 (minimum) through 5 (maximum).'),
+	('notify', 'timeout', 'ntfy_timeout', 'int', 'Seconds a whole request may take.'),
+	('notify', 'events_url', 'events_url', 'str',
+	 'Optional: an http(s) URL that receives each capture, with an excerpt, as JSON, and judges it: while this\n'
+	 'is set, the LLM above is off. When a POST fails, only what always_notify matched is pushed to ntfy.\n'
+	 'A user:password in the URL is not sent.'),
+	('notify', 'events_token', 'events_token', 'str',
+	 'Optional secret sent as "Authorization: Bearer"; FIREWATCHER_EVENTS_TOKEN overrides this value.'),
+	('notify', 'always_notify', 'always_notify', 'patterns',
+	 'Pattern files or directories. A line that matched and also matches one of these is pushed as it is read,\n'
+	 'whatever the LLM says, and posted to events_url with "push": true. Blank: every alert waits for its capture.'),
 )
+_CONFIG_KEYS = tuple(row[:4] for row in _CONFIG)
 
 
 class _ConfigParser(configparser.ConfigParser):
@@ -1070,7 +1091,7 @@ def _config_oddities(text, path):
 	"""A line for each place in a config file that does not do what it looks like: a key that is no setting, and a path or a text that
 	took in the indented line after it. Each names the key, never the value, which can be a secret."""
 	kinds = dict(((section, key), kind) for section, key, _attr, kind in _CONFIG_KEYS)
-	kinds['llm', 'note'] = kinds['llm', 'notes'] = 'note'
+	kinds['llm', 'note'] = 'note'
 	lines = []
 	for (section, key), value in _config_items(text, path).items():
 		if (section, key) not in kinds:
@@ -1401,84 +1422,18 @@ def render_config_text(settings):
 		'# firewatcher configuration. Explicit command-line flags override this file.',
 		'# FIREWATCHER_LLM_API_KEY, FIREWATCHER_NTFY_TOKEN and FIREWATCHER_EVENTS_TOKEN override api_key, token',
 		'# and events_token. Those three secrets are not command-line flags.',
-		'',
-		'[watch]',
-		'# Pattern files or directories, comma-separated or one per indented line.',
-		'patterns = %s' % _ini_patterns(settings.pattern_file),
-		'# Leave blank to use journald, then /var/log/syslog or /var/log/messages.',
-		'log_file = %s' % _ini_text(settings.log_file),
-		'# Seconds of context to capture after a match.',
-		'capture_time = %s' % int(settings.capture_time),
-		'# Longest one capture may run, in seconds, however often its pattern repeats; 0 disables.',
-		'capture_time_max = %s' % int(settings.capture_time_max),
-		'# Directory for incident captures and journal.log.',
-		'output_folder = %s' % _ini_text(settings.output_folder),
-		'# Where a capture continues when output_folder cannot be written; leave blank to disable.',
-		'fallback_folder = %s' % _ini_text(settings.fallback_folder),
-		'# Initial lines to read; +N starts at line N when reading a file.',
-		'tail_lines = %s' % _ini_text(settings.tail_lines),
-		'# Process existing logs only instead of following new messages.',
-		'filter_only = %s' % ('true' if settings.filter_only else 'false'),
-		'# Compress a month\'s captures this many whole months after it ended; 0 disables.',
-		'compress_after_months = %s' % int(settings.compress_after_months),
-		'# Delete a month\'s captures this many whole months after it ended; 0 disables.',
-		'delete_after_months = %s' % int(settings.delete_after_months),
-		'# Maximum lines written after a match; the lines before it are bounded by capture_time and buffer_max_mb.',
-		'capture_line_count_max = %s' % int(settings.capture_line_count_max),
-		'# Memory, in MiB, for the lines kept before a match, compressed; the oldest are dropped past it.',
-		'buffer_max_mb = %s' % int(settings.buffer_max_mb),
-		'# Free-space floor in percent (0 to 50; 0 disables). Near it, old months may be deleted (see the README),',
-		'# then captures move to the fallback folder or stop.',
-		'min_free_percent = %g' % settings.min_free_percent,
-		'# Least seconds between two deletions of old months in one folder for free space; 0: no wait.',
-		'purge_interval = %s' % int(settings.purge_interval),
-		'# Where firewatcher remembers how far it read the journal, so a restart resumes there;',
-		'# leave blank to read the last tail_lines lines at every start instead.',
-		'position_file = %s' % _ini_text(settings.position_file),
-		'# At start, the most seconds of journal read back: lines logged while stopped, then context; 0: none.',
-		'resume_max = %s' % int(settings.resume_max),
-		'',
-		'[llm]',
-		'# Set true after configuring your OpenAI-compatible API and model.',
-		'enabled = %s' % ('true' if settings.llm_enabled else 'false'),
-		'# API root, e.g. http://127.0.0.1:11434/v1; do not add /chat/completions.',
-		'base_url = %s' % _ini_text(settings.llm_base_url),
-		'# Model name accepted by the API, e.g. llama3.1.',
-		'model = %s' % _ini_text(settings.llm_model),
-		'# Optional secret; FIREWATCHER_LLM_API_KEY overrides this value.',
-		'api_key = %s' % _ini_text(settings.llm_api_key),
-		'# Seconds a whole request may take.',
-		'timeout = %s' % int(settings.llm_timeout),
-		'# Maximum capture bytes sent to the model.',
-		'max_bytes = %s' % int(settings.llm_max_bytes),
-		'# Optional note sent to the model with each capture, e.g. what is normal on this host.',
-		# Flattened here too: this takes any Settings, and a raw newline would add INI lines.
-		'notes = %s' % _note_text(settings.llm_notes),
-		'',
-		'[notify]',
-		'# Enable pushes; when LLM analysis is on, the model decides whether to notify.',
-		'enabled = %s' % ('true' if settings.notify_enabled else 'false'),
-		'# Subscribe to this topic in ntfy; keep unprotected topic URLs private.',
-		'# If no URL is supplied, generate firewatcher-<hostname>-<12 random characters>.',
-		'ntfy_url = %s' % _ini_text(settings.ntfy_url or _generate_ntfy_url()),
-		'# Optional secret; FIREWATCHER_NTFY_TOKEN overrides this value.',
-		'token = %s' % _ini_text(settings.ntfy_token),
-		'# ntfy priority: 1 (minimum) through 5 (maximum).',
-		'priority = %s' % int(settings.ntfy_priority),
-		'# Seconds a whole request may take.',
-		'timeout = %s' % int(settings.ntfy_timeout),
-		'# Optional: an http(s) URL that receives each capture, with an excerpt, as JSON, and judges it: while this',
-		'# is set, the LLM above is off. When a POST fails, only what always_notify matched is pushed to ntfy.',
-		'# A user:password in the URL is not sent.',
-		'events_url = %s' % _ini_text(settings.events_url),
-		'# Optional secret sent as "Authorization: Bearer"; FIREWATCHER_EVENTS_TOKEN overrides this value.',
-		'events_token = %s' % _ini_text(settings.events_token),
-		'# Pattern files or directories. A line that matched and also matches one of these is pushed as it is read,',
-		'# whatever the LLM says, and posted to events_url with "push": true. Blank: every alert waits for its capture.',
-		'always_notify = %s' % _ini_patterns(settings.always_notify),
-		'',
 	]
-	return '\n'.join(lines)
+	last = None
+	for section, key, attr, kind, comment in _CONFIG:
+		if section != last:
+			lines.extend(['', '[%s]' % section])
+			last = section
+		value = getattr(settings, attr)
+		if attr == 'ntfy_url' and not value:
+			value = _generate_ntfy_url()
+		lines.extend('# ' + line for line in comment.split('\n'))
+		lines.append('%s = %s' % (key, _config_value_text(kind, value)))
+	return '\n'.join(lines) + '\n'
 
 
 def _strict_utf8(text):
@@ -1619,7 +1574,7 @@ def _config_value_text(kind, value):
 		return '%d' % value
 	if kind == 'float':
 		return '%g' % value
-	return _ini_text(value)
+	return _note_text(value) if kind == 'note' else _ini_text(value)
 
 
 def _as_read(kind, value):
@@ -1629,7 +1584,7 @@ def _as_read(kind, value):
 		return [_fs_path(_strict_utf8(path)) for path in value if path]
 	if kind == 'path':
 		return _fs_path(_strict_utf8(value))
-	if kind == 'str':
+	if kind in ('str', 'note'):
 		return _strict_utf8(value)
 	if kind == 'float':
 		return float('%g' % value)
@@ -3341,8 +3296,7 @@ def resolve_command():
 	runs the pip command where the file it links to does not; where sys.executable is empty, as under `env -i python3 FILE`,
 	the executable the kernel ran, _own_exe) and the file this process was started as (a copy under any name, the module file
 	of python3 -m firewatcher), so the service runs the code and the Python whose checks the install ran, whatever the file's
-	mode and #! line. The pip or uv command (_runs_itself) is the program alone: the same exec, under its own name. The
-	interpreter is '' only where neither is known, which render_unit_file refuses."""
+	mode and #! line. The pip or uv command (_runs_itself) is the program alone: the same exec, under its own name."""
 	started = os.path.abspath(sys.argv[0] if sys.argv else '')
 	if _runs_itself(started):
 		return [started]
@@ -3415,18 +3369,9 @@ def _lines_lost(old, new):
 def render_unit_file(args, command=None):
 	"""Render a systemd unit. Does not require systemd to be present. Its ExecStart runs command (resolve_command's words)
 	and then names only the config file, which holds every setting (any local user can read a unit, and the config is
-	0600). ValueError where the command has no program (resolve_command knows no interpreter): no route to a unit, the
-	install, --no-enable and --print-unit included, writes an ExecStart that systemd rejects."""
-	resolved, raw = _prepare_unit_settings(args)
+	0600)."""
+	resolved, _raw = _prepare_unit_settings(args)
 	command = list(command or resolve_command())
-	if not command[0]:
-		# the remedy names the options that were run: a bare `python3 FILE` starts the monitor, not the install
-		options = '--print-unit' if getattr(raw, 'print_unit', False) else '--install-service'
-		if resolved.no_enable and options == '--install-service':
-			options += ' --no-enable'
-		raise ValueError(f"the unit would run {command[-1]} with this process's Python, whose path is not known (sys.executable "
-						 f"is empty and /proc/self/exe cannot be read; start it as /path/to/python3 "
-						 f"{shlex.quote(command[-1])} {options})")
 	words = command + ['--config', resolved.config_path]
 	exec_start = ' '.join([_quote_unit_arg(words[0], program=True)] + [_quote_unit_arg(word) for word in words[1:]])
 	# remote-fs.target: once the mounts of fstab were tried, whether they came or not. RequiresMountsFor= would keep the service down
@@ -3527,8 +3472,7 @@ def _render_install(args, raw=None, command=None):
 	refuses. The config text is what the install writes to the config, None when it leaves the file
 	as it is; the bytes before are None when there is no config yet.
 	--print-unit and --install-service both call it, so a print shows what the install would write, or its refusal on the
-	config's rules; the pattern and file checks are the install's own, and a print runs neither (a command with no program
-	is refused by both: render_unit_file)."""
+	config's rules; the pattern and file checks are the install's own, and a print runs neither."""
 	resolved, raw = _prepare_unit_settings(args, raw=raw)
 	unit_name = unit_filename(resolved.unit_name)
 	_check_new_unit_name(unit_name)
