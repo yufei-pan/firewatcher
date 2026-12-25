@@ -136,7 +136,11 @@ _GLOB_CHARS = frozenset('*?[')
 
 DEFAULT_CONFIG_PATH = '/etc/firewatcher/firewatcher.conf'
 SELF_MARKER = 'firewatcher-self'
+# While this many captures wait for the worker, the next one goes out without the model, and with OVERFLOW_NOTIFY_TIMEOUT.
 ANALYSIS_QUEUE_MAX = 4
+# The most captures that wait for the worker: each names some tens of lines of up to 4,096 characters, so they take some
+# megabytes. Behind them reading waits, so none is lost.
+ALERTS_WAITING_MAX = 64
 CAPTURE_SYNC_INTERVAL = 1.0
 COMPRESS_INTERVAL = 172800
 LOW_SPACE_REASON = 'because free space there fell below the floor'
@@ -157,6 +161,9 @@ UNSYNCED_MAX = 1024 * 1024
 _FSYNC_UNSUPPORTED = frozenset((errno.EINVAL, errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS))
 _ANSI_RE = re.compile(rb'\x1b\[[0-9;]*m')
 OVERFLOW_NOTIFY_TIMEOUT = 5
+# The most of a server's answer that is read: a model's longest answer (128,000 tokens of about 4 bytes, up to 6 times that
+# JSON-escaped) stays below it.
+ANSWER_MAX = 4 * 1024 * 1024
 PROGRAMMATIC_TITLE_MAX = 120
 NTFY_TITLE_MAX = 200
 NTFY_BODY_MAX = 4096
@@ -1373,7 +1380,7 @@ def render_config_text(settings):
 		'model = %s' % _ini_text(settings.llm_model),
 		'# Optional secret; FIREWATCHER_LLM_API_KEY overrides this value.',
 		'api_key = %s' % _ini_text(settings.llm_api_key),
-		'# HTTP timeout in seconds.',
+		'# Seconds a whole request may take.',
 		'timeout = %s' % int(settings.llm_timeout),
 		'# Maximum capture bytes sent to the model.',
 		'max_bytes = %s' % int(settings.llm_max_bytes),
@@ -1391,7 +1398,7 @@ def render_config_text(settings):
 		'token = %s' % _ini_text(settings.ntfy_token),
 		'# ntfy priority: 1 (minimum) through 5 (maximum).',
 		'priority = %s' % int(settings.ntfy_priority),
-		'# HTTP timeout in seconds.',
+		'# Seconds a whole request may take.',
 		'timeout = %s' % int(settings.ntfy_timeout),
 		'# Optional: an http(s) URL that receives each capture, with an excerpt, as JSON, and judges it: while this',
 		'# is set, the LLM above is off. When the POST fails, only always_notify captures are pushed to ntfy.',
@@ -1767,18 +1774,44 @@ def _http_error_reason(exc, url, detail=None):
 	return reason
 
 
+def _within(seconds, call, *args):
+	"""call(*args), a request, or RuntimeError when it is not done within that many seconds: a socket's own timeout is for each
+	wait for data, not for all of them. It runs on a thread of its own, which nothing waits for afterwards."""
+	done = queue.Queue()
+
+	def run():
+		try:
+			done.put((call(*args), None))
+		except Exception as exc:
+			done.put((None, exc))
+
+	threading.Thread(target=run, name='firewatcher-request', daemon=True).start()
+	try:
+		answer, error = done.get(timeout=seconds)
+	except queue.Empty:
+		raise RuntimeError('no whole answer within %g seconds' % seconds)
+	if error is not None:
+		raise error
+	return answer
+
+
 def _urlopen_bytes(url, data, headers, timeout):
+	"""The answer to a POST, ANSWER_MAX bytes of it at most, within timeout seconds; RuntimeError for a status that is no 2xx."""
+	return _within(timeout, _post_and_read, url, data, headers, timeout)
+
+
+def _post_and_read(url, data, headers, timeout):
 	import urllib.error
 	import urllib.request
 	url = _strip_userinfo(url)
 	request = urllib.request.Request(url, data=data, headers=headers, method='POST')
 	try:
 		with _open_url(request, timeout) as response:
-			return response.read()
+			return response.read(ANSWER_MAX)
 	except urllib.error.HTTPError as exc:
 		detail = ''
 		try:
-			detail = exc.read().decode('utf-8', 'replace')
+			detail = exc.read(ANSWER_MAX).decode('utf-8', 'replace')
 		except Exception:
 			detail = ''
 		raise RuntimeError(_http_error_reason(exc, url, detail))
@@ -1996,8 +2029,7 @@ def post_event(url, token, payload, timeout):
 	request = urllib.request.Request(_strip_userinfo(url), data=json.dumps(payload).encode('utf-8'), headers=headers, method='POST')
 	try:
 		# A 2xx status is the answer; the body is not read, so a stalled one cannot turn it into a failure.
-		with _open_url(request, timeout):
-			pass
+		_within(timeout, lambda: _open_url(request, timeout).close())
 	except urllib.error.HTTPError as exc:
 		raise RuntimeError(_http_error_reason(exc, url))
 	except Exception as exc:
@@ -2028,39 +2060,24 @@ def _format_failure(exc):
 
 
 class IncidentDispatcher(object):
-	"""One worker. Notify-only jobs (priority 0) run ahead of LLM jobs (priority 1)."""
+	"""One worker, which sends every alert in the order the captures ended. The capture loop only queues them, so what a server does,
+	or fails to do, never holds up the reading of the log."""
 
 	def __init__(self, settings, start_thread=True):
 		self.settings = settings
-		self.queue = queue.PriorityQueue(maxsize=ANALYSIS_QUEUE_MAX)
-		self.seq = 0
-		self._seq_lock = threading.Lock()
+		self.queue = queue.Queue(maxsize=ALERTS_WAITING_MAX)
 		self.thread = None
 		if start_thread:
 			self.thread = threading.Thread(target=self._run, name='firewatcher-notify', daemon=True)
 			self.thread.start()
 
 	def submit(self, incident):
-		with self._seq_lock:
-			self.seq += 1
-			seq = self.seq
-		# With events_url the receiver judges, so nothing waits on the model.
-		priority = 1 if self.settings.llm_enabled and not self.settings.events_url else 0
-		try:
-			self.queue.put_nowait((priority, seq, incident))
-		except queue.Full:
-			self._overflow(incident)
+		self.queue.put(incident)
 
 	def close(self):
 		if self.thread is None:
 			return
-		with self._seq_lock:
-			self.seq += 1
-			seq = self.seq
-		try:
-			self.queue.put((2, seq, None), timeout=1)
-		except queue.Full:
-			pass
+		self.queue.put(None)
 		timeout = float(self.settings.llm_timeout) + float(self.settings.ntfy_timeout)
 		if self.settings.events_url:
 			timeout += float(self.settings.ntfy_timeout)  # a failed POST, then the ntfy push
@@ -2068,7 +2085,7 @@ class IncidentDispatcher(object):
 
 	def _run(self):
 		while True:
-			_priority, _seq, incident = self.queue.get()
+			incident = self.queue.get()
 			try:
 				if incident is None:
 					return
@@ -2078,28 +2095,23 @@ class IncidentDispatcher(object):
 			finally:
 				self.queue.task_done()
 
-	def _overflow(self, incident):
-		if self.settings.events_url:
-			_journal(syslog.LOG_WARNING, 'queue full: posting the capture without waiting')
-			self._deliver_unjudged(incident, OVERFLOW_NOTIFY_TIMEOUT)
-			return
-		_journal(syslog.LOG_WARNING, 'analysis skipped, queue full')
-		title, line = _generated_push(incident)
-		self._deliver(incident, True, title, line, OVERFLOW_NOTIFY_TIMEOUT)
-
 	def _deliver_unjudged(self, incident, timeout):
 		"""events_url is set: the receiver judges. Only an always_notify capture counts as worth a push here."""
 		title, line = _generated_push(incident)
 		self._deliver(incident, bool(incident.get('alerts')), title, line, timeout)
 
 	def _process(self, incident):
+		behind = self.queue.qsize() >= ANALYSIS_QUEUE_MAX
+		timeout = min(self.settings.ntfy_timeout, OVERFLOW_NOTIFY_TIMEOUT) if behind else self.settings.ntfy_timeout
 		if self.settings.events_url:
-			self._deliver_unjudged(incident, self.settings.ntfy_timeout)
+			self._deliver_unjudged(incident, timeout)
 			return
 		should_push = True
 		title, body_source = _generated_push(incident)
 		# No path: the capture could not be written anywhere, so there is nothing for the model to read.
-		if self.settings.llm_enabled and incident.get('path'):
+		if self.settings.llm_enabled and behind:
+			_journal(syslog.LOG_WARNING, 'analysis skipped, %d captures are waiting' % self.queue.qsize())
+		elif self.settings.llm_enabled and incident.get('path'):
 			try:
 				result = call_llm(self.settings, incident)
 				_append_note(incident['path'], _format_analysis(result))
@@ -2128,7 +2140,7 @@ class IncidentDispatcher(object):
 					pass
 				# Only the request and the note can raise, before the verdict, title or body change: they go out as generated.
 				_journal(syslog.LOG_ERR, 'LLM analysis failed: %s' % exc, status='LLM analysis failed')
-		self._deliver(incident, should_push, title, body_source, self.settings.ntfy_timeout)
+		self._deliver(incident, should_push, title, body_source, timeout)
 
 	def _deliver(self, incident, should_push, title, body_source, timeout):
 		"""The verdict is known: tell the events service, and push to ntfy unless that took it."""
@@ -3631,7 +3643,7 @@ def build_parser():
 	llm.add_argument('--no-llm', dest='llm', action='store_false', help='Disable LLM analysis, overriding the config file.')
 	parser.add_argument('--llm-base-url', default=None, help='OpenAI-compatible API root, for example https://api.openai.com/v1 or http://127.0.0.1:11434/v1.')
 	parser.add_argument('--llm-model', default=None, help='Model name sent to the LLM API.')
-	parser.add_argument('--llm-timeout', type=int, default=None, help='LLM HTTP timeout in seconds. Default: 60.')
+	parser.add_argument('--llm-timeout', type=int, default=None, help='Seconds the whole LLM request may take. Default: 60.')
 	parser.add_argument('--llm-max-bytes', type=int, default=None, help='Maximum capture bytes sent to the LLM. Default: 48000.')
 	parser.add_argument('--llm-notes', default=None, metavar='TEXT', help="Short note sent to the LLM with each capture, for example what is normal on this host. Default: none; '' clears a note set in the config. A one-word note starting with '-' needs the --llm-notes=TEXT form.")
 	notify = parser.add_mutually_exclusive_group()
@@ -3639,7 +3651,7 @@ def build_parser():
 	notify.add_argument('--no-notify', dest='notify', action='store_false', help='Disable notifications, overriding the config file.')
 	parser.add_argument('--ntfy-url', default=None, help='ntfy topic URL, for example https://ntfy.sh/mytopic.')
 	parser.add_argument('--ntfy-priority', type=int, default=None, help='ntfy priority 1-5. Default: 4.')
-	parser.add_argument('--ntfy-timeout', type=int, default=None, help='ntfy HTTP timeout in seconds for the worker. Default: 10. Queue overflow uses 5 seconds.')
+	parser.add_argument('--ntfy-timeout', type=int, default=None, help='Seconds a whole push may take. Default: 10; at most 5 while four or more captures wait to be sent.')
 	parser.add_argument('--always-notify', action='append', default=None, metavar='PATH', help='Pattern file or directory (repeatable). A capture with a matched line that also matches one of these is pushed even when the LLM says not to notify.')
 	parser.add_argument('-V','--version', action='version', version=f'%(prog)s {version}')
 	parser.set_defaults(filter_only=None, llm=None, notify=None)

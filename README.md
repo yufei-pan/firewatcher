@@ -155,13 +155,13 @@ A log file that firewatcher's own output is written into directly (`StandardOutp
 | `--llm` / `--no-llm` | Enable or disable LLM analysis of each finished capture |
 | `--llm-base-url URL` | OpenAI-compatible API root, such as `http://127.0.0.1:11434/v1` |
 | `--llm-model NAME` | Model name |
-| `--llm-timeout SEC` | LLM HTTP timeout (default: 60) |
+| `--llm-timeout SEC` | Seconds the whole LLM request may take (default: 60) |
 | `--llm-max-bytes N` | Capture bytes sent to the model (default: 48000) |
 | `--llm-notes TEXT` | A short note about this host, sent to the model with each capture (default: none; `''` clears a note set in the config). See [LLM analysis and notifications](#llm-analysis-and-notifications) |
 | `--notify` / `--no-notify` | Enable or disable ntfy pushes |
 | `--ntfy-url URL` | ntfy topic URL, such as `https://ntfy.sh/mytopic` |
 | `--ntfy-priority N` | ntfy priority 1–5 (default: 4) |
-| `--ntfy-timeout SEC` | Worker ntfy timeout (default: 10). A full analysis queue uses 5 seconds |
+| `--ntfy-timeout SEC` | Seconds a whole push may take (default: 10); at most 5 while four or more captures wait to be sent |
 | `--always-notify PATH` | Pattern file or directory (repeatable). A capture with a matched line that also matches one of these is pushed even when the LLM says not to notify |
 | `--install-service` | Install and enable a systemd unit |
 | `--print-unit` | Print that unit and exit |
@@ -222,7 +222,7 @@ Both features default off.
 - If the LLM request times out, returns an HTTP error, or is not the expected JSON, and notifications are on, firewatcher still pushes, using the generated title.
 - No request firewatcher makes (the LLM, ntfy or the events service) follows a redirect: a 3xx answer is a failure, logged as `HTTP 301 from <server> (redirect, not followed)` with only the server, so the request and its token never go on to another host. A failed ntfy push is logged as `ntfy failed`; a failed LLM request falls back as above.
 
-The capture window closes even when no further log lines arrive. Analysis runs on a background worker so log following stays live. The queue holds four captures. When the queue is full, that incident skips the model and, if notifications are on, the capture thread sends the generated-title push itself.
+The capture window closes even when no further log lines arrive. Analysis, events and pushes run on a background worker, so the log is read on whatever a server does. The worker takes the captures in the order they ended. While four or more wait behind one, that one skips the model and goes out with its generated title, each request within 5 seconds, so the worker catches up; behind 64 waiting captures reading waits too, so none is lost. A timeout is for a whole request, from the connection to the end of the answer, of which at most 4 MiB are read.
 
 A capture that fits in `max_bytes` (default 48000) is sent whole. A bigger one is cut around the line that opened it: the header, then the lines just before the match (a quarter of the budget), the lines just after it (half), and the end of the capture (a quarter), each cut marked `[... N bytes skipped ...]`. Room one side does not need goes to the other. The pieces are read separately, so a large capture is never loaded into memory whole.
 

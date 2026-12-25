@@ -131,7 +131,7 @@ def test_text_firewatcher_logs_or_sends_spells_escaped_bytes_as_utf8(tmp_path, m
         def __exit__(self, *exc):
             return False
 
-        def read(self):
+        def read(self, size=-1):
             return json.dumps({'choices': [{'message': {'content': '{"title": "t", "summary": "s", "notify": false}'}}]}).encode()
 
     monkeypatch.setattr(fw, '_open_url', lambda request, timeout: requests.append(request.data) or Reply())
