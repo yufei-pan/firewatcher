@@ -910,7 +910,6 @@ class Settings(object):
 		self.always_notify = []
 		self.unit_name = DEFAULT_UNIT_NAME
 		self.no_enable = False
-		self.requires_mounts_for = []
 
 
 _COLOR_RE = re.compile('\x1b\\[[0-9;]*m')
@@ -1159,44 +1158,8 @@ def resolve_settings(args, environ=None):
 	settings.events_url = (settings.events_url or '').strip()
 	settings.unit_name = getattr(args, 'unit_name', None) or DEFAULT_UNIT_NAME
 	settings.no_enable = bool(getattr(args, 'no_enable', False))
-	settings.requires_mounts_for = _mount_paths(getattr(args, 'requires_mounts_for', None))
 	validate_settings(settings)
 	return settings
-
-
-def _mount_paths(paths):
-	"""The --requires-mounts-for paths for the unit, each with a space at either end stripped (as every other path is) and
-	empty ones dropped.
-
-	systemd ignores a relative or unnormalized path in RequiresMountsFor= with a warning, so each path is
-	made absolute and normalized as text ('.', '..', '//' and a trailing '/'). The file system is not
-	touched: symlinks are not followed (systemd follows none either, and one inside a remote share would
-	lead off it), and a hung NFS mount or an automount point can't stall or trigger anything. The work is
-	done on the path's bytes, so the locale doesn't matter. A newline or carriage return can't be written
-	in any form systemd reads back, and systemd rejects a path that is not UTF-8, so those are refused,
-	before anything is installed."""
-	result = []
-	for path in paths or []:
-		path = path.strip()
-		if not path:
-			continue
-		try:
-			raw = os.path.abspath(os.fsencode(path))
-		except OSError as exc:  # a relative path, and the current directory is gone
-			raise ConfigError('--requires-mounts-for cannot make %r absolute: %s' % (path, exc))
-		raw = b'/' + raw.lstrip(b'/')  # POSIX normpath keeps a leading '//'; systemd does not accept it
-		if b'\n' in raw or b'\r' in raw:
-			raise ConfigError('--requires-mounts-for cannot take a path with a newline or carriage return, '
-							  'which systemd cannot read back from a unit file: %r' % os.fsdecode(raw))
-		try:
-			raw.decode('utf-8')
-		except UnicodeError:
-			raise ConfigError('--requires-mounts-for cannot take a path that is not UTF-8, which systemd '
-							  'rejects: %r' % os.fsdecode(raw))
-		# As the text Python holds every other path in (escaped bytes under a C locale): _strict_utf8 turns the
-		# unit's text into UTF-8 as a whole, and refuses a mix of that text and real characters.
-		result.append(os.fsdecode(raw))
-	return result
 
 
 def validate_settings(settings):
@@ -1691,7 +1654,7 @@ def _service_path(path, flagged):
 	"""path as the service reads it: an absolute path as it is, a relative one under / (systemd starts the service there)
 	when the config holds it, under the folder the install runs in when flagged (a flag); normalized as text (as
 	--config's is), a trailing separator kept because it marks a folder to make. The working folder is looked up only for
-	a relative flagged path; one that is gone is a ConfigError, as for --requires-mounts-for."""
+	a relative flagged path; one that is gone is a ConfigError."""
 	if not path or os.path.isabs(path):
 		return path
 	try:
@@ -1708,8 +1671,8 @@ def _prepare_unit_settings(args, raw=None):
 
 	The paths (the pattern and --always-notify ones, the output and fallback folders, the position and log files) are
 	made as the service reads them: systemd starts it in /, so one the config holds is read under /, and one given as a
-	flag is made absolute from the working directory, as --config and --requires-mounts-for are, so the config an install
-	writes names what the install looked at and made."""
+	flag is made absolute from the working directory, as --config is, so the config an install writes names what the install
+	looked at and made."""
 	if getattr(args, '_resolved', False):
 		resolved, raw = args, args.raw if raw is None else raw
 	else:
@@ -3347,18 +3310,6 @@ def _names_only_config(unit):
 	return len(starts) == 1 and _CONFIG_ONLY_EXEC_START.match(starts[0]) is not None
 
 
-
-def _quote_unit_path(path):
-	"""A path for RequiresMountsFor=, a space-separated list in which systemd expands % specifiers. A path
-	with whitespace, a quote or a backslash goes in double quotes, with the backslash and the double quote
-	each prefixed by a backslash: that is all systemd reads back there. It has no \\n, so a newline does not
-	survive (such a path is refused in _mount_paths), unlike in an ExecStart argument."""
-	path = path.replace('%', '%%')
-	if any(ch.isspace() or ch in '"\'\\' for ch in path):
-		path = '"' + path.replace('\\', '\\\\').replace('"', '\\"') + '"'
-	return path
-
-
 def render_unit_file(args, command=None):
 	"""Render a systemd unit. Does not require systemd to be present. Its ExecStart runs command (resolve_command's words)
 	and then names only the config file, which holds every setting (any local user can read a unit, and the config is
@@ -3376,18 +3327,17 @@ def render_unit_file(args, command=None):
 						 f"{shlex.quote(command[-1])} {options})")
 	words = command + ['--config', resolved.config_path]
 	exec_start = ' '.join([_quote_unit_arg(words[0], program=True)] + [_quote_unit_arg(word) for word in words[1:]])
-	after = ['network-online.target']
+	# remote-fs.target: once the mounts of fstab were tried, whether they came or not. RequiresMountsFor= would keep the service down
+	# where one fails, for good: Restart= does not cover a start that never happened.
+	after = ['network-online.target', 'remote-fs.target']
 	if not resolved.log_file:
 		after.insert(0, 'systemd-journald.socket')
-	if resolved.requires_mounts_for:
-		after.append('remote-fs.target')
 	lines = [
 		'[Unit]',
 		'Description=firewatcher: persist log context around incident patterns',
 		'After=' + ' '.join(after),
 		'Wants=network-online.target',
 	]
-	lines.extend('RequiresMountsFor=' + _quote_unit_path(mount) for mount in resolved.requires_mounts_for)
 	tell = int(resolved.ntfy_timeout) * (2 if resolved.events_url else 1)
 	stop_sec = max(30, max(int(resolved.llm_timeout), tell) + tell + 15)  # what IncidentDispatcher.close() waits, and 10 s
 	lines.extend([
@@ -3668,11 +3618,10 @@ def install_service(args, systemd_available=None, unit_dir=None, systemctl=None,
 		"""After enable --now, or a restart and its start, failed over a service that was running: the unit this run replaced,
 		back by the same rename and reloaded, where its ExecStart has no flag but --config (_names_only_config). A crash then
 		starts the service with that unit, as 1.74 brought it back, and with what its own config path holds (another path's
-		settings where this install changed --config, as 1.74 did), without the unit settings this run added (a
-		RequiresMountsFor=) until the same command is run again. A service that was not running gains nothing from it: enable
-		made the link, and a boot would start the old unit with the new config and without those settings. A unit with
-		settings on its ExecStart, as 1.73 and earlier wrote it, is not put back: they would be readable by every local user
-		again. (the failure line's words for the files, whether the old unit is back, whether systemd loaded it)"""
+		settings where this install changed --config, as 1.74 did), until the same command is run again. A service that was not
+		running gains nothing from it: enable made the link, and a boot would start the old unit. A unit with settings on its
+		ExecStart, as 1.73 and earlier wrote it, is not put back: they would be readable by every local user again. (the failure
+		line's words for the files, whether the old unit is back, whether systemd loaded it)"""
 		if not (wrote and existed and was_active):
 			return written, False, False
 		if old_unit is None or not _names_only_config(old_unit):
@@ -3683,7 +3632,7 @@ def install_service(args, systemd_available=None, unit_dir=None, systemctl=None,
 		except OSError as exc:
 			return f"{written} (the old unit cannot be put back: {exc})", False, False
 		back = (f"{config_path} is written, {unit_path} is put back as it was (its ExecStart has no flag but --config, so it "
-				f"runs the config it names, without this run's unit settings)")
+				f"runs the config it names)")
 		reload = step('daemon-reload')
 		if reload:
 			return f"{back} but not loaded (systemctl daemon-reload exited {reload})", True, False
@@ -3812,7 +3761,7 @@ def build_parser():
 	svc.add_argument('--print-unit', action='store_true', help='Print the systemd unit that --install-service would write, then exit. Works without systemd. It runs the config checks, not the install\'s pattern and program checks.')
 	svc.add_argument('--uninstall-service', action='store_true', help='Disable and remove the systemd unit. Warns and exits if systemd is not available.')
 	parser.add_argument('--unit-name', type=str, default=DEFAULT_UNIT_NAME, help='systemd unit name (default: firewatcher).')
-	parser.add_argument('--requires-mounts-for', action='append', default=[], metavar='PATH', help='Add RequiresMountsFor= to the unit (repeatable). Use when -o is on NFS or another remote filesystem. The path is made absolute and normalized (symlinks are not followed), with any whitespace at either end dropped; one with a newline inside it or not in UTF-8 is refused.')
+	parser.add_argument('--requires-mounts-for', action='append', default=[], metavar='PATH', help='Taken, and without effect since 1.84: every unit starts once the mounts of fstab were tried, whether they came or not (README, "An output folder on a network share").')
 	parser.add_argument('--no-enable', action='store_true', help='With --install-service, write the settings into the config and the unit (whose ExecStart has no flag but --config), and daemon-reload, but do not enable, start or restart it. A pattern source with no pattern file or none usable, or no file for the unit to run, is then a warning, not a refusal.')
 
 	parser.add_argument('--config', default=None, help='INI config file. Default: /etc/firewatcher/firewatcher.conf when that file exists. An explicit path must exist. CLI flags override the file.')
