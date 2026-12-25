@@ -52,8 +52,15 @@ BUFFER_BLOCK_BYTES = 64 * 1024
 # The open block is also compressed once its lines take this much memory, which many short lines reach first.
 BUFFER_OPEN_MEMORY = 4 * BUFFER_BLOCK_BYTES
 BUFFER_BLOCK_OVERHEAD = 512
-# Longest line read at once; a longer one arrives in pieces, so one huge line cannot fill memory.
-MAX_LINE_CHARS = 1 << 20
+# The most text a compressed block of that buffer holds for each byte of memory it counts as. Lines of 100 characters never
+# reach it (their numbers alone take 17 bytes each), so it bounds only what long lines that repeat are written out as.
+BUFFER_TEXT_RATIO = 8
+# Longest line read at once; a longer one arrives in pieces, each matched by itself, which bounds the memory and the time
+# that one line can take. journald cuts what a service prints at 48 KiB (LineMax=).
+MAX_LINE_CHARS = 1 << 16
+# The most spaces a later line of a journal message is indented by, the width of its prefix up to that: a time, a host (at most 64
+# characters), a program and its PID.
+MESSAGE_INDENT_MAX = 128
 # Reads failing this many times in a row (a closed pipe) end the run instead of spinning on the error.
 MAX_READ_ERRORS = 100
 # journald's socket, there while journald runs, and the folders it keeps journal files in.
@@ -99,7 +106,7 @@ STOP_LOOK = 0.1
 _CURSOR_RE = re.compile(r's=[0-9a-f]{32};i=[0-9a-f]{1,16};b=[0-9a-f]{32};m=[0-9a-f]{1,16};t=[0-9a-f]{1,16};x=[0-9a-f]{1,16}\Z')
 # The name of a field in journalctl -o export output.
 _EXPORT_NAME_RE = re.compile(br'[A-Z0-9_]+\Z')
-# The most bytes of a field kept from journalctl -o export: a line of MAX_LINE_CHARS characters of UTF-8.
+# The most bytes of a field kept from journalctl -o export: a line of MAX_LINE_CHARS characters of UTF-8 (256 KiB).
 _EXPORT_FIELD_MAX = 4 * MAX_LINE_CHARS
 DEFAULT_UNIT_NAME = 'firewatcher'
 SYSTEMD_RUNTIME_DIR = '/run/systemd/system'
@@ -674,6 +681,11 @@ class bcolors:
 		warning = '\033[93m'
 		critical = '\033[91m'
 		ENDC = '\033[0m'
+
+def _marked(line):
+	"""line as a capture marks one that matched. A piece of a longer line (MAX_LINE_CHARS) ends in no newline and gets none, so
+	the next piece never stands as a line of its own."""
+	return f"{bcolors.critical}-> {line.strip()}{bcolors.ENDC}" + ('\n' if line.endswith('\n') else '')
 
 def slugify(value):
 	"""
@@ -2151,7 +2163,8 @@ def _add_to_ranges(ranges, seq):
 		ranges.append([seq, seq])
 
 class ContextBuffer(object):
-	"""The lines kept before a match: the last max_age seconds, in at most about max_bytes of memory.
+	"""The lines kept before a match: the last max_age seconds, in at most about max_bytes of memory, and at most
+	BUFFER_TEXT_RATIO times that written out.
 
 	New lines collect in a block; once a block holds BUFFER_BLOCK_BYTES of text it is compressed with
 	zlib, so a busy host keeps several times more context in the same memory. Over max_bytes, the oldest
@@ -2241,10 +2254,11 @@ class ContextBuffer(object):
 		# Lengths in characters: the block is decoded whole before it is split again.
 		lengths = array.array('L', map(len, strings))
 		owns = bytes(1 if own else 0 for _read_time, _line, own in lines)
-		text = zlib.compress(''.join(strings).encode('utf-8', 'replace'), 1)
+		whole = ''.join(strings).encode('utf-8', 'replace')
+		text = zlib.compress(whole, 1)
 		memory = (len(text) + times.itemsize * len(times) + lengths.itemsize * len(lengths) + len(owns)
 				  + BUFFER_BLOCK_OVERHEAD)
-		return times, lengths, text, memory, owns
+		return times, lengths, text, max(memory, len(whole) // BUFFER_TEXT_RATIO), owns
 
 	def _seal(self):
 		times, lengths, text, memory, owns = self._pack(self.lines)
@@ -2601,6 +2615,7 @@ def capture_messages(command_to_run, patterns, capture_time=300, output_folder=D
 	captured_line_counter = 0
 	processed_line_counter = 0
 	read_errors = 0
+	cut = False  # whether the line read last is a piece of a longer one, and not its end
 	incident = None
 	dispatcher = _start_dispatcher(notify_settings)
 	# Saved captures whose lines may still be in the window, oldest first: {'path', 'ranges', 'last_time'},
@@ -2693,8 +2708,12 @@ def capture_messages(command_to_run, patterns, capture_time=300, output_folder=D
 					if line == '':
 						reached_eof = True
 						break
-					if not line.strip():
+					# A line of whitespace alone is passed over, but not the end of a longer line read in pieces.
+					if not cut and not line.strip():
 						continue
+					cut = not line.endswith('\n') and len(line) >= MAX_LINE_CHARS
+					if not cut and not line.endswith('\n'):
+						line += '\n'  # the last line of a file that ends in none: only a piece goes on without one
 					read_time = time.time()
 					processed_line_counter += 1
 					if _reload_requested:
@@ -2758,7 +2777,7 @@ def capture_messages(command_to_run, patterns, capture_time=300, output_folder=D
 							# Write the matched pattern and the line that matched
 							capture.write(f"{bcolors.warning}Matched pattern: {bcolors.critical}{matched_pattern}{bcolors.ENDC}\n")
 							print(f"  Matched pattern: {matched_pattern}")
-							capture.write(f"{bcolors.warning}Matched line:    {line}{bcolors.ENDC}")
+							capture.write(f"{bcolors.warning}Matched line:    {line}{bcolors.ENDC}" + ('' if line.endswith('\n') else '\n'))
 							print(f"  Matched line:    {line.strip()}")
 							capture.write(f"{bcolors.warning}Captured at:     {datetime.datetime.now().isoformat()}{bcolors.ENDC}\n")
 							print(f"  Captured at:     {datetime.datetime.now().isoformat()}")
@@ -2796,7 +2815,7 @@ def capture_messages(command_to_run, patterns, capture_time=300, output_folder=D
 							mark = matcher.find if journal_position is None else matcher.first_match
 							for _buffered_time, seq, buffered_line, buffered_own in context.entries(since, skip):
 								if not buffered_own and mark(buffered_line) is not None:
-									capture.write(f'{bcolors.critical}-> {buffered_line.strip()}{bcolors.ENDC}\n')
+									capture.write(_marked(buffered_line))
 								else:
 									capture.write(buffered_line)
 								if capture.writing:
@@ -2808,7 +2827,7 @@ def capture_messages(command_to_run, patterns, capture_time=300, output_folder=D
 								incident['excerpt_marks'] = (match_end[0], header_end[1], match_end[1])
 						else:
 							# Append the line to the current log file
-							capture.write(f'{bcolors.critical}-> {line.strip()}{bcolors.ENDC}\n')
+							capture.write(_marked(line))
 							captured_line_counter += 1
 							if capture.writing:
 								_add_to_ranges(written['ranges'], processed_line_counter)
@@ -3710,7 +3729,8 @@ class _ExportReader(object):
 			self.fields[name] = b''.join(kept)
 
 	def format(self, fields):
-		"""The lines journalctl -o short-iso prints for an entry: none without a MESSAGE."""
+		"""The lines journalctl -o short-iso prints for an entry: none without a MESSAGE. A later line of whitespace alone is left
+		out, as the capture loop passes over a blank line."""
 		message = fields.get(b'MESSAGE')
 		if message is None:
 			return []
@@ -3728,11 +3748,11 @@ class _ExportReader(object):
 		pid = fields.get(b'_PID') or fields.get(b'SYSLOG_PID')
 		if pid:
 			prefix += '[' + pid.decode('utf-8', 'replace') + ']'
-		prefix += ': '
+		prefix = _flatten(prefix) + ': '  # one line, whatever the writer's name holds
 		# Later lines of a message are indented by the width of the prefix, as journalctl does.
-		parts = message.decode('utf-8', 'replace').split('\n')
-		indent = '\n' + ' ' * len(prefix)
-		return [line + '\n' for line in (prefix + indent.join(parts)).split('\n')]
+		first, *later = message.decode('utf-8', 'replace').split('\n')
+		indent = ' ' * min(len(prefix), MESSAGE_INDENT_MAX)
+		return [prefix + first + '\n'] + [indent + part + '\n' for part in later if part.strip()]
 
 	def stamp(self, second):
 		"""The second in local time, with its offset written +HH:MM; None for a second the platform cannot show."""

@@ -1,6 +1,7 @@
 import io
 import json
 import time
+import tracemalloc
 
 import pytest
 
@@ -90,6 +91,38 @@ def test_a_multi_line_message_continues_indented_by_the_prefix():
     assert [line for line, _, _ in got] == [prefix + 'first\n', ' ' * len(prefix) + 'second\n']
     # every line of an entry names that entry
     assert {(c, s) for _, c, s in got} == {(cursor(1), T + 1)}
+
+
+def test_a_blank_line_of_a_message_is_left_out():
+    # as the capture loop leaves it out; the first line is never blank, as it holds the prefix
+    got = [line for line, _, _ in lines_of(entry(1, 'first\n\n \t\nlast\n') + entry(2, '\nsecond'))]
+    prefix = '%s host app[1]: ' % shown(T + 1)
+    assert got == [prefix + 'first\n', ' ' * len(prefix) + 'last\n', '%s host app[1]: \n' % shown(T + 2), ' ' * len(prefix) + 'second\n']
+
+
+def test_the_prefix_of_an_entry_is_one_line_whatever_the_names_in_it_hold():
+    got = [line for line, _, _ in lines_of(entry(1, 'one\ntwo', ident='app\nname\r', pid=None, SYSLOG_PID='7\n8'))]
+    prefix = '%s host app / name / [7 / 8]: ' % shown(T + 1)
+    assert got == [prefix + 'one\n', ' ' * len(prefix) + 'two\n']
+
+
+def test_a_message_of_many_lines_takes_memory_in_proportion_to_its_text():
+    # 100,000 lines under an identifier of 1,000 characters: they are indented by the prefix, but by no more than 128
+    data = entry(1, 'a\n' * 100000, ident='A' * 1000)
+    tracemalloc.start()
+    try:
+        reader = fw._ExportReader(io.BytesIO(data))
+        lines = list(iter(reader.readline, ''))
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert len(lines) == 100000 and lines[-1] == ' ' * 128 + 'a\n'
+    assert peak < 200 * len(data)
+
+
+def test_the_first_256_kib_of_a_message_are_read():
+    lines = lines_of(entry(1, 'a\n' * 400000) + entry(2, 'next'), limit=fw.MAX_LINE_CHARS)
+    assert len(lines) == 128 * 1024 + 1 and lines[-1][0].endswith(': next\n')
 
 
 def test_text_that_is_not_utf_8_is_replaced_and_non_ascii_text_kept():

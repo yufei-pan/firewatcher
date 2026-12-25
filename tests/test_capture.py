@@ -1125,11 +1125,11 @@ def test_move_for_space_respects_the_fallback_floor_and_duplicates_nothing(tmp_p
 
 
 def test_a_line_bigger_than_the_room_moves_the_capture_first(tmp_path, monkeypatch):
-    lines = ['HIT now\n', 'small\n', 'huge ' + 'z' * 300_000 + '\n', 'after\n']
-    disks = fast_capture(tmp_path, monkeypatch, lines, out_room=150_000)
+    lines = ['HIT now\n', 'small\n', 'huge ' + 'z' * 60_000 + '\n', 'after\n']
+    disks = fast_capture(tmp_path, monkeypatch, lines, out_room=100_000)
     assert disks['out'].headroom_at(0.10) >= 0
     moved = incident_logs(tmp_path / 'fallback')[0].read_text()
-    assert 'z' * 300_000 in moved and 'after' in moved
+    assert 'z' * 60_000 in moved and 'after' in moved
 
 
 def test_capture_with_no_room_anywhere_is_not_saved(tmp_path, monkeypatch):
@@ -1185,6 +1185,19 @@ def test_context_buffer_memory_stays_bounded():
     assert buffer.dropped_until is not None
 
 
+def test_context_buffer_holds_no_more_text_than_eight_times_its_memory():
+    # long lines that repeat compress about 200 times, and a match writes all of the window out; lines of an ordinary
+    # length are kept as before: what they count for beside their text is more than an eighth of it
+    long, ordinary = fw.ContextBuffer(10 ** 9, 1024 * 1024), fw.ContextBuffer(10 ** 9, 1024 * 1024)
+    for seq in range(3000):
+        long.append(float(seq), seq, 'x' * 9999 + '\n', False)
+    for seq in range(30000):
+        ordinary.append(float(seq), seq, 'x' * 99 + '\n', False)
+    text = sum(len(line) for _t, _seq, line, _own in long.entries(0))
+    assert 7 * 1024 * 1024 < text <= 8 * 1024 * 1024 + fw.BUFFER_BLOCK_BYTES and long.dropped_until is not None
+    assert sum(1 for _ in ordinary.entries(0)) == 30000 and ordinary.dropped_until is None
+
+
 def test_context_buffer_ages_out_by_time_and_skips_without_decompressing(monkeypatch):
     buffer = fw.ContextBuffer(100, 64 * 1024 * 1024)
     for seq in range(5000):
@@ -1223,6 +1236,17 @@ def test_overlong_lines_are_read_in_pieces(tmp_path, monkeypatch):
     text = incident_logs(out)[0].read_text()
     assert 'z' * 40 in text.replace('\n', '').replace('\x1b[0m', '').replace('\x1b[91m-> ', '')
     assert 'after' in text
+
+
+def test_a_piece_of_a_long_line_never_stands_as_a_line_of_its_own(tmp_path, monkeypatch):
+    monkeypatch.setattr(fw, 'MAX_LINE_CHARS', 16)
+    # pieces of 16 characters: a marked one and the plain one after it; a line of 16 and its newline; the last line, which
+    # ends in none
+    out = capture(tmp_path, 'HIT ' + 'z' * 12 + 'the second piece\n' + 'y' * 16 + '\nafter\nHIT last')
+    rows = incident_logs(out)[0].read_text().replace('\x1b[91m', '').replace('\x1b[93m', '').replace('\x1b[0m', '').split('\n')
+    start = [row.startswith('Logs since') for row in rows].index(True)
+    assert rows[start + 1:start + 5] == ['-> HIT ' + 'z' * 12 + 'the second piece', 'y' * 16, 'after', '-> HIT last']
+    assert 'Matched line:    HIT ' + 'z' * 12 in rows
 
 
 def test_reader_that_keeps_failing_ends_the_run(tmp_path, monkeypatch, capsys):
