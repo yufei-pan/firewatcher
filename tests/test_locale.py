@@ -39,9 +39,9 @@ def test_non_ascii_paths_patterns_and_lines_work_in_an_ascii_locale(tmp_path, gi
     # line; and it could not read a non-ASCII pattern file.
     out = tmp_path / 'café'
     patterns = tmp_path / 'pé.txt'
-    patterns.write_text('HIT\nnaïve\n', encoding='utf-8')
+    patterns.write_text('absent\nnaïve\n', encoding='utf-8')  # the line below matches the second alone
     log = tmp_path / 'logé.txt'
-    log.write_text('a line\nHIT café\nafter\n', encoding='utf-8')
+    log.write_text('a line\nHIT café naïve\nafter\n', encoding='utf-8')
     conf = tmp_path / 'fw.conf'
     if given == 'config':
         conf.write_text('[watch]\npatterns = %s\nlog_file = %s\noutput_folder = %s\nfallback_folder =\n' % (
@@ -57,8 +57,7 @@ def test_non_ascii_paths_patterns_and_lines_work_in_an_ascii_locale(tmp_path, gi
     assert len(logs) == 1
     assert 'HIT café' in logs[0].read_text(encoding='utf-8')
     assert str(logs[0]) in (out / 'journal.log').read_text(encoding='utf-8')
-    # the pattern file's non-ASCII pattern loaded too
-    assert '*naïve*' in output or 'na\\xefve' in output
+    assert 'for patterns: 0 regex, 2 plain' in output
 
 
 def test_a_capture_moved_from_a_non_ascii_folder_names_it_in_an_ascii_locale(tmp_path):
@@ -131,7 +130,7 @@ def test_text_firewatcher_logs_or_sends_spells_escaped_bytes_as_utf8(tmp_path, m
         def __exit__(self, *exc):
             return False
 
-        def read(self):
+        def read(self, size=-1):
             return json.dumps({'choices': [{'message': {'content': '{"title": "t", "summary": "s", "notify": false}'}}]}).encode()
 
     monkeypatch.setattr(fw, '_open_url', lambda request, timeout: requests.append(request.data) or Reply())

@@ -154,7 +154,7 @@ def test_log_compressor_keeps_the_month_when_tar_fails(tmp_path, monkeypatch, ca
     logs = month_dirs(tmp_path, '2020-01')
 
     def failing_tar(cmd, **kwargs):
-        open(cmd[2], 'wb').close()  # the half-written archive
+        kwargs['stdout'].write(b'a half-written archive')
 
         class Result:
             returncode = 2
@@ -318,11 +318,11 @@ def test_fsync_path_tolerates_filesystems_without_fsync(tmp_path, monkeypatch):
 
 def test_partial_archive_name_is_per_process(tmp_path, monkeypatch):
     logs = month_dirs(tmp_path, '2020-01')
-    commands = []
+    written = []
     real_run = fw.subprocess.run
-    monkeypatch.setattr(fw.subprocess, 'run', lambda cmd, **kw: commands.append(cmd) or real_run(cmd, **kw))
+    monkeypatch.setattr(fw.subprocess, 'run', lambda cmd, **kw: written.append(kw['stdout'].name) or real_run(cmd, **kw))
     fw.Log_Compressor(str(logs), compressAfterMonths=1, deleteLogAfterMonths=0)
-    assert commands[0][2] == str(logs / ('2020-01.tar.xz.%d.partial' % fw.os.getpid()))
+    assert written[0] == str(logs / ('2020-01.tar.xz.%d.partial' % fw.os.getpid()))
 
 
 def aged(path, seconds):
@@ -377,6 +377,30 @@ def test_a_stale_partial_archive_with_this_process_pid_is_removed_too(tmp_path):
         assert archive.getnames() == ['2020-01', '2020-01/x.log']
 
 
+@pytest.mark.parametrize('put', [lambda path, target: path.symlink_to(target), lambda path, target: path.write_text('another'),
+                                 lambda path, target: os.mkfifo(str(path)), lambda path, target: None],
+                         ids=['a link', 'a file', 'a pipe', 'nothing'])
+def test_a_month_goes_only_for_the_archive_that_tar_wrote(tmp_path, monkeypatch, capsys, put):
+    logs = month_dirs(tmp_path, '2020-01')
+    target = tmp_path / 'elsewhere'
+    target.write_text('as it was')
+    partial = logs / ('2020-01.tar.xz.%d.partial' % fw.os.getpid())
+    real_run, codes = fw.subprocess.run, []
+
+    def run(cmd, **kwargs):
+        partial.unlink()
+        put(partial, target)
+        result = real_run(cmd, **kwargs)
+        codes.append(result.returncode)
+        return result
+
+    monkeypatch.setattr(fw.subprocess, 'run', run)
+    fw.Log_Compressor(str(logs), compressAfterMonths=1, deleteLogAfterMonths=0)
+    assert codes == [0] and target.read_text() == 'as it was'
+    assert (logs / '2020-01' / 'x.log').read_text() == 'x' and os.listdir(str(logs)) == ['2020-01']
+    assert 'failed' in capsys.readouterr().out
+
+
 def test_a_partial_archive_name_already_taken_is_never_written(tmp_path, monkeypatch):
     # another firewatcher sharing the folder, with this pid (another host or container; a container's firewatcher
     # has the same pid at every start), may be writing it: 1.72's tar wrote the same file, and with single-threaded
@@ -387,11 +411,11 @@ def test_a_partial_archive_name_already_taken_is_never_written(tmp_path, monkeyp
     taken = [logs / ('2020-01.tar.xz.%d.partial' % number) for number in (pid, pid + 1)]
     for path in taken:
         path.write_bytes(b'another tar is writing this')
-    commands = []
+    written = []
     real_run = fw.subprocess.run
-    monkeypatch.setattr(fw.subprocess, 'run', lambda cmd, **kw: commands.append(cmd) or real_run(cmd, **kw))
+    monkeypatch.setattr(fw.subprocess, 'run', lambda cmd, **kw: written.append(kw['stdout'].name) or real_run(cmd, **kw))
     fw.Log_Compressor(str(logs), compressAfterMonths=1, deleteLogAfterMonths=0)
-    assert [cmd[2] for cmd in commands] == [str(logs / ('2020-01.tar.xz.%d.partial' % (pid + 2)))]
+    assert written == [str(logs / ('2020-01.tar.xz.%d.partial' % (pid + 2)))]
     for path in taken:
         assert path.read_bytes() == b'another tar is writing this'
     assert sorted(p.name for p in logs.iterdir()) == sorted(['2020-01.tar.xz'] + [path.name for path in taken])

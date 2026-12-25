@@ -1,12 +1,16 @@
 import collections
+import errno
+import io
 import os
 import datetime
 import re
+import sys
 import threading
 import time
 
 import pytest
 
+import conftest
 import firewatcher as fw
 from conftest import Clock, capture, incident_logs, ScriptedPopen, ScriptedStdout, patch_popen, REAL_OUTPUT_FOLDER
 
@@ -18,6 +22,24 @@ def test_capture_messages_returns_on_eof(tmp_path):
     assert logs
     text = ''.join(p.read_text() for p in logs)
     assert 'PANICMARK' in text
+
+
+@pytest.mark.parametrize('error, ends', [(OSError(errno.ENOSPC, 'No space left on device'), False), (OSError(errno.EPIPE, 'Broken pipe'), True)],
+                         ids=['on a full disk', 'that nobody reads'])
+def test_output_that_cannot_be_written(tmp_path, monkeypatch, error, ends):
+    class Output(io.StringIO):
+        def write(self, text):
+            raise error
+
+    monkeypatch.setattr(sys, 'stdout', Output())
+    if ends:
+        with pytest.raises(BrokenPipeError):
+            capture(tmp_path, 'before\nHIT now\nafter\n')
+        return
+    # the disk behind it may be the incident: the capture is whole, and the run goes on to the end of the log
+    (log,) = incident_logs(capture(tmp_path, 'before\nHIT now\nafter\n'))
+    text = log.read_text()
+    assert 'Matched line:    HIT now\n' in text and text.index('\nbefore\n') < text.index('-> HIT now') < text.index('\nafter\n')
 
 
 def test_capture_messages_default_output_folder_matches_cli():
@@ -389,6 +411,15 @@ def test_capture_time_max_default_matches_cli():
     assert defaults['capture_time_max'].default == fw.DEFAULT_CAPTURE_TIME_MAX == fw.Settings().capture_time_max
 
 
+def test_with_a_window_of_0_the_echo_of_a_match_stays_in_its_capture(tmp_path, monkeypatch):
+    # its own output comes back in the log it reads, with nothing that tells it, 0.1 s after it was printed
+    clock = Clock(1_000_000.0)
+    monkeypatch.setattr(fw.time, 'time', clock.time)
+    lines = [('HIT 1\n', 0), ('  Matched pattern: *HIT*\n', 0.1), ('  Matched line:    HIT 1\n', 0), ('HIT 2\n', 5)]
+    first, second = incident_logs(run_scripted(tmp_path, monkeypatch, ScriptedPopen(lines, clock=clock), capture_time=0))
+    assert '-> Matched line:    HIT 1' in first.read_text() and 'Matched line:    HIT 2' in second.read_text()
+
+
 # --- unwritable output folder ---
 
 def test_unwritable_output_folder_falls_back_and_keeps_running(tmp_path, monkeypatch):
@@ -549,6 +580,78 @@ def test_fallback_folder_is_compressed_too(tmp_path, monkeypatch):
     fallback = tmp_path / 'fallback'
     capture(tmp_path, 'noise\n', fallback_folder=str(fallback))
     assert roots == [str(tmp_path / 'out'), str(fallback)]
+
+
+# --- what is written into an output folder stays in it ---
+
+def test_a_link_in_the_place_of_journal_log_is_not_written_through(tmp_path, monkeypatch):
+    records = journal_records(monkeypatch)
+    target = tmp_path / 'elsewhere'
+    target.write_text('as it was')
+    (tmp_path / 'out').mkdir()
+    (tmp_path / 'out' / 'journal.log').symlink_to(target)
+    out = capture(tmp_path, 'HIT now\n')
+    assert target.read_text() == 'as it was' and len(incident_logs(out)) == 1
+    assert any('cannot write %s' % (out / 'journal.log') in record[1] for record in records)
+
+
+def test_a_month_folder_that_is_a_link_is_not_written_into(tmp_path, monkeypatch):
+    journal_records(monkeypatch)
+    elsewhere = tmp_path / 'elsewhere'
+    elsewhere.mkdir()
+    (tmp_path / 'out').mkdir()
+    (tmp_path / 'out' / datetime.datetime.now().strftime('%Y-%m')).symlink_to(elsewhere)
+    capture(tmp_path, 'HIT now\n', fallback_folder=str(tmp_path / 'fallback'))
+    assert os.listdir(str(elsewhere)) == []
+    (cap,) = incident_logs(tmp_path / 'fallback')
+    assert 'HIT now' in cap.read_text()
+
+
+def test_an_output_folder_that_is_a_link_is_written_into(tmp_path):
+    # the operator's own link, to a larger disk
+    disk = tmp_path / 'disk'
+    disk.mkdir()
+    (tmp_path / 'out').symlink_to(disk)
+    out = capture(tmp_path, 'HIT now\n')
+    (cap,) = incident_logs(disk)
+    assert str(out / cap.relative_to(disk)) in (disk / 'journal.log').read_text()
+
+
+def test_a_pipe_in_the_place_of_journal_log_is_neither_waited_for_nor_written_to(tmp_path):
+    out = tmp_path / 'out'
+    out.mkdir()
+    os.mkfifo(str(out / 'journal.log'))
+    src = tmp_path / 'src.log'
+    src.write_text('HIT now\n')
+    assert fw.main(['--filter_only', '--log-file', str(src), '-o', str(out), conftest.P]) == 0
+    assert len([path for path in out.rglob('hit_*.log')]) == 1
+    # one that somebody reads takes nothing either
+    reader = os.open(str(out / 'journal.log'), os.O_RDONLY | os.O_NONBLOCK)
+    try:
+        assert fw.main(['--filter_only', '--log-file', str(src), '-o', str(out), conftest.P]) == 0
+        assert os.read(reader, 4096) == b''
+    finally:
+        os.close(reader)
+
+
+def test_a_capture_name_taken_since_it_was_looked_for_is_not_written(tmp_path):
+    # two hosts that share the output folder open a capture of one pattern in one second
+    for name in ('c.log', 'c-1.log'):
+        (tmp_path / name).write_text('another host writes this')
+    cap = fw.CaptureFile([str(tmp_path / 'c.log')], 1.0)
+    cap.write('mine\n')
+    cap.close()
+    assert [(tmp_path / name).read_text() for name in ('c.log', 'c-1.log')] == ['another host writes this'] * 2
+    assert cap.path == str(tmp_path / 'c-1-1.log') and (tmp_path / 'c-1-1.log').read_text() == 'mine\n'
+
+
+def test_a_capture_that_became_a_link_is_neither_read_nor_added_to(tmp_path):
+    target, path = tmp_path / 'elsewhere', tmp_path / 'cap.log'
+    target.write_text('as it was')
+    path.symlink_to(target)
+    with pytest.raises(OSError):
+        fw._append_note(str(path), 'the analysis')
+    assert target.read_text() == 'as it was' and fw._event_excerpt({'path': str(path)}) == ''
 
 
 # --- always_notify ---
@@ -1125,11 +1228,12 @@ def test_move_for_space_respects_the_fallback_floor_and_duplicates_nothing(tmp_p
 
 
 def test_a_line_bigger_than_the_room_moves_the_capture_first(tmp_path, monkeypatch):
-    lines = ['HIT now\n', 'small\n', 'huge ' + 'z' * 300_000 + '\n', 'after\n']
-    disks = fast_capture(tmp_path, monkeypatch, lines, out_room=150_000)
+    # 120,000 bytes in one piece
+    lines = ['HIT now\n', 'small\n', 'huge ' + '\u00e9' * 60_000 + '\n', 'after\n']
+    disks = fast_capture(tmp_path, monkeypatch, lines, out_room=100_000)
     assert disks['out'].headroom_at(0.10) >= 0
-    moved = incident_logs(tmp_path / 'fallback')[0].read_text()
-    assert 'z' * 300_000 in moved and 'after' in moved
+    moved = incident_logs(tmp_path / 'fallback')[0].read_text(encoding='utf-8')
+    assert '\u00e9' * 60_000 in moved and 'after' in moved
 
 
 def test_capture_with_no_room_anywhere_is_not_saved(tmp_path, monkeypatch):
@@ -1185,6 +1289,18 @@ def test_context_buffer_memory_stays_bounded():
     assert buffer.dropped_until is not None
 
 
+def test_context_buffer_holds_no_more_text_than_eight_times_its_memory():
+    # lines of an ordinary length are kept as before: what they count for beside their text is more than an eighth of it
+    long, ordinary = fw.ContextBuffer(10 ** 9, 1024 * 1024), fw.ContextBuffer(10 ** 9, 1024 * 1024)
+    for seq in range(3000):
+        long.append(float(seq), seq, 'x' * 9999 + '\n', False)
+    for seq in range(30000):
+        ordinary.append(float(seq), seq, 'x' * 99 + '\n', False)
+    text = sum(len(line) for _t, _seq, line, _own in long.entries(0))
+    assert 7 * 1024 * 1024 < text <= 8 * 1024 * 1024 + fw.BUFFER_BLOCK_BYTES and long.dropped_until is not None
+    assert sum(1 for _ in ordinary.entries(0)) == 30000 and ordinary.dropped_until is None
+
+
 def test_context_buffer_ages_out_by_time_and_skips_without_decompressing(monkeypatch):
     buffer = fw.ContextBuffer(100, 64 * 1024 * 1024)
     for seq in range(5000):
@@ -1223,6 +1339,25 @@ def test_overlong_lines_are_read_in_pieces(tmp_path, monkeypatch):
     text = incident_logs(out)[0].read_text()
     assert 'z' * 40 in text.replace('\n', '').replace('\x1b[0m', '').replace('\x1b[91m-> ', '')
     assert 'after' in text
+
+
+def test_the_echo_of_a_match_fits_one_journal_entry_and_the_capture_holds_the_line_whole(tmp_path, capsys):
+    line = 'HIT ' + '\U0001f525' * 3000 + ' end'
+    out = capture(tmp_path, (line + '\n').encode('utf-8'))
+    shown = [row for row in capsys.readouterr().out.splitlines() if row.startswith('  Matched line:')]
+    assert shown == ['  Matched line:    ' + line[:500]] and len(shown[0].encode('utf-8')) < 2048
+    assert incident_logs(out)[0].read_text(encoding='utf-8').count(line) == 2
+
+
+def test_a_piece_of_a_long_line_never_stands_as_a_line_of_its_own(tmp_path, monkeypatch):
+    monkeypatch.setattr(fw, 'MAX_LINE_CHARS', 16)
+    # pieces of 16 characters: a marked one and the plain one after it; a line of 16 and its newline; the last line, which
+    # ends in none
+    out = capture(tmp_path, 'HIT ' + 'z' * 12 + 'the second piece\n' + 'y' * 16 + '\nafter\nHIT last')
+    rows = incident_logs(out)[0].read_text().replace('\x1b[91m', '').replace('\x1b[93m', '').replace('\x1b[0m', '').split('\n')
+    start = [row.startswith('Logs since') for row in rows].index(True)
+    assert rows[start + 1:start + 5] == ['-> HIT ' + 'z' * 12 + 'the second piece', 'y' * 16, 'after', '-> HIT last']
+    assert 'Matched line:    HIT ' + 'z' * 12 in rows
 
 
 def test_reader_that_keeps_failing_ends_the_run(tmp_path, monkeypatch, capsys):
@@ -1602,8 +1737,29 @@ def test_storm_captures_do_not_decompress_what_earlier_ones_hold(tmp_path, monke
 
 def test_a_carriage_return_does_not_split_a_line(tmp_path):
     out = capture(tmp_path, 'x\r2000-01-01T00:00:00Z HIT that looks like its own entry\nafter\n')
-    data = incident_logs(out)[0].read_bytes()
-    assert b'Matched line:    x\r2000-01-01T00:00:00Z HIT' in data
+    # nor does it take a terminal back to the start of the line
+    assert b'Matched line:    x\\x0d2000-01-01T00:00:00Z HIT' in incident_logs(out)[0].read_bytes()
+
+
+def test_a_control_character_in_a_line_is_written_as_its_name_and_a_color_code_left_out(tmp_path, capsys):
+    lines = ['\x1b[1;31mred\x1b[0m before', '\x1b]0;title\x07\x1b[2J\x00\x9b1A\x7f\tHIT\x1b[31m now', 'a \x1b[\x1b[0m31m b', 'windows line\r']
+    out = capture(tmp_path, ('\n'.join(lines) + '\n').encode('utf-8'))
+    shown = '\\x1b]0;title\\x07\\x1b[2J\\x00\\x9b1A\\x7f\tHIT now'
+    text = incident_logs(out)[0].read_bytes().decode('utf-8')
+    assert '\nred before\n' in text and '-> %s\x1b[0m\n' % shown in text and '\na \\x1b[31m b\n' in text and '\nwindows line\r\n' in text
+    printed = capsys.readouterr().out
+    assert '  Matched line:    %s\n' % shown in printed
+    # what is left of them is firewatcher's own color
+    assert not re.search("[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]", re.sub("\x1b\\[(93|91|0)m", "", text + printed))
+
+
+def test_an_analysis_of_a_server_is_written_without_control_characters(tmp_path, capsys):
+    path = tmp_path / 'cap.log'
+    path.write_text('HIT\n')
+    fw._append_note(str(path), 'title: \x1b[2Jcalm\nsummary:\n\x07ring')
+    fw._journal(fw.syslog.LOG_INFO, 'analysis title=\x1b[2Jcalm \x1b[32mgreen\x1b[0m')
+    assert path.read_text() == 'HIT\n\nfirewatcher-self title: \\x1b[2Jcalm\nfirewatcher-self summary:\nfirewatcher-self \\x07ring\n'
+    assert capsys.readouterr().out == 'firewatcher-self analysis title=\\x1b[2Jcalm green\n'
 
 
 def test_context_buffer_compresses_many_short_lines_early():

@@ -24,6 +24,7 @@ import firewatcher as fw  # noqa: E402
 REAL_OUTPUT_FOLDER = fw.DEFAULT_OUTPUT_FOLDER
 REAL_JOURNALD_STDOUT = fw.JOURNALD_STDOUT
 REAL_PROC_SELF_CGROUP = fw._PROC_SELF_CGROUP
+REAL_PLACE_OTHERS_CAN_CHANGE = fw._place_others_can_change
 
 # P and Q: two pattern files, each with one line, in a folder of their own (made by pytest_configure, before the test files
 # are imported, and removed when the run ends; not in a test's tmp_path, which a test lists). Absolute paths, as the service
@@ -76,6 +77,8 @@ def isolated_firewatcher_config(tmp_path, monkeypatch):
     # R2 as where firewatcher's own stream could not be opened (the module's value until main() runs), whatever a main()
     # run by an earlier test left: R2 takes the PID unless a test says not
     monkeypatch.setattr(fw, '_output_untagged', True)
+    # whatever the modes of the folders the tests and their Python are in
+    monkeypatch.setattr(fw, '_place_others_can_change', lambda command: None)
     # an install that leaves its unit_dir out writes here, not into /etc/systemd/system
     monkeypatch.setattr(fw, 'SYSTEMD_UNIT_DIR', str(tmp_path / 'system'))
     monkeypatch.delenv(fw.LLM_API_KEY_ENV, raising=False)
@@ -214,7 +217,7 @@ def write_log(tmp_path, text, name='src.log'):
     if isinstance(text, bytes):
         src.write_bytes(text)
     else:
-        src.write_text(text)
+        src.write_text(text, encoding='utf-8')
     return src
 
 

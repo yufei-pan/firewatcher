@@ -1,4 +1,5 @@
 import os
+import re
 
 import firewatcher as fw
 
@@ -113,12 +114,12 @@ def test_load_patterns_says_a_trailing_slash_is_the_fault_for_a_file_that_is_the
 
 def test_load_patterns_skips_invalid_regex(tmp_path, capsys):
     f = tmp_path / 'p.regex'
-    f.write_text('(\nvalid_pattern\n')
+    f.write_text('# a comment\n\nI/O (error\nvalid_pattern\n')
     patterns = fw.load_patterns([str(f)])
-    compiled = patterns.get('regex', set())
-    assert any(r.pattern == 'valid_pattern' for r in compiled)
-    assert not any(r.pattern == '(' for r in compiled)
-    assert 'Invalid regex pattern' in capsys.readouterr().out
+    assert [r.pattern for r in patterns.pop('regex')] == ['valid_pattern'] and not patterns
+    # where it is and what is wrong with it; not its text, which another pattern may look for where this line is read back
+    out = capsys.readouterr().out
+    assert re.match(r'Invalid regex pattern in %s, line 3: \S.* at position 4\n\Z' % re.escape(str(f)), out) and 'I/O' not in out
 
 
 def test_load_patterns_unreadable_file(tmp_path, capsys):
@@ -181,6 +182,14 @@ def test_seed_skips_existing_dest_even_if_not_a_pattern_file(tmp_path):
     fw._seed_example_patterns([str(d)])
     assert (d / 'sys_msg.txt').is_dir()
     assert (d / 'nvme_failure.regex').is_file()
+
+
+def test_seed_does_not_write_through_a_link(tmp_path):
+    d = tmp_path / 'patterns.d'
+    d.mkdir()
+    (d / 'sys_msg.txt').symlink_to(tmp_path / 'not there')
+    fw._seed_example_patterns([str(d)])
+    assert not (tmp_path / 'not there').exists() and (d / 'nvme_failure.regex').is_file()
 
 
 def test_a_byte_order_mark_at_the_start_of_a_pattern_file_is_not_part_of_its_first_pattern(tmp_path):

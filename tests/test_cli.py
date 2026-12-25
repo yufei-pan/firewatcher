@@ -1,6 +1,8 @@
 import io
 import os
+import shutil
 import signal
+import stat
 import subprocess
 import sys
 import time
@@ -79,6 +81,101 @@ def test_main_filter_only_captures(tmp_path, capsys):
     assert incident_logs(out)
 
 
+@pytest.mark.parametrize('umask, folders, files', [(0o022, 0o750, 0o640), (0o002, 0o770, 0o660), (0o077, 0o700, 0o600)])
+def test_what_a_watch_makes_is_not_for_other_users(tmp_path, umask, folders, files):
+    src = tmp_path / 'src.log'
+    src.write_text('HIT now\n')
+    out = tmp_path / 'made' / 'out'
+    kept = os.umask(umask)
+    try:
+        assert fw.main(['--filter_only', '--log-file', str(src), '-o', str(out), conftest.P]) == 0
+        assert os.umask(umask) == umask  # as it was before the run
+    finally:
+        os.umask(kept)
+    (log,) = incident_logs(out)
+    modes = {path: stat.S_IMODE(path.stat().st_mode) for path in (out, log.parent, log, out / 'journal.log')}
+    assert modes == {out: folders, log.parent: folders, log: files, out / 'journal.log': files}
+
+
+def test_a_group_given_the_output_folder_reads_what_is_made_in_it(tmp_path):
+    # the way README names: the folder's group and the setgid bit. An old month is compressed for the group too.
+    src = tmp_path / 'src.log'
+    src.write_text('HIT now\n')
+    out = tmp_path / 'out'
+    (out / '2020-01').mkdir(parents=True)
+    group = 4321 if os.geteuid() == 0 else os.getegid()
+    os.chown(str(out), -1, group)
+    os.chmod(str(out), 0o2750)
+    kept = os.umask(0o022)
+    try:
+        assert fw.main(['--filter_only', '--log-file', str(src), '-o', str(out), conftest.P]) == 0
+    finally:
+        os.umask(kept)
+    (log,) = incident_logs(out)
+    # Linux passes the bit on to a folder made there; elsewhere what is made in a folder may take its group without it
+    bits = 0o7777 if sys.platform.startswith('linux') else 0o777
+    made = {path: (path.stat().st_mode & bits, path.stat().st_gid) for path in (log.parent, log, out / 'journal.log', out / '2020-01.tar.xz')}
+    assert made == {log.parent: (0o2750 & bits, group), log: (0o640, group), out / 'journal.log': (0o640, group),
+                    out / '2020-01.tar.xz': (0o640, group)}
+
+
+def test_a_folder_whose_captures_other_users_can_read_is_named_with_what_closes_it(tmp_path, capsys):
+    out = tmp_path / 'the out'
+    month = time.strftime('%Y-%m')  # one that is not compressed yet
+    (out / month).mkdir(parents=True)
+    (out / 'journal.log').write_text('')
+    (out / 'notes').write_text('')  # not firewatcher's
+    for path, mode in ((out, 0o755), (out / month, 0o755), (out / 'journal.log', 0o644), (out / 'notes', 0o644)):
+        os.chmod(str(path), mode)
+
+    src = tmp_path / 'src.log'
+    src.write_text('noise\n')
+
+    def said():
+        found = []
+        # a start looks from the compressor's thread, which a share that hangs may hold up; an install has the folder in hand
+        assert fw.main(['--filter_only', '--log-file', str(src), '-o', str(out), conftest.P]) == 0
+        found.append([row for row in capsys.readouterr().out.splitlines() if 'every local user' in row])
+        args = parse_cli(['--install-service', '-o', str(out), conftest.P])
+        assert fw.install_service(args, systemd_available=True, unit_dir=str(tmp_path / 'units'), systemctl=ok_systemctl, command=['/bin/sh']) == 0
+        found.append([row for row in capsys.readouterr().err.splitlines() if 'every local user' in row])
+        assert found[0] == found[1]
+        return found[0]
+
+    assert said() == ["Warning: every local user can read %s and 1 more in %s (made by 1.82 or earlier); to close them: chmod o-rwx '%s'"
+                      % (month, out, out)]
+    assert stat.S_IMODE(out.stat().st_mode) == 0o755  # nothing is changed
+    os.chmod(str(out), 0o750)
+    assert said() == []
+    # an open folder with nothing open in it
+    os.chmod(str(out), 0o755)
+    os.chmod(str(out / month), 0o750)
+    os.chmod(str(out / 'journal.log'), 0o640)
+    assert said() == []
+    shutil.rmtree(str(out))
+    assert said() == []
+
+
+def test_a_config_with_a_secret_that_other_users_can_read_is_named(tmp_path, monkeypatch, capsys):
+    conf = tmp_path / 'fire watcher.conf'
+    monkeypatch.setattr(fw, 'install_service', lambda args, raw=None: 0)
+
+    def said(text, mode, *argv):
+        conf.write_text(text)
+        os.chmod(str(conf), mode)
+        assert fw.main(['--config', str(conf)] + list(argv or ['--print-unit']) + ['p.txt']) == 0
+        captured = capsys.readouterr()
+        assert 'private-topic' not in captured.out + captured.err
+        return [row for row in captured.err.splitlines() if 'every local user' in row]
+
+    secret = '[notify]\nntfy_url = https://ntfy.example/private-topic\n'
+    assert said(secret, 0o644) == ["Warning: every local user can read %s, which holds a secret (the ntfy URL, a token or the API key): "
+                                   "chmod o-r '%s'" % (conf, conf)]
+    assert said(secret, 0o640) == said('[notify]\nntfy_url =\n', 0o644) == []
+    # an install closes the file itself, and says so
+    assert said(secret, 0o644, '--install-service') == []
+
+
 def test_main_no_log_source(tmp_path, monkeypatch, capsys):
     pat = tmp_path / 'p.txt'
     pat.write_text('x\n')
@@ -113,7 +210,7 @@ def test_parser_rejects_conflicting_service_flags():
 def test_module_has_no_nebula_product_name():
     src = open(fw.__file__, encoding='utf-8').read().lower()
     assert 'nebula' not in src
-    assert fw.version == '1.82'
+    assert fw.version == '1.83'
     assert fw.__version__ == fw.version
 
 
@@ -219,7 +316,8 @@ def test_main_passes_always_notify_and_restores_the_stop_handlers(tmp_path, monk
     # a stop only sets a flag, and its byte on the wakeup pipe ends the wait for the log (tests/test_stop.py)
     assert seen['handlers'] == (fw._request_stop, fw._request_stop) and seen['wakeup'] is not None
     assert (signal.getsignal(signal.SIGTERM), signal.getsignal(signal.SIGINT)) == before and fw._wakeup_fd is None
-    assert 'Always notify for patterns' in capsys.readouterr().out
+    printed = capsys.readouterr().out
+    assert 'Always notify for patterns: 0 regex, 1 plain\n' in printed and 'I/O error' not in printed
 
 
 def test_sigterm_finishes_the_open_capture(tmp_path):
@@ -259,11 +357,12 @@ def run_script(script, *args):
     return proc.returncode, proc.stdout
 
 
-def test_a_copy_run_under_another_name_does_not_capture_its_own_startup_line(tmp_path):
+def test_a_copy_does_not_capture_its_own_startup_lines_whatever_tag_they_carry(tmp_path):
     # GitHub issue 3: systemd tags what a service prints with its executable's file name, so a copy named firewatch has
-    # its "Monitoring ... for patterns: ..." line in the journal as firewatch[PID]. 1.75 read it back as an incident
-    # whenever a pattern occurs in that text (the pattern text is in it). Here the copy runs as `sys.executable COPY`
-    # and the journal's tag is simulated: its output is fed back as a log file whose lines carry the tag firewatch[123].
+    # its "Monitoring ... for patterns: ..." line in the journal as firewatch[PID]; a unit that starts the interpreter
+    # has it as python3[PID], a container as its id, a log file that the output goes into with no tag at all. 1.75 read
+    # it back as an incident, as it held the patterns' text, and 1.76 to 1.82 told it by who wrote it, where they could.
+    # Here the copy runs as `sys.executable COPY` and the tag is simulated: its output is fed back as a log file.
     copy = tmp_path / 'bin' / 'firewatch'
     copy.parent.mkdir()
     copy.write_bytes((ROOT / 'firewatcher.py').read_bytes())
@@ -277,16 +376,21 @@ def test_a_copy_run_under_another_name_does_not_capture_its_own_startup_line(tmp
         log.write_text(log_text)
         out = tmp_path / name
         rc, output = run_script(copy, '--config', conf, '--filter-only', '-t', '1', '--log-file', log, '-o', out,
-                                '--fallback-folder', '', pat)
+                                '--fallback-folder', '', '--always-notify', pat, pat)
         assert rc == 0 and 'Traceback' not in output, output
         return incident_logs(out), output
 
-    # what the copy prints at its start (its real output), then fed back with the tag systemd gives a service that starts
-    # the copy itself (a simulated tag)
+    # what the copy prints at its start (its real output), then fed back under each tag (simulated)
     _, startup = watch('nothing\n', 'first')
-    assert 'Monitoring' in startup and 'Hardware error' in startup
-    own = ''.join('Dec 14 10:00:00 host firewatch[123]: %s\n' % line for line in startup.splitlines())
-    logs, _ = watch(own, 'own')
+    assert 'Monitoring' in startup and 'Always notify' in startup
+    for number, tag in enumerate(('', 'Dec 14 10:00:00 host python3[123]: ', 'Dec 14 10:00:00 host 0a1b2c3d4e5f[123]: ',
+                                  'Dec 14 10:00:00 host firewatch[123]: ')):
+        own = ''.join(tag + line + '\n' for line in startup.splitlines())
+        logs, _ = watch(own, 'own%d' % number)
+        assert logs == [], tag
+    # the echo of a match holds the line that matched: the copy's own by its name
+    own += 'Dec 14 10:00:00 host firewatch[123]:   Matched line:    kernel: mce: Hardware error on cpu 2\n'
+    logs, _ = watch(own, 'echo')
     assert logs == []
     # another program's line is still a capture, with the copy's own lines around it
     logs, _ = watch(own + 'Dec 14 10:00:01 host kernel: mce: Hardware error on cpu 3\n', 'other')

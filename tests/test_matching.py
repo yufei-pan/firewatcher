@@ -1,9 +1,11 @@
 import importlib.machinery
 import importlib.util
 import os
+import random
 import re
 import shutil
 import sys
+import time
 
 import pytest
 
@@ -77,8 +79,60 @@ def test_example_nvme_regex_matches_kernel_lines():
     assert not pat.search('renamed vme timeout')
 
 
+# the text of nvme_failure.regex that an install up to 1.82 wrote
+NVME_182 = (r'(?i)(?:^|[\s:])nvme(?:\d+n\d+)?\W.*(timeout|abort|restart|reset|unable|cannot|invalid|froze|fail|down|above|cancel|dead|large|'
+            r'bogus|could not|deprecate)')
+
+
+def loaded_regex(tmp_path, text):
+    """The one regex that a pattern file of this text loads as."""
+    path = tmp_path / 'nvme_failure.regex'
+    path.write_text(text + '\n')
+    (regex,) = fw.load_patterns([str(path)])['regex']
+    return regex
+
+
+def test_the_nvme_pattern_matches_the_lines_it_matched_before():
+    old, new = re.compile(NVME_182), re.compile(fw.EXAMPLE_PATTERNS['nvme_failure.regex'].strip())
+    kernel = [
+        'host kernel: nvme nvme0: I/O 12 QID 3 timeout, aborting',
+        'host kernel: nvme nvme0: Abort status: 0x0',
+        'host kernel: nvme 0000:01:00.0: enabling device; nvme nvme0: controller is down; will reset: CSTS=0xffffffff',
+        'host kernel: nvme nvme1: Device not ready; aborting reset, CSTS=0x1',
+        'host kernel: blk_update_request: I/O error, dev nvme0n1, sector 0; nvme0n1: detected capacity change',
+        'host smartd[7]: Device: /dev/nvme0, FAILED',
+    ]
+    for line in kernel:
+        assert (old.search(line) is None) == (new.search(line) is None), line
+        if old.search(line) and line.count('nvme ') < 2:
+            assert new.search(line).group(0) == old.search(line).group(0)
+    # and whatever is put together from what the pattern looks at, a fixed 20,000 of them
+    rng = random.Random(183)
+    parts = [' ', ':', 'nvme', 'NVMe', 'nvme0n1', '0n1', 'timeout', 'out', 'fail', 'could not', 'x', '\t', '.', '\n', 'nvm', 'reset', '\r',
+             '\x85', '0', '/dev/nvme0', 'nvme nvme0: ']
+    lines = [''.join(rng.choice(parts) for _ in range(rng.randint(1, 12))) for _ in range(20000)]
+    judged = [old.search(line) is not None for line in lines]
+    assert judged == [new.search(line) is not None for line in lines] and sum(judged) > 500
+
+
+def test_the_nvme_pattern_takes_time_in_proportion_to_the_line(tmp_path):
+    # a file an install up to 1.82 wrote is read as the pattern of now; one with a text of its own is read as written
+    regex = loaded_regex(tmp_path, NVME_182)
+    assert regex.pattern == fw.EXAMPLE_PATTERNS['nvme_failure.regex'].strip()
+    own = NVME_182.replace('timeout|', 'timeout|retry|')
+    assert loaded_regex(tmp_path, own).pattern == own
+    started = time.process_time()
+    assert regex.search(' nvme ' * 5000) is None
+    assert time.process_time() - started < 1
+
+
+def example_messages():
+    """The patterns of sys_msg.txt as they load."""
+    return {'fnmatch': {'*%s*' % line for line in fw.EXAMPLE_PATTERNS['sys_msg.txt'].splitlines()}}
+
+
 def test_example_sys_msg_fnmatch_hits():
-    patterns = {'fnmatch': {f'*{line}*' for line in fw.EXAMPLE_PATTERNS['sys_msg.txt'].splitlines() if line}}
+    patterns = example_messages()
     assert fw.match_patterns('kernel panic - not syncing', patterns)
     assert fw.match_patterns('sd 1:0:0:0: I/O error', patterns)
     # the kernel's own wording: the old 'Out of Memory' and 'Hardware error' examples missed these
@@ -88,6 +142,49 @@ def test_example_sys_msg_fnmatch_hits():
     assert fw.match_patterns('kernel: {1}[Hardware Error]: Hardware error from APEI Generic Hardware Error Source: 0', patterns)
     assert fw.match_patterns('Call Trace:', patterns)
     assert not fw.match_patterns('unrelated info line', patterns)
+
+
+@pytest.mark.parametrize('line', [
+    # block/blk-mq.c, and as older kernels began the line; a SAS disk and an NVMe drive alike
+    'kernel: critical medium error, dev sdf, sector 123456 op 0x0:(READ) flags 0x80700 phys_seg 1 prio class 2',
+    'kernel: blk_update_request: critical medium error, dev nvme0n1, sector 123456',
+    # drivers/nvme/host/core.c
+    'kernel: nvme0n1: Read(0x2) @ LBA 1048576, 8 blocks, Unrecovered Read Error (sct 0x2 / sc 0x81) DNR',
+    # drivers/md: raid1, raid4/5/6, raid0
+    'kernel: md/raid1:md0: Disk failure on sdb1, disabling device.',
+    'kernel: md/raid:md127: Disk failure on nvme1n1p1, disabling device.',
+    'kernel: md/raid0:md1: Disk failure on sdc detected, failing array.',
+    # fs/ext4/super.c
+    'kernel: EXT4-fs error (device sda1): ext4_find_entry:1455: inode #2: comm ls: reading directory lblock 0',
+    'kernel: EXT4-fs (sda1): Remounting filesystem read-only',
+    # drivers/thermal/thermal_core.c, today's words and older ones
+    'kernel: thermal thermal_zone0: x86_pkg_temp: critical temperature reached',
+    'kernel: thermal thermal_zone0: critical temperature reached (105 C), shutting down',
+    # arch/arm64/kernel/stacktrace.c
+    'kernel: Call trace:',
+    # smartd.cpp of smartmontools; the second with -C 197+, the third once when it is over
+    'smartd[812]: Device: /dev/sda [SAT], 8 Currently unreadable (pending) sectors',
+    'smartd[812]: Device: /dev/sda [SAT], 9 Total unreadable (pending) sectors (changed +1)',
+    'smartd[812]: Device: /dev/sda [SAT], No more Currently unreadable (pending) sectors, warning condition reset after 1 email',
+    'smartd[812]: Device: /dev/sda [SAT], FAILED SMART self-check. BACK UP DATA NOW!',
+])
+def test_the_example_patterns_match_what_a_failing_disk_or_machine_logs(line):
+    assert fw.match_patterns('Dec 25 00:00:00 host ' + line, example_messages())
+
+
+@pytest.mark.parametrize('line', [
+    'kernel: operation not supported error, dev sdf, sector 0 op 0x9:(WRITE_ZEROES) flags 0x800 phys_seg 0 prio class 2',
+    'kernel: nvme0n1: Dataset Management(0x9) @ LBA 0, 8 blocks, Invalid Command Opcode (sct 0x0 / sc 0x1) DNR',
+    'kernel: md/raid1:md0: active with 2 out of 2 mirrors',
+    'kernel: EXT4-fs (sda1): mounted filesystem with ordered data mode. Opts: errors=remount-ro',
+    'kernel: EXT4-fs (sda1): re-mounted 6e5b3c1e ro. Quota mode: none.',
+    'kernel: mce: CPU0: Core temperature above threshold, cpu clock throttled (total events = 1)',
+    'app[7]: Call traced to line 12',
+    'smartd[812]: Device: /dev/sda [SAT], SMART Usage Attribute: 197 Current_Pending_Sector changed from 200 to 100',
+    'smartd[812]: Device: /dev/sda [SAT], previous self-test completed without error',
+])
+def test_the_plain_example_patterns_pass_over_what_only_looks_like_it(line):
+    assert not fw.match_patterns('Dec 25 00:00:00 host ' + line, example_messages())
 
 
 def test_example_pattern_files_match_embedded_constants():

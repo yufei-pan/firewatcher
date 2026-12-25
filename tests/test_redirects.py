@@ -131,6 +131,20 @@ def test_a_4xx_keeps_its_body_detail_and_says_nothing_of_redirects(records):
     assert str(caught.value) == 'HTTP 401 from http://127.0.0.1:%d: bad key' % server.port
 
 
+def test_an_api_key_with_a_line_end_in_it_is_sent_and_never_logged(tmp_path, records):
+    server = Server()
+    capture = tmp_path / 'cap.log'
+    capture.write_text('HIT now\n', encoding='utf-8')
+    settings = settings_from(tmp_path, '[llm]\nenabled = true\nbase_url = %s\nmodel = m\ntimeout = 3\n' % server.url('/v1'))
+    settings.llm_api_key = 'KEYSECRET\nmore'
+    try:
+        fw.IncidentDispatcher(settings, start_thread=False)._process({'path': str(capture), 'pattern': 'HIT', 'matched_line': 'HIT now', 'hostname': 'box'})
+    finally:
+        server.close()
+    assert [request['headers']['Authorization'] for request in server.requests] == ['Bearer KEYSECRET / more']
+    assert 'KEYSECRET' not in journal(records) + capture.read_text(encoding='utf-8')
+
+
 def test_userinfo_warnings_name_the_setting_never_the_value():
     settings = fw.Settings()
     assert fw.userinfo_warnings(settings) == []

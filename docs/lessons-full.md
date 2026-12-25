@@ -156,3 +156,45 @@ entries go last, in the same commit as the change:
 - Why we had to change: a capture that a call trace opened and that held an out-of-memory kill listed in `always_notify` was pushed for the kill and titled by the call trace, and a second `always_notify` pattern in one capture was named nowhere.
 - Original design was wrong because: `always_notify` was added to decide whether to push, and what the push said stayed as it was, made of what opened the capture, in three places that each picked a line of their own. The capture kept its first `always_notify` match only, as if there could be one reason.
 - Lesson: word an alert from the reason it is one, in one function that every way out calls, and keep every reason a record holds, not only the first. Tell the reasons apart by the rule that matched (the pattern), never by the text it matched, which differs each time. Such a title holds text that others wrote, so clean it at the place that puts it into a header.
+
+## 2026-12-24 firewatcher 1.83: the startup lines say how many patterns, not which
+- Changed: `Monitoring ... for patterns:` and `Always notify for patterns:` print the number of patterns loaded (`1 regex, 17 plain`), as the line of a reload does, where they printed the patterns themselves. The line printed after a model's analysis holds the verdict alone, no longer the title, and the one about a regex that does not compile names the file, the line and the error, no longer the regex.
+- Why we had to change: the startup line held every pattern's text, so it matched every plain pattern wherever firewatcher read it back. GitHub issue #3 reported it for a copy under another name; 1.76 to 1.81 answered it by telling firewatcher's own lines from others' (by the identifier, journald's fields, the executable, the command line, journald's PID numbering, a journal stream of its own), and it was still read back in a unit in a PID namespace of its own that hides journald's socket, under a container runtime's journald driver, and in a log file that the output goes into. A model's title that holds a pattern's text, printed once its capture had ended, opened the next capture there, and that one's title could open the next.
+- Original design was wrong because: the line quoted the patterns to show what was loaded, in a program whose output can be part of its input. Each fix then asked who wrote a line, which depends on the recorder, its version and the sandbox; what the line says is firewatcher's own choice.
+- Lesson: when a program that searches its input finds its own output there, ask first whether the output has to hold what is searched for, before telling the output from the rest of the input. What must hold it (here the echo of a match) is then the only part that needs the tag.
+
+## 2026-12-25 firewatcher 1.83: captures are for firewatcher's user and the group of the output folder
+- Changed: what a watch makes (captures, month folders, `journal.log`, archives) gives other users no access, whatever the umask, and an install makes the output folder so. The group gets what the umask gives it. Folders that are there keep their mode; a line at start names one in which other users can read captures, with the `chmod` for it.
+- Why we had to change: captures copy the journal, which is for root and the journal's groups, and their mode was left to the umask, 0022 under systemd. README said so and named a setting for the unit.
+- Original design was wrong because: it took the mode of a copy from where the program runs, not from what the copy holds, and left closing it to a line of documentation.
+- Lesson: a copy of something with an audience is made for that audience by the program that makes it, not by its environment. State the way to widen it (here a group on the folder) beside the change, and where what is already there may be open on purpose, say so with the command that closes it instead of changing it.
+
+## 2026-12-25 firewatcher 1.83: what a log line's writer chooses has a size and a form from where it enters
+- Changed: a line is read in pieces of 64 KiB (1 MiB before), 256 KiB of a journal message are kept (4 MiB before), its later lines are indented by 128 at the most, what follows its first 10,000 lines is one line, and the prefix is one line. An entry counts once toward `capture_line_count_max`. The kept lines count as an eighth of their text at the least. The text a regex matched is 200 characters where it is made. A color code is left out as a line is read, and any other control character but a tab becomes `\xNN`, so what is matched, kept, written, sent and printed is one text.
+- Why we had to change: sizes were bounded where each was used (the title, the body, the excerpt), so every new use of a line, a label or a name needed a bound of its own, and bounds on the parts did not bound the whole.
+- Original design was wrong because: it took the usual shape of a log line for its limit, and treated each place that shows a line as the place to clean it.
+- Lesson: text that others write gets its size and its form once, where it enters or where it is made, before anything uses it; a bound at each use is one short. Look at products of two bounded sizes, at what compressed data is written out as, and at what one record can hold many of.
+
+## 2026-12-25 firewatcher 1.83: the capture loop only queues an alert
+- Changed: one worker sends every alert, in the order the captures ended. While four or more wait, the next one goes out without the model and with a timeout of 5 seconds at the most; behind 64 the capture loop waits. A timeout is for the whole request, and 4 MiB of an answer are read. The order by priority and the push from the capture loop are gone.
+- Why we had to change: with four captures waiting, the capture loop sent the next alert itself, so a server that did not answer held up the reading of the log, and a timeout for each wait for data is none for the request.
+- Original design was wrong because: it met a full queue by doing the work in the one thread that must never wait, and decided what to skip when a capture ended, not when the worker came to it.
+- Lesson: the thread that must keep up only hands work over. Where the worker falls behind, the worker does less for each piece (it knows how many wait), and a full queue makes the producer wait rather than lose or do the work. A request has one deadline, over the connection, the headers and the body.
+
+## 2026-12-25 firewatcher 1.83: an open capture's alert is saved with the position
+- Changed: while a capture is open, the position file holds what the notifier is to be handed at its end (key `alert`), and a start that finds one there hands it over with the first entry it reads.
+- Why we had to change: the position is saved as soon as a match opens a capture, so a restart does not match that line again, while the alert goes out only when the capture ends, minutes to an hour later. A run that was killed in between, or a host that went down with the incident, told nobody.
+- Original design was wrong because: it saved that the match was seen, not that its alert was still owed.
+- Lesson: when saved progress moves past a record, save with it, in the same write, what is still owed for that record. Prefer telling it twice to not at all.
+
+## 2026-12-25 firewatcher 1.83: a pattern an older install wrote is read as the one in its place
+- Changed: the shipped `nvme_failure.regex` has a new text, which matches the same lines in time proportional to their length. A pattern file that holds the old text is read as the new one; any other text is read as written, and no file is changed.
+- Why we had to change: an install writes the examples into `patterns.d` once and never over what is there, so a better example reaches no host that has the old one.
+- Original design was wrong because: it copied a default into a file of the operator's, where it cannot be told from a choice, with no way to better it later.
+- Lesson: where a default was copied out as plain text, read the exact old value as the new one at the one place that reads it, and leave the file and every other value alone. An example that others copy is held to the cost it has on the worst input, as it runs on what others write.
+
+## 2026-12-25 firewatcher 1.83: the tag firewatcher marks an own line only from root and from its own user
+- Changed: on the journal read through a position file, an entry under the identifier `firewatcher` or `firewatcher.py` is firewatcher's own when journald recorded root or the user it runs as for it, or no user. Before, the identifier alone was enough. A second firewatcher that another user runs is another program to it.
+- Why we had to change: the identifier is the writer's choice.
+- Original design was wrong because: it held that a writer could hide only lines of its own that way, while a line's identifier and its author are not always the same person's choice.
+- Lesson: a mark the writer chooses tells your own records only together with a fact the recorder sets (here the user id): the mark says which program, the fact says who may be believed.

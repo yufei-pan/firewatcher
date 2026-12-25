@@ -31,7 +31,7 @@ import syslog
 import threading
 import zlib
 
-version = '1.82'
+version = '1.83'
 __version__ = version
 
 DEFAULT_OUTPUT_FOLDER = '/var/log/captured_messages/'
@@ -52,8 +52,18 @@ BUFFER_BLOCK_BYTES = 64 * 1024
 # The open block is also compressed once its lines take this much memory, which many short lines reach first.
 BUFFER_OPEN_MEMORY = 4 * BUFFER_BLOCK_BYTES
 BUFFER_BLOCK_OVERHEAD = 512
-# Longest line read at once; a longer one arrives in pieces, so one huge line cannot fill memory.
-MAX_LINE_CHARS = 1 << 20
+# The most text a compressed block of that buffer holds for each byte of memory it counts as. Lines of 100 characters never
+# reach it (their numbers alone take 17 bytes each), so it bounds only what long lines that repeat are written out as.
+BUFFER_TEXT_RATIO = 8
+# Longest line read at once; a longer one arrives in pieces, each matched by itself, which bounds the memory and the time
+# that one line can take. journald cuts what a service prints at 48 KiB (LineMax=).
+MAX_LINE_CHARS = 1 << 16
+# The most spaces a later line of a journal message is indented by, the width of its prefix up to that: a time, a host (at most 64
+# characters), a program and its PID.
+MESSAGE_INDENT_MAX = 128
+# The most lines of one journal message that stand as lines of their own, as many as a whole capture takes by default: each costs
+# as much as an entry of its own, while the message counts once toward capture_line_count_max.
+MESSAGE_LINES_MAX = 10000
 # Reads failing this many times in a row (a closed pipe) end the run instead of spinning on the error.
 MAX_READ_ERRORS = 100
 # journald's socket, there while journald runs, and the folders it keeps journal files in.
@@ -99,7 +109,7 @@ STOP_LOOK = 0.1
 _CURSOR_RE = re.compile(r's=[0-9a-f]{32};i=[0-9a-f]{1,16};b=[0-9a-f]{32};m=[0-9a-f]{1,16};t=[0-9a-f]{1,16};x=[0-9a-f]{1,16}\Z')
 # The name of a field in journalctl -o export output.
 _EXPORT_NAME_RE = re.compile(br'[A-Z0-9_]+\Z')
-# The most bytes of a field kept from journalctl -o export: a line of MAX_LINE_CHARS characters of UTF-8.
+# The most bytes of a field kept from journalctl -o export: a line of MAX_LINE_CHARS characters of UTF-8 (256 KiB).
 _EXPORT_FIELD_MAX = 4 * MAX_LINE_CHARS
 DEFAULT_UNIT_NAME = 'firewatcher'
 SYSTEMD_RUNTIME_DIR = '/run/systemd/system'
@@ -129,7 +139,11 @@ _GLOB_CHARS = frozenset('*?[')
 
 DEFAULT_CONFIG_PATH = '/etc/firewatcher/firewatcher.conf'
 SELF_MARKER = 'firewatcher-self'
+# While this many captures wait for the worker, the next one goes out without the model, and with OVERFLOW_NOTIFY_TIMEOUT.
 ANALYSIS_QUEUE_MAX = 4
+# The most captures that wait for the worker: each names some tens of lines of up to 4,096 characters, so they take some
+# megabytes. Behind them reading waits, so none is lost while firewatcher runs (IncidentDispatcher.close says what a stop leaves).
+ALERTS_WAITING_MAX = 64
 CAPTURE_SYNC_INTERVAL = 1.0
 COMPRESS_INTERVAL = 172800
 LOW_SPACE_REASON = 'because free space there fell below the floor'
@@ -150,9 +164,22 @@ UNSYNCED_MAX = 1024 * 1024
 _FSYNC_UNSUPPORTED = frozenset((errno.EINVAL, errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS))
 _ANSI_RE = re.compile(rb'\x1b\[[0-9;]*m')
 OVERFLOW_NOTIFY_TIMEOUT = 5
+# The most of a server's answer that is read: a model's longest answer (128,000 tokens of about 4 bytes, up to 6 times that
+# JSON-escaped) stays below it.
+ANSWER_MAX = 4 * 1024 * 1024
 PROGRAMMATIC_TITLE_MAX = 120
 NTFY_TITLE_MAX = 200
 NTFY_BODY_MAX = 4096
+# The characters of a matched line that are printed when a capture opens; the capture holds it whole. At 4 bytes each they fit in
+# one journal entry on every systemd (LineMax=: 48 KiB; 2,048 bytes on 219), so journald never makes a second one of the rest.
+LINE_SHOWN_MAX = 500
+# The most first lines (one for each pattern and writer) that an alert names beside its own, half of them at most from users other
+# than root: more than twice the example patterns, and the body of a push then still has 50 bytes for each, a time, a host and a
+# few words.
+FIRST_LINES_MAX = 64
+# What the body of a push keeps free of lines: the capture's path (about 140 bytes in the default folder) and the 3 bytes between
+# two lines.
+LINES_ROOM = 512
 EXCERPT_HEAD_BYTES = 2048
 # The excerpt sent with an event, measured JSON-encoded, so the whole event stays under housekeepd's 64 KiB body limit.
 EVENT_EXCERPT_JSON_MAX = 16384
@@ -188,11 +215,25 @@ def _fsync_fd(fd):
 			raise
 
 def _fsync_path(path):
-	fd = os.open(path, os.O_RDONLY)
+	fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)  # a pipe in that place is not waited for
 	try:
 		_fsync_fd(fd)
 	finally:
 		os.close(fd)
+
+def _open_own(path, flags):
+	"""open()'s opener for a file firewatcher keeps in an output folder, which may be a share that others write to: what is there
+	must be a file, neither it nor the folder it is in a link, and a pipe is not waited for (else an OSError), so what is written
+	stays in that folder."""
+	folder = os.open(os.path.dirname(path) or '.', os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+	try:
+		fd = os.open(os.path.basename(path), flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o666, dir_fd=folder)
+	finally:
+		os.close(folder)
+	if not stat.S_ISREG(os.fstat(fd).st_mode):
+		os.close(fd)
+		raise OSError(errno.EINVAL, 'not a file', path)
+	return fd
 
 def _syncfs(path):
 	"""Write the filesystem path is on, and no other: syncfs(2), through ctypes (Python has no os.syncfs). os.sync
@@ -250,6 +291,21 @@ def _entry_stats(path):
 def _freed_by_delete(st):
 	# A file with other hard links frees nothing when this name goes.
 	return st.st_blocks * 512 if stat.S_ISDIR(st.st_mode) or st.st_nlink == 1 else 0
+
+def _open_folder_warning(folder):
+	"""The line for an output folder in which other users can read what firewatcher made there, else None: 1.82 and earlier left that
+	to the umask. It may be meant (a share that everybody reads), so the line says what closes it and nothing is changed."""
+	try:
+		if not os.stat(folder).st_mode & stat.S_IXOTH:
+			return None
+		readable = [name for name in os.listdir(folder) if (name == 'journal.log' or _month_of(name))
+					and os.lstat(os.path.join(folder, name)).st_mode & stat.S_IROTH]
+	except OSError:
+		return None
+	if not readable:
+		return None
+	names = min(readable) + (' and %d more' % (len(readable) - 1) if len(readable) > 1 else '')
+	return f"Warning: every local user can read {names} in {folder} (made by 1.82 or earlier); to close them: chmod o-rwx {shlex.quote(folder)}"
 
 class Log_Compressor:
 	def __init__(self, logsDir, compressAfterMonths, deleteLogAfterMonths, background=False, guard=None):
@@ -380,6 +436,9 @@ class Log_Compressor:
 		# stat, not lstat: the folder may be a link, and the months are on what it points to.
 		device = os.stat(self.logsDir).st_dev
 		pathsList = os.listdir(self.logsDir)
+		warning = _open_folder_warning(self.logsDir)
+		if warning:
+			print(warning)
 		# First, so the space they took counts for this run's compressions.
 		self.removeStalePartials(pathsList)
 		pathToDelete = []
@@ -481,13 +540,15 @@ class Log_Compressor:
 		while True:
 			partial = f"{archive}.{number}.partial"
 			try:
-				os.close(os.open(partial, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666))
+				partial_file = open(partial, 'xb')
 				break
 			except FileExistsError:
 				number += 1
 		print(f"Compressing {dirName}")
 		try:
-			result = subprocess.run(['tar', '-cJf', partial, '-C', self.logsDir, dirName])
+			with partial_file:  # tar writes to the file that was made, whatever its name leads to by then
+				result = subprocess.run(['tar', '-cJf', '-', '-C', self.logsDir, dirName], stdout=partial_file)
+				made = os.fstat(partial_file.fileno())
 		except BaseException:
 			# tar could not be started (not on PATH, a refused fork): the empty file the create left would stay.
 			try:
@@ -506,6 +567,9 @@ class Log_Compressor:
 		# month stays.
 		try:
 			_fsync_path(partial)
+			if not os.path.samestat(made, os.lstat(partial)):
+				# in a folder that others write to: the month goes only for the archive that tar wrote
+				raise OSError(f"{partial} is no longer the file that tar wrote")
 			os.replace(partial, archive)
 		except BaseException:
 			# A partial left here would stay until it is a day old (no process writes a name that is there): one archive-sized
@@ -669,11 +733,21 @@ def print(*args, **kwargs):
 		encoding = getattr(kwargs.get('file') or sys.stdout, 'encoding', None) or 'ascii'
 		args = [_as_utf8(arg).encode(encoding, 'backslashreplace').decode(encoding) for arg in args]
 		return builtins.print(*args, **kwargs)
+	except OSError as exc:
+		# A disk behind the output that is full or went read-only, which may be the incident, costs this line, not the capture or the
+		# run. Where nobody reads the output any more (a closed pipe) the run ends.
+		if exc.errno not in (errno.ENOSPC, errno.EDQUOT, errno.EFBIG, errno.EROFS):
+			raise
 
 class bcolors:
 		warning = '\033[93m'
 		critical = '\033[91m'
 		ENDC = '\033[0m'
+
+def _marked(line):
+	"""line as a capture marks one that matched. A piece of a longer line (MAX_LINE_CHARS) ends in no newline and gets none, so
+	the next piece never stands as a line of its own."""
+	return f"{bcolors.critical}-> {line.strip()}{bcolors.ENDC}" + ('\n' if line.endswith('\n') else '')
 
 def slugify(value):
 	"""
@@ -706,7 +780,7 @@ def load_patterns(pattern_files):
 			# UTF-8 whatever the locale, as the log lines are read, a byte-order mark at the start read past. Bytes that are not UTF-8 refuse the file.
 			with open(pattern_file, 'r', encoding='utf-8-sig') as f:
 				# Lines starting with # are comments.
-				patterns = [line.strip() for line in f if line.strip() and not line.strip().startswith('#')]
+				patterns = [(number, line.strip()) for number, line in enumerate(f, 1) if line.strip() and not line.strip().startswith('#')]
 		except Exception as e:
 			print(f"Error reading pattern file: {pattern_file}")
 			print(e)
@@ -714,18 +788,24 @@ def load_patterns(pattern_files):
 		# process regex patterns if file ends with .regex
 		if pattern_file.endswith('.regex'):
 			# ignore invalid regex patterns
-			for pattern in patterns:
+			for number, pattern in patterns:
 				try:
-					compiled = re.compile(pattern)
-				except Exception:
-					print(f"Invalid regex pattern: {pattern}")
+					compiled = re.compile(_SUPERSEDED_PATTERNS.get(pattern, pattern))
+				except Exception as e:
+					# not its text, which another pattern may look for where firewatcher reads this line back
+					print(f"Invalid regex pattern in {pattern_file}, line {number}: {e}")
 					continue
 				rtn_patterns.setdefault('regex', set()).add(compiled)
 		# process fnmatch patterns if file ends with .fnmatch
 		else:
-			patterns = [f'*{pattern}*' for pattern in patterns]
+			patterns = [f'*{pattern}*' for _number, pattern in patterns]
 			rtn_patterns.setdefault('fnmatch', set()).update(patterns)
 	return rtn_patterns
+
+def _pattern_counts(patterns):
+	"""load_patterns() output as the startup lines say it: how many, as a reload says it, and never their text, which
+	would match itself wherever firewatcher reads its own output back."""
+	return '%d regex, %d plain' % (len(patterns.get('regex', ())), len(patterns.get('fnmatch', ())))
 
 def _is_own_log_line(line):
 	"""True for firewatcher's own lines in text, where the text is all there is: a log file, the journal read without a
@@ -760,11 +840,12 @@ class PatternMatcher(object):
 
 	def matches(self, line):
 		"""(pattern, label) of each pattern the line matches, in the order above. The label is what is shown: the fnmatch
-		pattern, or the text the regex matched, which can differ on every line (the regex itself where that is empty)."""
+		pattern, or the text the regex matched, which can differ on every line (the regex itself where that is empty), as much
+		of it as the longest title shows: an event, a title, a header and journal.log all carry it."""
 		for regex in self.regexes:
 			matched = regex.search(line)
 			if matched:
-				yield regex, matched[0] or regex.pattern
+				yield regex, (matched[0] or regex.pattern)[:NTFY_TITLE_MAX]
 		for needle, pattern in self.substrings:
 			if needle in line:
 				yield pattern, pattern
@@ -809,6 +890,7 @@ class Settings(object):
 		self.raw = None
 		self.config_path = DEFAULT_CONFIG_PATH
 		self.config_has_patterns = False
+		self.config_open = False  # whether it holds a secret and every local user can read it
 		self.pattern_file = []
 		self.log_file = None
 		self.capture_time = 300
@@ -845,10 +927,27 @@ class Settings(object):
 		self.requires_mounts_for = []
 
 
+_COLOR_RE = re.compile('\x1b\\[[0-9;]*m')
+# What a terminal acts on instead of showing it, and what is written for it: every control character but the tab and a line's own
+# end (\n, \r\n).
+_CONTROLS = {code: '\\x%02x' % code for code in [*range(32), *range(127, 160)] if chr(code) not in '\t\n'}
+
+
+def _visible(text):
+	"""text that others wrote, as it is matched, kept and shown: its color codes left out, as journalctl leaves them out, so what
+	is colored in a capture is firewatcher's own mark; any other control character as the \\xNN that names it."""
+	if text[:-1].isprintable() and (text[-1:] == '\n' or text[-1:].isprintable()):
+		return text  # nearly every line, and every line read comes here
+	text = _COLOR_RE.sub('', text)
+	end = '\r\n' if text.endswith('\r\n') else ''
+	# translate, not a regex with a call for each character it finds: 1.4 ms against 14 for a piece that is all control characters
+	return text[:len(text) - len(end)].translate(_CONTROLS) + end
+
+
 def _flatten(text):
-	"""One physical line. Newlines become a visible separator."""
+	"""One physical line, its control characters visible. Newlines become a visible separator."""
 	text = str(text).replace('\r\n', '\n').replace('\r', '\n')
-	return text.replace('\n', ' / ')
+	return _visible(text.replace('\n', ' / '))
 
 
 def _hostname():
@@ -1054,6 +1153,7 @@ def resolve_settings(args, environ=None):
 	settings.raw = args
 	settings.config_path = config_path
 	settings.config_has_patterns = bool(file_values.get('pattern_file'))
+	settings.config_open = _holds_secret(file_values) and bool(os.stat(config_path).st_mode & stat.S_IROTH)
 	for key, value in file_values.items():
 		# An empty log_file, output_folder or tail_lines means the default. Any other empty value is kept: an
 		# empty fallback_folder means no fallback, and an empty position_file no resuming.
@@ -1066,12 +1166,10 @@ def resolve_settings(args, environ=None):
 	if getattr(args, 'always_notify', None) is not None:
 		# --always-notify '' clears a list set in the config.
 		settings.always_notify = [path for path in (path.strip() for path in args.always_notify) if path]
-	if LLM_API_KEY_ENV in environ:
-		settings.llm_api_key = environ[LLM_API_KEY_ENV]
-	if NTFY_TOKEN_ENV in environ:
-		settings.ntfy_token = environ[NTFY_TOKEN_ENV]
-	if EVENTS_TOKEN_ENV in environ:
-		settings.events_token = environ[EVENTS_TOKEN_ENV]
+	for name, attr in ((LLM_API_KEY_ENV, 'llm_api_key'), (NTFY_TOKEN_ENV, 'ntfy_token'), (EVENTS_TOKEN_ENV, 'events_token')):
+		if name in environ:
+			# stripped, as the config's reader strips one: the line end of the file it came from is no part of it
+			setattr(settings, attr, environ[name].strip())
 	settings.llm_base_url = (settings.llm_base_url or '').strip()
 	settings.llm_model = (settings.llm_model or '').strip()
 	settings.llm_notes = _note_text(settings.llm_notes)
@@ -1323,7 +1421,7 @@ def render_config_text(settings):
 		'model = %s' % _ini_text(settings.llm_model),
 		'# Optional secret; FIREWATCHER_LLM_API_KEY overrides this value.',
 		'api_key = %s' % _ini_text(settings.llm_api_key),
-		'# HTTP timeout in seconds.',
+		'# Seconds a whole request may take.',
 		'timeout = %s' % int(settings.llm_timeout),
 		'# Maximum capture bytes sent to the model.',
 		'max_bytes = %s' % int(settings.llm_max_bytes),
@@ -1341,7 +1439,7 @@ def render_config_text(settings):
 		'token = %s' % _ini_text(settings.ntfy_token),
 		'# ntfy priority: 1 (minimum) through 5 (maximum).',
 		'priority = %s' % int(settings.ntfy_priority),
-		'# HTTP timeout in seconds.',
+		'# Seconds a whole request may take.',
 		'timeout = %s' % int(settings.ntfy_timeout),
 		'# Optional: an http(s) URL that receives each capture, with an excerpt, as JSON, and judges it: while this',
 		'# is set, the LLM above is off. When the POST fails, only always_notify captures are pushed to ntfy.',
@@ -1656,12 +1754,16 @@ def _journal(priority, message, status=None):
 	except Exception:
 		pass
 	shown = message if status is None else status
-	print(_flatten('%s %s' % (SELF_MARKER, shown)))
+	try:
+		print(_flatten('%s %s' % (SELF_MARKER, shown)))
+	except OSError:
+		pass  # a full disk or a closed pipe behind the output: the one worker that sends every alert goes on, as the capture does
 
 
 def _generated_push(incident):
 	"""(title, lines) of a push firewatcher words itself: '{hostname}: {pattern}' of the first always_notify pattern the
-	capture holds and the first line of each, then the line that opened it, else both of the match that opened it."""
+	capture holds and the first line of each, then the line that opened it, else both of the match that opened it; then the
+	first line of every other pattern that matched in the capture, for each user that wrote one."""
 	shown = list(incident.get('alerts', {}).values()) or [(incident.get('pattern', ''), incident.get('matched_line') or '')]
 	title = _flatten('%s: %s' % (incident.get('hostname', ''), shown[0][0]))
 	if len(title) > PROGRAMMATIC_TITLE_MAX:
@@ -1669,16 +1771,16 @@ def _generated_push(incident):
 	lines = dict.fromkeys(line for _label, line in shown)  # a line that two patterns match is written once
 	if incident.get('matched_line'):
 		lines[incident['matched_line']] = None  # it may be the kill, under no always_notify pattern: last, unless already there
-	share = NTFY_BODY_MAX // len(lines)  # in bytes, so that a long line does not push the others out of the body
+	lines.update(dict.fromkeys(incident.get('first_lines', {}).values()))
+	# in bytes, so that long lines do not push the others out of the body
+	share = NTFY_BODY_MAX if len(lines) == 1 else (NTFY_BODY_MAX - LINES_ROOM) // len(lines)
 	return title, '\n'.join(_as_utf8(_flatten(line)).encode('utf-8')[:share].decode('utf-8', 'ignore') for line in lines)
 
 
-def _http_header(text, limit):
-	# A Go server, as ntfy is, refuses a request with a control byte in a header, such as a logged color code's in the title.
-	flat = re.sub(r'[\x00-\x1f\x7f]+', ' ', _flatten(text)).strip()
-	if len(flat) > limit:
-		flat = flat[:limit].rstrip()
-	return flat.encode('latin-1', 'replace').decode('latin-1')
+def _http_header(text, limit=None):
+	# _flatten leaves no control character: a Go server, as ntfy is, refuses a request with one in a header
+	flat = _flatten(text).strip()[:limit]
+	return flat.rstrip().encode('latin-1', 'replace').decode('latin-1')
 
 
 def _notify_body(text, path):
@@ -1719,18 +1821,47 @@ def _http_error_reason(exc, url, detail=None):
 	return reason
 
 
+def _within(seconds, call, *args):
+	"""call(*args), a request, or RuntimeError when it is not done within that many seconds: a socket's own timeout is for each
+	wait for data, not for all of them. It runs on a thread of its own, which nothing waits for afterwards."""
+	done = queue.Queue()
+
+	def run():
+		try:
+			done.put((call(*args), None))
+		except Exception as exc:
+			done.put((None, exc))
+
+	try:
+		threading.Thread(target=run, name='firewatcher-request', daemon=True).start()
+	except RuntimeError:  # no thread to be had, which may be the incident: the request goes out all the same, with the socket's timeout alone
+		return call(*args)
+	try:
+		answer, error = done.get(timeout=seconds)
+	except queue.Empty:
+		raise RuntimeError('no whole answer within %g seconds' % seconds)
+	if error is not None:
+		raise error
+	return answer
+
+
 def _urlopen_bytes(url, data, headers, timeout):
+	"""The answer to a POST, ANSWER_MAX bytes of it at most, within timeout seconds; RuntimeError for a status that is no 2xx."""
+	return _within(timeout, _post_and_read, url, data, headers, timeout)
+
+
+def _post_and_read(url, data, headers, timeout):
 	import urllib.error
 	import urllib.request
 	url = _strip_userinfo(url)
 	request = urllib.request.Request(url, data=data, headers=headers, method='POST')
 	try:
 		with _open_url(request, timeout) as response:
-			return response.read()
+			return response.read(ANSWER_MAX)
 	except urllib.error.HTTPError as exc:
 		detail = ''
 		try:
-			detail = exc.read().decode('utf-8', 'replace')
+			detail = exc.read(ANSWER_MAX).decode('utf-8', 'replace')
 		except Exception:
 			detail = ''
 		raise RuntimeError(_http_error_reason(exc, url, detail))
@@ -1783,7 +1914,7 @@ def _capture_excerpt(path, max_bytes, marks=None):
 	max_bytes = int(max_bytes)
 	if max_bytes < 1:
 		return ''
-	with open(path, 'rb') as handle:
+	with open(path, 'rb', opener=_open_own) as handle:
 		size = os.fstat(handle.fileno()).st_size
 		if size <= max_bytes:
 			data = handle.read(max_bytes)
@@ -1898,7 +2029,9 @@ def call_llm(settings, incident):
 		'Untrusted log data follows, between the lines BEGIN %s and END %s.\n\n'
 		'BEGIN %s\nMatched pattern: %s\nMatched line: %s\nCapture path: %s\n\nExcerpt:\n%s\nEND %s\n'
 		% (incident.get('hostname', ''), 'Operator notes about this host: %s\n' % notes if notes else '', marker, marker,
-		   marker, incident.get('pattern', ''), incident.get('matched_line', ''), incident.get('path', ''), excerpt, marker)
+		   marker, incident.get('pattern', ''),
+		   # the lines a push names: the excerpt of a long capture shows what is around the first of them only
+		   _generated_push(incident)[1].replace('\n', '\nMatched line: '), incident.get('path', ''), excerpt, marker)
 	)
 	# A JSON parser may refuse escaped bytes from a path as lone surrogates.
 	user = _as_utf8(user)
@@ -1913,7 +2046,7 @@ def call_llm(settings, incident):
 	}
 	headers = {'Content-Type': 'application/json'}
 	if settings.llm_api_key:
-		headers['Authorization'] = 'Bearer ' + settings.llm_api_key
+		headers['Authorization'] = 'Bearer ' + _http_header(settings.llm_api_key)
 	raw = _urlopen_bytes(url, json.dumps(payload).encode('utf-8'), headers, settings.llm_timeout)
 	try:
 		parsed = json.loads(raw.decode('utf-8', 'replace'))
@@ -1930,7 +2063,7 @@ def send_ntfy(url, title, body, priority, token, timeout):
 		'Content-Type': 'text/plain; charset=utf-8',
 	}
 	if token:
-		headers['Authorization'] = 'Bearer ' + _http_header(token, 2000)
+		headers['Authorization'] = 'Bearer ' + _http_header(token)
 	_urlopen_bytes(url, body.encode('utf-8'), headers, timeout)
 
 
@@ -1944,12 +2077,11 @@ def post_event(url, token, payload, timeout):
 
 	headers = {'Content-Type': 'application/json'}
 	if token:
-		headers['Authorization'] = 'Bearer ' + _http_header(token, 2000)
+		headers['Authorization'] = 'Bearer ' + _http_header(token)
 	request = urllib.request.Request(_strip_userinfo(url), data=json.dumps(payload).encode('utf-8'), headers=headers, method='POST')
 	try:
 		# A 2xx status is the answer; the body is not read, so a stalled one cannot turn it into a failure.
-		with _open_url(request, timeout):
-			pass
+		_within(timeout, lambda: _open_url(request, timeout).close())
 	except urllib.error.HTTPError as exc:
 		raise RuntimeError(_http_error_reason(exc, url))
 	except Exception as exc:
@@ -1961,10 +2093,10 @@ def post_event(url, token, payload, timeout):
 
 def _append_note(path, text):
 	rows = _as_utf8(text).splitlines() or ['']
-	with open(path, 'a', encoding='utf-8') as handle:
+	with open(path, 'a', encoding='utf-8', opener=_open_own) as handle:
 		handle.write('\n')
 		for row in rows:
-			handle.write('%s %s\n' % (SELF_MARKER, row))
+			handle.write('%s %s\n' % (SELF_MARKER, _visible(row)))
 
 
 def _format_analysis(result):
@@ -1980,47 +2112,40 @@ def _format_failure(exc):
 
 
 class IncidentDispatcher(object):
-	"""One worker. Notify-only jobs (priority 0) run ahead of LLM jobs (priority 1)."""
+	"""One worker, which sends every alert in the order the captures ended. The capture loop only queues them, so what a server does,
+	or fails to do, holds up the reading of the log only once ALERTS_WAITING_MAX of them wait."""
 
 	def __init__(self, settings, start_thread=True):
 		self.settings = settings
-		self.queue = queue.PriorityQueue(maxsize=ANALYSIS_QUEUE_MAX)
-		self.seq = 0
-		self._seq_lock = threading.Lock()
+		self.queue = queue.Queue(maxsize=ALERTS_WAITING_MAX)
 		self.thread = None
 		if start_thread:
 			self.thread = threading.Thread(target=self._run, name='firewatcher-notify', daemon=True)
 			self.thread.start()
 
 	def submit(self, incident):
-		with self._seq_lock:
-			self.seq += 1
-			seq = self.seq
-		# With events_url the receiver judges, so nothing waits on the model.
-		priority = 1 if self.settings.llm_enabled and not self.settings.events_url else 0
-		try:
-			self.queue.put_nowait((priority, seq, incident))
-		except queue.Full:
-			self._overflow(incident)
+		self.queue.put(incident)
 
 	def close(self):
+		"""Wait for the worker to send what is queued, no longer than one capture may take, as the unit's TimeoutStopSec= allows; a
+		line then says how many alerts were not sent."""
 		if self.thread is None:
 			return
-		with self._seq_lock:
-			self.seq += 1
-			seq = self.seq
-		try:
-			self.queue.put((2, seq, None), timeout=1)
-		except queue.Full:
-			pass
 		timeout = float(self.settings.llm_timeout) + float(self.settings.ntfy_timeout)
 		if self.settings.events_url:
 			timeout += float(self.settings.ntfy_timeout)  # a failed POST, then the ntfy push
-		self.thread.join(timeout)
+		until = time.monotonic() + timeout
+		with contextlib.suppress(queue.Full):
+			self.queue.put(None, timeout=timeout)
+		self.thread.join(max(0, until - time.monotonic()))
+		with self.queue.mutex:
+			left = sum(1 for incident in self.queue.queue if incident is not None) + self.thread.is_alive()  # the one in hand
+		if left:
+			_journal(syslog.LOG_ERR, 'stopping with %d alerts not sent' % left)
 
 	def _run(self):
 		while True:
-			_priority, _seq, incident = self.queue.get()
+			incident = self.queue.get()
 			try:
 				if incident is None:
 					return
@@ -2030,28 +2155,23 @@ class IncidentDispatcher(object):
 			finally:
 				self.queue.task_done()
 
-	def _overflow(self, incident):
-		if self.settings.events_url:
-			_journal(syslog.LOG_WARNING, 'queue full: posting the capture without waiting')
-			self._deliver_unjudged(incident, OVERFLOW_NOTIFY_TIMEOUT)
-			return
-		_journal(syslog.LOG_WARNING, 'analysis skipped, queue full')
-		title, line = _generated_push(incident)
-		self._deliver(incident, True, title, line, OVERFLOW_NOTIFY_TIMEOUT)
-
 	def _deliver_unjudged(self, incident, timeout):
 		"""events_url is set: the receiver judges. Only an always_notify capture counts as worth a push here."""
 		title, line = _generated_push(incident)
 		self._deliver(incident, bool(incident.get('alerts')), title, line, timeout)
 
 	def _process(self, incident):
+		behind = self.queue.qsize() >= ANALYSIS_QUEUE_MAX
+		timeout = min(self.settings.ntfy_timeout, OVERFLOW_NOTIFY_TIMEOUT) if behind else self.settings.ntfy_timeout
 		if self.settings.events_url:
-			self._deliver_unjudged(incident, self.settings.ntfy_timeout)
+			self._deliver_unjudged(incident, timeout)
 			return
 		should_push = True
 		title, body_source = _generated_push(incident)
 		# No path: the capture could not be written anywhere, so there is nothing for the model to read.
-		if self.settings.llm_enabled and incident.get('path'):
+		if self.settings.llm_enabled and behind:
+			_journal(syslog.LOG_WARNING, 'analysis skipped, %d captures are waiting' % self.queue.qsize())
+		elif self.settings.llm_enabled and incident.get('path'):
 			try:
 				result = call_llm(self.settings, incident)
 				_append_note(incident['path'], _format_analysis(result))
@@ -2061,7 +2181,8 @@ class IncidentDispatcher(object):
 				_journal(
 					syslog.LOG_INFO,
 					'analysis title=%s model_notify=%s%s summary=%s' % (result['title'], decision, ' always_notify=yes' if forced else '', _flatten(result['summary'])),
-					status='analysis title=%s model_notify=%s%s' % (result['title'][:80], decision, ' always_notify=yes' if forced else ''),
+					# printed without the title, which a pattern may match where firewatcher reads this line back; the capture holds it
+					status='analysis model_notify=%s%s' % (decision, ' always_notify=yes' if forced else ''),
 				)
 				should_push = result['notify'] or forced
 				if incident.get('alerts'):
@@ -2080,7 +2201,7 @@ class IncidentDispatcher(object):
 					pass
 				# Only the request and the note can raise, before the verdict, title or body change: they go out as generated.
 				_journal(syslog.LOG_ERR, 'LLM analysis failed: %s' % exc, status='LLM analysis failed')
-		self._deliver(incident, should_push, title, body_source, self.settings.ntfy_timeout)
+		self._deliver(incident, should_push, title, body_source, timeout)
 
 	def _deliver(self, incident, should_push, title, body_source, timeout):
 		"""The verdict is known: tell the events service, and push to ntfy unless that took it."""
@@ -2151,7 +2272,8 @@ def _add_to_ranges(ranges, seq):
 		ranges.append([seq, seq])
 
 class ContextBuffer(object):
-	"""The lines kept before a match: the last max_age seconds, in at most about max_bytes of memory.
+	"""The lines kept before a match: the last max_age seconds, in at most about max_bytes of memory, and at most
+	BUFFER_TEXT_RATIO times that written out.
 
 	New lines collect in a block; once a block holds BUFFER_BLOCK_BYTES of text it is compressed with
 	zlib, so a busy host keeps several times more context in the same memory. Over max_bytes, the oldest
@@ -2241,10 +2363,11 @@ class ContextBuffer(object):
 		# Lengths in characters: the block is decoded whole before it is split again.
 		lengths = array.array('L', map(len, strings))
 		owns = bytes(1 if own else 0 for _read_time, _line, own in lines)
-		text = zlib.compress(''.join(strings).encode('utf-8', 'replace'), 1)
+		whole = ''.join(strings).encode('utf-8', 'replace')
+		text = zlib.compress(whole, 1)
 		memory = (len(text) + times.itemsize * len(times) + lengths.itemsize * len(lengths) + len(owns)
 				  + BUFFER_BLOCK_OVERHEAD)
-		return times, lengths, text, memory, owns
+		return times, lengths, text, max(memory, len(whole) // BUFFER_TEXT_RATIO), owns
 
 	def _seal(self):
 		times, lengths, text, memory, owns = self._pack(self.lines)
@@ -2385,8 +2508,13 @@ class CaptureFile(object):
 				directory = os.path.dirname(path)
 				if directory:
 					os.makedirs(directory, exist_ok=True)
-				# A path written into the capture (where it moved from, where earlier lines are) keeps its own bytes.
-				handle = open(path, 'a', encoding='utf-8', errors='surrogateescape')
+				try:
+					# A path written into the capture (where it moved from, where earlier lines are) keeps its own bytes.
+					handle = open(path, 'x', encoding='utf-8', errors='surrogateescape', opener=_open_own)
+				except FileExistsError:
+					# another firewatcher that shares the folder took the name since _open_capture looked: the next one
+					self.remaining.insert(0, path[:-len('.log')] + '-1.log')
+					continue
 				if error is not None:
 					why = error if isinstance(error, str) else 'after a write error: %s' % error
 					handle.write(f"{SELF_MARKER} capture moved here from {failed} {why}\n")
@@ -2537,10 +2665,11 @@ def _open_capture(output_folder, fallback_folder, read_time, matched_pattern, he
 		name = f"{base}-{n}.log"
 	capture = CaptureFile([os.path.abspath(os.path.join(root, month, name)) for root in roots], CAPTURE_SYNC_INTERVAL, headroom=headroom)
 	if capture.saved:
-		# also record a journal of all logs captured in {folder}/journal.log, next to the month folders
-		journal_file_name = os.path.join(os.path.dirname(os.path.dirname(capture.path)), 'journal.log')
+		# also record a journal of all logs captured in {folder}/journal.log, next to the month folders; the output folder itself
+		# may be a link that the operator made
+		journal_file_name = os.path.join(os.path.realpath(os.path.dirname(os.path.dirname(capture.path))), 'journal.log')
 		try:
-			with open(journal_file_name, "a", encoding='utf-8', errors='surrogateescape') as journal_file:
+			with open(journal_file_name, "a", encoding='utf-8', errors='surrogateescape', opener=_open_own) as journal_file:
 				journal_file.write(f"{stamp.isoformat()} Captured logs for {matched_pattern} to {capture.path}\n")
 		except OSError as exc:
 			_journal(syslog.LOG_ERR, 'cannot write %s: %s' % (journal_file_name, exc))
@@ -2578,7 +2707,7 @@ def capture_messages(command_to_run, patterns, capture_time=300, output_folder=D
 	fallback_folder is where a capture continues when output_folder cannot be written (None: nowhere).
 	min_free_percent is the free-space floor a capture may not take a filesystem below (0: none).
 	The capture_time seconds before a match are kept compressed in at most buffer_max_mb of memory;
-	capture_line_count_max bounds the lines written after it.
+	capture_line_count_max bounds the lines written after it, a journal entry counting as one.
 	A capture with a matched line that also matches always_notify_patterns (load_patterns() output)
 	is pushed even when the LLM says not to notify. After a SIGHUP, reload_patterns() supplies new
 	(patterns, always_notify_patterns) at the next line; if it raises, the old ones stay.
@@ -2601,6 +2730,7 @@ def capture_messages(command_to_run, patterns, capture_time=300, output_folder=D
 	captured_line_counter = 0
 	processed_line_counter = 0
 	read_errors = 0
+	cut = False  # whether the line read last is a piece of a longer one, and not its end
 	incident = None
 	dispatcher = _start_dispatcher(notify_settings)
 	# Saved captures whose lines may still be in the window, oldest first: {'path', 'ranges', 'last_time'},
@@ -2613,6 +2743,11 @@ def capture_messages(command_to_run, patterns, capture_time=300, output_folder=D
 		# would read them again only as context, so an incident would lose its lead-up.
 		if capture is not None and capture.dirty:
 			capture.sync()
+		# The alert of the open capture goes with the position: until the capture ends it is in this process alone, and a restart
+		# does not match its line again. So a run that is killed, or a host that goes down with the incident, still tells it.
+		journal_position.alert = None if capture is None or dispatcher is None else dict(
+			incident, path=capture.path if capture.saved else None, alerts=list(incident['alerts'].values()),
+			first_lines=list(incident['first_lines'].values()))
 
 	if journal_position is not None:
 		journal_position.before_save = sync_open_capture
@@ -2631,6 +2766,8 @@ def capture_messages(command_to_run, patterns, capture_time=300, output_folder=D
 		capture_until = None
 		capture_ends_by = None
 		captured_line_counter = 0
+		if journal_position is not None and dispatcher is not None:
+			journal_position.changed = True  # the alert is handed over: the next save leaves it out
 
 	def read_deadline():
 		# When the read stops waiting for the log: the capture's end, its next sync, the position's next save.
@@ -2693,8 +2830,13 @@ def capture_messages(command_to_run, patterns, capture_time=300, output_folder=D
 					if line == '':
 						reached_eof = True
 						break
-					if not line.strip():
+					# A line of whitespace alone is passed over, but not the end of a longer line read in pieces.
+					if not cut and not line.strip():
 						continue
+					cut = not line.endswith('\n') and len(line) >= MAX_LINE_CHARS
+					if not cut and not line.endswith('\n'):
+						line += '\n'  # the last line of a file that ends in none: only a piece goes on without one
+					line = _visible(line)  # before anything uses it: matched, kept, written and sent, it is one text
 					read_time = time.time()
 					processed_line_counter += 1
 					if _reload_requested:
@@ -2715,10 +2857,18 @@ def capture_messages(command_to_run, patterns, capture_time=300, output_folder=D
 					# The journal says who wrote each entry, so its fields decide there, never the text: whether the line
 					# is firewatcher's own. A text source has only the text, which matcher.find judges.
 					own = False
+					# Whether it counts toward capture_line_count_max: a journal entry counts once, however many lines its message has.
+					counted = True
 					if journal_position is not None:
 						own = stream.own
+						counted = stream.cursor != journal_position.last_cursor
 						# Before matching, so a line that crashes firewatcher is not read again after the restart.
 						journal_position.saw(stream.cursor, stream.stored, read_time)
+						if journal_position.saved_alert is not None and dispatcher is not None:
+							# The alert the last run left is told with the first entry read, whose save takes it out of the file. A start
+							# that reads none (journalctl fails, at each restart) leaves it there, so it is not told every few seconds.
+							dispatcher.submit(journal_position.saved_alert)
+							journal_position.saved_alert = None
 						# Logged while firewatcher was stopped: its own time, so a match in that backlog has the
 						# capture_time before it as context, not the whole backlog read in the same instant.
 						if journal_position.stamp_time is not None and journal_position.stamp_time < read_time - BACKLOG_LAG:
@@ -2740,13 +2890,18 @@ def capture_messages(command_to_run, patterns, capture_time=300, output_folder=D
 						matched_pattern = matcher.find(line)
 					if matched_pattern is not None:
 						opened = capture is None
+						# what an alert and the model are given of the line, which the capture holds whole: as much as the body of a push takes
+						shown = line.strip()[:NTFY_BODY_MAX]
 						if opened:
 							# Before the capture exists, so an exception in between cannot hand over the previous incident.
 							incident = {
 								'pattern': matched_pattern,
-								'matched_line': line.strip(),
+								'matched_line': shown,
 								'hostname': _hostname(),
 								'alerts': {},  # always_notify pattern: (label, line), its first match in this capture
+								# (watch pattern, the user id journald recorded for the writer, None in text): its first line. By the
+								# user, as the line of one says nothing of another's.
+								'first_lines': {},
 							}
 							# Dump the buffer to file at output_folder/{Year-Month}/{pattern}_{Year-Month-DayTHour_Minute_Second}.log
 							capture = _open_capture(output_folder, fallback_folder, read_time, matched_pattern,
@@ -2758,8 +2913,8 @@ def capture_messages(command_to_run, patterns, capture_time=300, output_folder=D
 							# Write the matched pattern and the line that matched
 							capture.write(f"{bcolors.warning}Matched pattern: {bcolors.critical}{matched_pattern}{bcolors.ENDC}\n")
 							print(f"  Matched pattern: {matched_pattern}")
-							capture.write(f"{bcolors.warning}Matched line:    {line}{bcolors.ENDC}")
-							print(f"  Matched line:    {line.strip()}")
+							capture.write(f"{bcolors.warning}Matched line:    {line}{bcolors.ENDC}" + ('' if line.endswith('\n') else '\n'))
+							print(f"  Matched line:    {shown[:LINE_SHOWN_MAX]}")
 							capture.write(f"{bcolors.warning}Captured at:     {datetime.datetime.now().isoformat()}{bcolors.ENDC}\n")
 							print(f"  Captured at:     {datetime.datetime.now().isoformat()}")
 							capture.write(bcolors.warning + '-'*80 +bcolors.ENDC + '\n')
@@ -2796,7 +2951,7 @@ def capture_messages(command_to_run, patterns, capture_time=300, output_folder=D
 							mark = matcher.find if journal_position is None else matcher.first_match
 							for _buffered_time, seq, buffered_line, buffered_own in context.entries(since, skip):
 								if not buffered_own and mark(buffered_line) is not None:
-									capture.write(f'{bcolors.critical}-> {buffered_line.strip()}{bcolors.ENDC}\n')
+									capture.write(_marked(buffered_line))
 								else:
 									capture.write(buffered_line)
 								if capture.writing:
@@ -2808,20 +2963,29 @@ def capture_messages(command_to_run, patterns, capture_time=300, output_folder=D
 								incident['excerpt_marks'] = (match_end[0], header_end[1], match_end[1])
 						else:
 							# Append the line to the current log file
-							capture.write(f'{bcolors.critical}-> {line.strip()}{bcolors.ENDC}\n')
-							captured_line_counter += 1
+							capture.write(_marked(line))
+							captured_line_counter += counted
 							if capture.writing:
 								_add_to_ranges(written['ranges'], processed_line_counter)
 								written['last_time'] = read_time
+						writer = None if journal_position is None else stream.uid
+						for pattern, _label in matcher.matches(line):
+							# other users' lines get half of the places, so what they log leaves some for the kernel's (no user) and root's
+							if len(incident['first_lines']) < (FIRST_LINES_MAX if writer in (None, b'0') else FIRST_LINES_MAX // 2):
+								incident['first_lines'].setdefault((pattern, writer), shown)
 						if always_matcher is not None:
 							for pattern, label in always_matcher.matches(line):
-								incident['alerts'].setdefault(pattern, (label, line.strip()))
+								incident['alerts'].setdefault(pattern, (label, shown))
 						capture.commit()
-						if opened and journal_position is not None:
-							# Now that the capture holds the match, a crash repeats this capture after the restart rather than losing it.
-							journal_position.save(read_time)
-						# If a match is found, set to capture the next capture_time seconds
-						capture_until = read_time + capture_time
+						if journal_position is not None:
+							# The alert may hold more now than the last save, which a later line of one entry does not call for by itself.
+							journal_position.changed = True
+							if opened:
+								# Now that the capture holds the match, a crash repeats this capture after the restart rather than losing it.
+								journal_position.save(read_time)
+						# If a match is found, set to capture the next capture_time seconds; 1 where it is 0, so that the echo of the match,
+						# where it comes back in what is read, falls into this capture and opens none
+						capture_until = read_time + (capture_time or 1)
 						if capture_ends_by is not None:
 							capture_until = min(capture_until, capture_ends_by)
 						if captured_line_counter > capture_line_count_max:
@@ -2830,7 +2994,7 @@ def capture_messages(command_to_run, patterns, capture_time=300, output_folder=D
 					elif capture:
 						capture.write(line)
 						capture.commit()
-						captured_line_counter += 1
+						captured_line_counter += counted
 						if capture.writing:
 							_add_to_ranges(written['ranges'], processed_line_counter)
 							written['last_time'] = read_time
@@ -2891,11 +3055,28 @@ EXAMPLE_PATTERNS = {
 		'iotest: 1% high is too high compared to 1% low!\n'
 		'Hardware error\n'
 		'Hardware Error\n'
+		'critical medium error, dev\n'
+		'Unrecovered Read Error (sct\n'
+		': Disk failure on\n'
+		'EXT4-fs error (device\n'
+		'Remounting filesystem read-only\n'
+		'critical temperature reached\n'
+		'Call trace:\n'
+		'unreadable (pending) sectors\n'
+		'FAILED SMART self-check\n'
 	),
+	# What stands between nvme and the word holds no second nvme of that form, so each part of a line is looked at once and the
+	# time is in proportion to the line's length.
 	'nvme_failure.regex': (
-		'(?i)(?:^|[\\s:])nvme(?:\\d+n\\d+)?\\W.*(timeout|abort|restart|reset|unable|cannot|invalid|'
-		'froze|fail|down|above|cancel|dead|large|bogus|could not|deprecate)\n'
+		'(?i)(?:^|[\\s:])nvme(?:\\d+n\\d+)?\\W(?:(?![\\s:]nvme(?:\\d+n\\d+)?\\W).)*(timeout|abort|restart|reset|unable|cannot|'
+		'invalid|froze|fail|down|above|cancel|dead|large|bogus|could not|deprecate)\n'
 	),
+}
+# A pattern that an install up to 1.82 wrote -> the one read in its place, which matches the same lines. An install writes over no
+# pattern file, so a host keeps the file it has; any other text in it is read as it is written.
+_SUPERSEDED_PATTERNS = {
+	('(?i)(?:^|[\\s:])nvme(?:\\d+n\\d+)?\\W.*(timeout|abort|restart|reset|unable|cannot|invalid|'
+	 'froze|fail|down|above|cancel|dead|large|bogus|could not|deprecate)'): EXAMPLE_PATTERNS['nvme_failure.regex'].strip(),
 }
 
 
@@ -3218,10 +3399,12 @@ def _seed_example_patterns(pattern_paths):
 			continue
 		for name, content in EXAMPLE_PATTERNS.items():
 			dest = os.path.join(path, name)
-			if not os.path.exists(dest):
-				with open(dest, 'w', encoding='utf-8') as fh:
+			try:
+				with open(dest, 'x', encoding='utf-8') as fh:
 					fh.write(content)
-				print(f"Wrote example pattern {dest}")
+			except FileExistsError:
+				continue
+			print(f"Wrote example pattern {dest}")
 
 
 
@@ -3270,6 +3453,24 @@ def _command_problem(command):
 	if not os.path.isfile(started):
 		return (f"the unit would run {started}, which is not a file (start the install from the file the service is to "
 				f"run: firewatcher --install-service, or python3 FILE --install-service)")
+	return None
+
+
+def _place_others_can_change(command):
+	"""The first of the files command names, what they lead to and the folders above them that an account other than root (or the one
+	this runs as) owns or may write to, else None: whoever can change it decides what the service runs as root."""
+	for word in command:
+		for path in (word, os.path.realpath(word)):
+			while path:
+				try:
+					st, itself = os.stat(path), os.lstat(path)
+				except OSError:
+					break
+				# a folder with the sticky bit (/tmp) lets nobody change what is another's in it; a link is its owner's, whatever it leads to
+				open_to = st.st_mode & 0o002 or (st.st_mode & 0o020 and st.st_gid != 0)
+				if {st.st_uid, itself.st_uid} - {0, os.geteuid()} or (open_to and not st.st_mode & stat.S_ISVTX):
+					return path
+				path = os.path.dirname(path) if path != os.path.dirname(path) else None
 	return None
 
 
@@ -3329,11 +3530,14 @@ def install_service(args, systemd_available=None, unit_dir=None, systemctl=None,
 		if stops(problem + ', so it is not installed', 'Warning: ' + problem + ' until the files are there'):
 			return 2
 	try:
-		os.makedirs(resolved.output_folder, exist_ok=True)
+		os.makedirs(resolved.output_folder, mode=0o750, exist_ok=True)  # as the service makes it: not for other users
 	except OSError as exc:
 		# a capture makes it too, and goes on in the fallback folder where it cannot: no reason to stop the install
 		print(f"Warning: cannot make the output folder {resolved.output_folder}: {exc.strerror or exc}; each capture tries "
 			  f"again", file=sys.stderr)
+	warning = _open_folder_warning(resolved.output_folder)
+	if warning:
+		print(warning, file=sys.stderr)
 	# Each file is written whole (a new config by an exclusive create, the others by a rename) and is valid by itself (the
 	# config was read back, the unit's command line holds no setting), and the same command, run again, writes the same two
 	# files and runs the same steps: so a step that fails leaves what is written, and its line says what is there and what to
@@ -3389,6 +3593,11 @@ def install_service(args, systemd_available=None, unit_dir=None, systemctl=None,
 		return 1
 	if wrote:
 		print(f"Wrote {unit_path}")
+	# this file too: the program may only import it (an editable install of a checkout)
+	place = _place_others_can_change(command + [os.path.abspath(__file__)])
+	if place:
+		print(f"Warning: the service runs {' '.join(command)} as root at every start, and accounts other than root can change {place}: "
+			  f"install firewatcher where only root can write (README, \"systemd service\")", file=sys.stderr)
 	written = f"{config_path} and {unit_path} are written"
 
 	def step(*cmd):
@@ -3520,7 +3729,7 @@ def build_parser():
 	parser.add_argument('--log-file', type=str, help='Path to the log file to monitor. Default: the journal (journalctl) when journald runs, else /var/log/syslog, else /var/log/messages.')
 	# Never implemented; still accepted so existing units that pass it keep starting.
 	parser.add_argument('--workers', type=int, default=1, help=argparse.SUPPRESS)
-	parser.add_argument('-t','--capture-time', type=int, default=None, help='Time in seconds to capture logs after a match. Default: 300 seconds.')
+	parser.add_argument('-t','--capture-time', type=int, default=None, help='Time in seconds to capture logs after a match (0 counts as 1). Default: 300 seconds.')
 	parser.add_argument('--capture-time-max', type=int, default=None, help='Longest one capture may run, in seconds, however often its pattern repeats. A later match starts a new capture. 0 disables. Default: %d.' % DEFAULT_CAPTURE_TIME_MAX)
 	parser.add_argument('-o','--output-folder', type=str, default=None, help='Output folder for matched logs. Default: /var/log/captured_messages/')
 	parser.add_argument('--fallback-folder', type=str, default=None, help='Where a capture continues when the output folder cannot be written, such as a dead NFS mount. An empty string disables it. Default: %s' % DEFAULT_FALLBACK_FOLDER)
@@ -3531,7 +3740,7 @@ def build_parser():
 					  'Lines arrive faster than real time, so -t and --capture-time-max do not bound a capture: it runs to --capture_line_count_max lines or the end of the input.')
 	filt.add_argument('--no-filter_only', '--no-filter-only', dest='filter_only', action='store_false', help='Follow new log lines. Overrides filter_only from the config file.')
 	parser.add_argument('--compress-after-months', type=int, default=None, help='Compress logs after this many months. Default: 3 months.')
-	parser.add_argument('--capture_line_count_max', '--capture-line-count-max', type=int, default=None, help='Maximum number of lines to capture after a match in a single log file. Default: 10000 lines. The lines before the match are bounded by --capture-time and --buffer-max-mb.')
+	parser.add_argument('--capture_line_count_max', '--capture-line-count-max', type=int, default=None, help='Maximum number of lines to capture after a match in a single log file. Default: 10000 lines; a journal entry counts as one, however many lines its message has. The lines before the match are bounded by --capture-time and --buffer-max-mb.')
 	parser.add_argument('--buffer-max-mb', type=int, default=None, help='Memory, in MiB, for the lines kept before a match, compressed. The oldest lines are dropped past it. Default: %d.' % DEFAULT_BUFFER_MAX_MB)
 	parser.add_argument('--min-free-percent', type=_percent_arg, default=None, help='Free-space floor, in percent (0 to 50), for the filesystems captures are written to. Near it, old months of captures may be deleted (see the README), then the capture moves to the fallback folder or stops. 0 disables. Default: %g.' % DEFAULT_MIN_FREE_PERCENT)
 	parser.add_argument('--purge-interval', type=int, default=None, metavar='SEC', help='Least seconds between two deletions of old months in one folder to keep the free-space floor, so a disk that something else keeps filling drains the history slowly. 0: no wait. Default: %d.' % DEFAULT_PURGE_INTERVAL)
@@ -3552,7 +3761,7 @@ def build_parser():
 	llm.add_argument('--no-llm', dest='llm', action='store_false', help='Disable LLM analysis, overriding the config file.')
 	parser.add_argument('--llm-base-url', default=None, help='OpenAI-compatible API root, for example https://api.openai.com/v1 or http://127.0.0.1:11434/v1.')
 	parser.add_argument('--llm-model', default=None, help='Model name sent to the LLM API.')
-	parser.add_argument('--llm-timeout', type=int, default=None, help='LLM HTTP timeout in seconds. Default: 60.')
+	parser.add_argument('--llm-timeout', type=int, default=None, help='Seconds the whole LLM request may take. Default: 60.')
 	parser.add_argument('--llm-max-bytes', type=int, default=None, help='Maximum capture bytes sent to the LLM. Default: 48000.')
 	parser.add_argument('--llm-notes', default=None, metavar='TEXT', help="Short note sent to the LLM with each capture, for example what is normal on this host. Default: none; '' clears a note set in the config. A one-word note starting with '-' needs the --llm-notes=TEXT form.")
 	notify = parser.add_mutually_exclusive_group()
@@ -3560,19 +3769,31 @@ def build_parser():
 	notify.add_argument('--no-notify', dest='notify', action='store_false', help='Disable notifications, overriding the config file.')
 	parser.add_argument('--ntfy-url', default=None, help='ntfy topic URL, for example https://ntfy.sh/mytopic.')
 	parser.add_argument('--ntfy-priority', type=int, default=None, help='ntfy priority 1-5. Default: 4.')
-	parser.add_argument('--ntfy-timeout', type=int, default=None, help='ntfy HTTP timeout in seconds for the worker. Default: 10. Queue overflow uses 5 seconds.')
+	parser.add_argument('--ntfy-timeout', type=int, default=None, help='Seconds a whole push may take. Default: 10; at most 5 while four or more captures wait to be sent.')
 	parser.add_argument('--always-notify', action='append', default=None, metavar='PATH', help='Pattern file or directory (repeatable). A capture with a matched line that also matches one of these is pushed even when the LLM says not to notify.')
 	parser.add_argument('-V','--version', action='version', version=f'%(prog)s {version}')
 	parser.set_defaults(filter_only=None, llm=None, notify=None)
 	return parser
 
 
+def _user_ids(uid, uid_map):
+	"""The ids under which journald records what the user uid of this process writes: uid, and in a user namespace of its own (a
+	rootless container) the one it has outside, which a journald outside records. uid_map: /proc/self/uid_map, whose lines are the
+	first id inside, the first outside and how many."""
+	ids = {uid}
+	for line in uid_map.splitlines():
+		inside, outside, count = map(int, line.split())
+		if inside <= uid < inside + count:
+			ids.add(outside + uid - inside)
+	return [b'%d' % known for known in ids]
+
+
 class _OwnEntries(object):
 	"""Whether a journal entry is firewatcher's own, by its fields (names and values as bytes), never by its text.
 	journald sets the fields that start with _ itself; a writer names itself in SYSLOG_IDENTIFIER, which journald does not
-	check (R1 is that name, kept on purpose, as any local user could already hide their own lines so). Own when:
-	(R1) that name is firewatcher's: what this process and its children print on the stream it opened under that name
-	(_tag_own_output), an earlier run, another firewatcher;
+	check, so a name counts only with a field that journald sets. Own when:
+	(R1) that name is firewatcher's, and the entry is root's or of the user this process runs as (_UID, _user_ids): what this process
+	and its children print on the stream it opened under that name (_tag_own_output), an earlier run, another firewatcher;
 	(R2) only where this process's output reaches the journal under another name (untagged: its own stream could not be
 	opened, _output_untagged): _BOOT_ID, _PID and _COMM are this process's, whatever the name (the unit's, the
 	interpreter's), and the entry was received by journald since this process started: the boot id because PIDs repeat
@@ -3582,7 +3803,7 @@ class _OwnEntries(object):
 	boot id says). Where the output is tagged, or does not reach the journal as this process's, R2 is off: a process with
 	this process's PID number (a host's, seen from a PID namespace, where journald records the host's numbers) is then
 	another program from its first entry;
-	(R3) the name is the one this process was started under and _EXE
+	(R3) the name is the one this process was started under, the user is one of R1's and _EXE
 	is its executable, or saved_exe, the one the position file records for the run that saved it (an interpreter upgraded
 	in between): an earlier run of a copy that systemd started under another name, where a program by that name has
 	another executable (a script run by the same interpreter has the same _EXE: docs/limitations.md). A field that is
@@ -3590,15 +3811,16 @@ class _OwnEntries(object):
 
 	NAMES = frozenset(name.encode('ascii') for name in _FIREWATCHER_IDENTS)
 
-	def __init__(self, pid, boot, comm, exe, started_as, started, saved_exe=None, untagged=True):
+	def __init__(self, pid, boot, comm, exe, started_as, started, saved_exe=None, untagged=True, uids=()):
 		self.pid, self.boot, self.comm, self.exe, self.started_as, self.started = pid, boot, comm, exe, started_as, started
 		self.untagged = untagged
+		self.uids = frozenset((b'0', None)).union(uids)  # None: an entry without the field (imported, or an old journal's)
 		self.exes = frozenset(known for known in (exe, saved_exe) if known)
 
 	@classmethod
 	def of_this_process(cls, saved_exe=None):
 		"""This process's facts, read once and as journald reads them: the boot id without its dashes, /proc/self/comm,
-		and the link /proc/self/exe without the ' (deleted)' that a replaced executable shows; whether its output reaches
+		the link /proc/self/exe without the ' (deleted)' that a replaced executable shows, and its user ids; whether its output reaches
 		the journal under another name than firewatcher's (_output_untagged); and saved_exe as given."""
 		def read(path):
 			try:
@@ -3608,18 +3830,20 @@ class _OwnEntries(object):
 				return b''
 		boot = read('/proc/sys/kernel/random/boot_id').rstrip(b'\n').replace(b'-', b'')
 		return cls(str(os.getpid()).encode('ascii'), boot or None, read('/proc/self/comm').rstrip(b'\n') or None,
-				   _own_exe(), os.fsencode(_STARTED_AS) or None, _STARTED_MONOTONIC, saved_exe, _output_untagged)
+				   _own_exe(), os.fsencode(_STARTED_AS) or None, _STARTED_MONOTONIC, saved_exe, _output_untagged,
+				   _user_ids(os.getuid(), read('/proc/self/uid_map')))
 
 	def __call__(self, fields):
 		name = fields.get(b'SYSLOG_IDENTIFIER')
-		if name in self.NAMES:
+		if name in self.NAMES and fields.get(b'_UID') in self.uids:
 			return True
 		stamp = fields.get(b'__MONOTONIC_TIMESTAMP')
 		if self.untagged and self.boot and self.comm and fields.get(b'_BOOT_ID') == self.boot and \
 				fields.get(b'_PID') == self.pid and fields.get(b'_COMM') == self.comm and \
 				stamp is not None and stamp.isdigit() and int(stamp) >= self.started:
 			return True
-		return bool(self.started_as) and name == self.started_as and fields.get(b'_EXE') in self.exes
+		return bool(self.started_as) and name == self.started_as and fields.get(b'_EXE') in self.exes and \
+			fields.get(b'_UID') in self.uids
 
 
 class _ExportReader(object):
@@ -3630,7 +3854,7 @@ class _ExportReader(object):
 	over. skip_cursor: the first entry is dropped when it is the entry at that cursor (already read before a restart)."""
 
 	FIELDS = frozenset((b'__CURSOR', b'__REALTIME_TIMESTAMP', b'__MONOTONIC_TIMESTAMP', b'_SOURCE_REALTIME_TIMESTAMP', b'MESSAGE',
-						b'SYSLOG_IDENTIFIER', b'_COMM', b'_PID', b'SYSLOG_PID', b'_HOSTNAME', b'_BOOT_ID', b'_EXE'))
+						b'SYSLOG_IDENTIFIER', b'_COMM', b'_PID', b'SYSLOG_PID', b'_HOSTNAME', b'_BOOT_ID', b'_EXE', b'_UID'))
 
 	def __init__(self, stream, skip_cursor=None, own=None):
 		self.stream = stream
@@ -3639,6 +3863,7 @@ class _ExportReader(object):
 		self.cursor = None
 		self.stored = None
 		self.own = False
+		self.uid = None  # the user id journald recorded for the writer of that entry
 		self.lines = deque()
 		self.fields = {}
 		self.shown = (None, '')
@@ -3680,6 +3905,7 @@ class _ExportReader(object):
 				cursor = cursor.decode('ascii', 'replace')
 				if skip is not None and cursor == skip:
 					continue
+				self.uid = fields.get(b'_UID')
 				return cursor, int(stored) // 1000000, self.format(fields), self.judge is not None and self.judge(fields)
 			name, equals, value = line[:-1].partition(b'=')
 			if equals:
@@ -3710,7 +3936,8 @@ class _ExportReader(object):
 			self.fields[name] = b''.join(kept)
 
 	def format(self, fields):
-		"""The lines journalctl -o short-iso prints for an entry: none without a MESSAGE."""
+		"""The lines journalctl -o short-iso prints for an entry: none without a MESSAGE. A later line of whitespace alone is left
+		out, as the capture loop passes over a blank line, and what follows the first MESSAGE_LINES_MAX lines is one line."""
 		message = fields.get(b'MESSAGE')
 		if message is None:
 			return []
@@ -3728,11 +3955,13 @@ class _ExportReader(object):
 		pid = fields.get(b'_PID') or fields.get(b'SYSLOG_PID')
 		if pid:
 			prefix += '[' + pid.decode('utf-8', 'replace') + ']'
-		prefix += ': '
+		prefix = _flatten(prefix) + ': '  # one line, whatever the writer's name holds
 		# Later lines of a message are indented by the width of the prefix, as journalctl does.
-		parts = message.decode('utf-8', 'replace').split('\n')
-		indent = '\n' + ' ' * len(prefix)
-		return [line + '\n' for line in (prefix + indent.join(parts)).split('\n')]
+		first, *later = message.decode('utf-8', 'replace').split('\n', MESSAGE_LINES_MAX)
+		if len(later) == MESSAGE_LINES_MAX:
+			later[-1] = _flatten(later[-1])
+		indent = ' ' * min(len(prefix), MESSAGE_INDENT_MAX)
+		return [prefix + first + '\n'] + [indent + part + '\n' for part in later if part.strip()]
 
 	def stamp(self, second):
 		"""The second in local time, with its offset written +HH:MM; None for a second the platform cannot show."""
@@ -3842,7 +4071,7 @@ def _journal_before(journalctl, cursor, since, now, own=None):
 		while entry is not None and entry[1] >= since:
 			newest = min(newest, entry[1])
 			for line in reversed(entry[2]):
-				yield newest, line, entry[3]
+				yield newest, _visible(line), entry[3]
 			entry = reader.entry()
 	finally:
 		proc.kill()
@@ -3878,6 +4107,7 @@ class _JournalSource(object):
 	cursor = property(lambda self: self.reader.cursor)
 	stored = property(lambda self: self.reader.stored)
 	own = property(lambda self: self.reader.own)
+	uid = property(lambda self: self.reader.uid)
 
 	def __enter__(self):
 		return self
@@ -3985,6 +4215,9 @@ class JournalPosition(object):
 	The file also holds the executable of the run that saved it (exe, the path's bytes as UTF-8 with surrogateescape;
 	null where it was not known), so the next start tells that run's lines as its own after the interpreter's path
 	changed (_OwnEntries, R3). A file without it (1.77 and earlier) gives none, and 1.77 reads past it.
+
+	While a capture is open it holds its alert too (what the notifier is handed: the pattern, the lines, the capture's path), which
+	the next start hands over when this run ended without doing so. At worst it is told twice.
 	"""
 
 	def __init__(self, path, resume_max=DEFAULT_RESUME_MAX, context_time=0, tail_lines='20', now=None):
@@ -4011,6 +4244,10 @@ class JournalPosition(object):
 		# to this process's)
 		self.saved_exe = None
 		self.exe = None
+		# The alert of the capture that was open when the file was saved, which this start hands over, and the one of the capture
+		# open now, which capture_messages sets before each save; None without one.
+		self.saved_alert = None
+		self.alert = None
 		try:
 			with open(path, 'r', encoding='utf-8') as f:
 				record = json.load(f)
@@ -4021,6 +4258,9 @@ class JournalPosition(object):
 					self.saved_exe = exe.encode('utf-8', 'surrogateescape')
 				except UnicodeEncodeError:
 					pass
+			alert = record.get('alert') if isinstance(record, dict) else None
+			if isinstance(alert, dict) and all(isinstance(alert.get(key), list) for key in ('alerts', 'first_lines')):
+				self.saved_alert = dict(alert, alerts=dict(enumerate(alert['alerts'])), first_lines=dict(enumerate(alert['first_lines'])))
 			saved_time = int(record['time'])
 			shown = datetime.datetime.fromtimestamp(saved_time).isoformat()
 		except FileNotFoundError:
@@ -4082,6 +4322,8 @@ class JournalPosition(object):
 		import tempfile
 		record = {'cursor': self.last_cursor, 'time': self.stamp_time,
 				  'exe': None if self.exe is None else self.exe.decode('utf-8', 'surrogateescape')}
+		if self.alert is not None:
+			record['alert'] = self.alert
 		folder = os.path.dirname(self.path) or '.'
 		unfinished = None
 		try:
@@ -4092,8 +4334,8 @@ class JournalPosition(object):
 				f.write(json.dumps(record) + '\n')
 				# Every save is synced: XFS does not flush a file's data when it is renamed over
 				# another, so after a hard reset an unsynced position could come back empty and the restart would
-				# lose the lead-up to the crash. About 100 bytes per fsync, at most once per POSITION_SAVE_INTERVAL, plus
-				# the save that comes with a capture opening.
+				# lose the lead-up to the crash. About 100 bytes per fsync, and the lines of the open capture's alert, at most
+				# once per POSITION_SAVE_INTERVAL, plus the save that comes with a capture opening.
 				# The directory is not synced: a rename that is lost leaves the previous position, which resume handles.
 				f.flush()
 				_fsync_fd(f.fileno())
@@ -4290,6 +4532,9 @@ def main(argv=None):
 		parser.error('pattern file or directory required (for example /etc/firewatcher/patterns.d)')
 	for row in userinfo_warnings(resolved):
 		print(row, file=sys.stderr)
+	if resolved.config_open and not args.install_service:  # an install takes that access off itself
+		print(f"Warning: every local user can read {resolved.config_path}, which holds a secret (the ntfy URL, a token or the API "
+			  f"key): chmod o-r {shlex.quote(resolved.config_path)}", file=sys.stderr)
 	if args.print_unit:
 		# The text --install-service would write, as the UTF-8 bytes it would write whatever the locale: a unit piped
 		# into a file is read as UTF-8, and stdout may not be.
@@ -4316,12 +4561,17 @@ def main(argv=None):
 	previous_sighup = None
 	if not _isatty(sys.stdin):
 		previous_sighup = signal.signal(signal.SIGHUP, _request_reload)
+	# A capture holds lines of the journal, which is for root and its groups: nothing a watch makes (captures, their folders,
+	# journal.log, archives) is for other users, whatever the umask. A group gets what the umask gives it.
+	kept_umask = os.umask(0o077)
+	os.umask(kept_umask | 0o007)
 	try:
 		# A stop from the first line printed on is acted on at the next wait for the log.
 		with _stops_wake_reads():
 			print(f"Starting firewatcher v{version}")
 			return _watch(resolved)
 	finally:
+		os.umask(kept_umask)
 		if previous_sighup is not None:
 			signal.signal(signal.SIGHUP, previous_sighup)
 
@@ -4360,7 +4610,7 @@ def _watch(resolved):
 				journal_position = JournalPosition(resolved.position_file, resolved.resume_max, resolved.capture_time, resolved.tail_lines)
 			else:
 				print(f"This journalctl cannot resume from a saved position (that needs -o export and --since=@); reading the last {resolved.tail_lines} lines.")
-	print(f"Monitoring {command_to_run} for patterns: {patterns}")
+	print(f"Monitoring {command_to_run} for patterns: {_pattern_counts(patterns)}")
 	print(f"Capturing logs for {resolved.capture_time} seconds, {resolved.capture_time_max or 'no'} seconds at most.")
 	print(f"Output folder: {resolved.output_folder}")
 	if resolved.fallback_folder:
@@ -4379,7 +4629,7 @@ def _watch(resolved):
 	if resolved.events_url:
 		print(f"Sending captures to {_url_origin(resolved.events_url)}.")
 	if always_notify_patterns:
-		print(f"Always notify for patterns: {always_notify_patterns}")
+		print(f"Always notify for patterns: {_pattern_counts(always_notify_patterns)}")
 	try:
 		capture_messages(
 			command_to_run, patterns,

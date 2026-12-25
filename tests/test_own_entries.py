@@ -43,7 +43,7 @@ def judge(saved_exe=None, untagged=True, **facts):
     values = dict((name, value.encode('utf-8', 'surrogateescape') if isinstance(value, str) else value)
                   for name, value in values.items())
     return fw._OwnEntries(*(values[name] for name in ('pid', 'boot', 'comm', 'exe', 'started_as')), started=STARTED,
-                          saved_exe=saved_exe, untagged=untagged)
+                          saved_exe=saved_exe, untagged=untagged, uids=[b'1234'])
 
 
 def fields(**values):
@@ -57,6 +57,11 @@ def fields(**values):
     (dict(SYSLOG_IDENTIFIER='firewatcher', _PID='9', _BOOT_ID='d' * 32, _COMM='tar', _EXE='/usr/bin/tar'), True),
     (dict(SYSLOG_IDENTIFIER='firewatcher.py', _PID='9'), True),
     (dict(SYSLOG_IDENTIFIER='firewatcher'), True),
+    # root's and this process's own user's (1234 below), no other's
+    (dict(SYSLOG_IDENTIFIER='firewatcher', _PID='9', _UID='0'), True),
+    (dict(SYSLOG_IDENTIFIER='firewatcher', _PID='9', _UID='1234'), True),
+    (dict(SYSLOG_IDENTIFIER='firewatcher', _PID='9', _UID='1000'), False),
+    (dict(SYSLOG_IDENTIFIER='firewatcher', _PID='9', _UID=''), False),
     # R2 (the judge is made untagged here, as after a stream that could not be opened): this process, under any name,
     # received by journald since it started (at its start, or after)
     (dict(SYSLOG_IDENTIFIER='python3', _PID='4242', _BOOT_ID='c' * 32, _COMM='python3', _EXE='/usr/bin/python3.11',
@@ -83,6 +88,10 @@ def fields(**values):
           __MONOTONIC_TIMESTAMP=AFTER), False),
     # R3: an earlier run of the copy, under the name it was started as, with its executable
     (dict(SYSLOG_IDENTIFIER='firewatch', _PID='77', _BOOT_ID='d' * 32, _COMM='python3', _EXE='/usr/bin/python3.11'), True),
+    # and by the users of R1, no other
+    (dict(SYSLOG_IDENTIFIER='firewatch', _PID='77', _UID='0', _EXE='/usr/bin/python3.11'), True),
+    (dict(SYSLOG_IDENTIFIER='firewatch', _PID='77', _UID='1234', _EXE='/usr/bin/python3.11'), True),
+    (dict(SYSLOG_IDENTIFIER='firewatch', _PID='77', _UID='1000', _EXE='/usr/bin/python3.11'), False),
     # a program of that name: another executable, or none recorded (it ended before journald looked)
     (dict(SYSLOG_IDENTIFIER='firewatch', _PID='77', _BOOT_ID='c' * 32, _COMM='firewatch', _EXE='/usr/sbin/firewatch'), False),
     (dict(SYSLOG_IDENTIFIER='firewatch', _PID='77', _COMM='firewatch'), False),
@@ -150,6 +159,11 @@ def test_this_process_is_read_as_journald_reads_it(monkeypatch):
         assert this.boot == handle.read().strip().replace(b'-', b'') and len(this.boot) == 32
     assert this.exe == os.readlink(b'/proc/self/exe')
     assert this.started_as == os.fsencode(os.path.basename(sys.argv[0]))
+    assert this.uids >= {b'0', None, b'%d' % os.getuid()}
+    # by its own map, which says the same id on both sides where the tests run in no user namespace
+    monkeypatch.setattr(fw, '_user_ids', lambda uid, uid_map: [b'%d' % uid, uid_map])
+    with open('/proc/self/uid_map', 'rb') as handle:
+        assert fw._OwnEntries.of_this_process().uids == {b'0', None, b'%d' % os.getuid(), handle.read()}
     # whether its output is untagged, as _tag_own_output() left it, read when the judge is made
     assert this.untagged is True
     monkeypatch.setattr(fw, '_output_untagged', False)
@@ -164,6 +178,18 @@ def test_this_process_is_read_as_journald_reads_it(monkeypatch):
     real = os.readlink
     monkeypatch.setattr(fw.os, 'readlink', lambda path: b'/usr/bin/python3.11 (deleted)' if path == b'/proc/self/exe' else real(path))
     assert fw._OwnEntries.of_this_process().exe == b'/usr/bin/python3.11'
+
+
+@pytest.mark.parametrize('uid, uid_map, ids', [
+    (990, b'         0          0 4294967295\n', {b'990'}),
+    # a container's own user namespace: root there is user 1000 outside, and its other users are from 100000 on
+    (0, b'0 1000 1\n1 100000 65536\n', {b'0', b'1000'}),
+    (33, b'0 1000 1\n1 100000 65536\n', {b'33', b'100032'}),
+    (70000, b'0 1000 1\n1 100000 65536\n', {b'70000'}),
+    (0, b'', {b'0'}),
+], ids=['no namespace', 'root in one', 'a user in one', 'a user without a place in it', 'no /proc'])
+def test_a_process_is_known_by_its_user_id_on_both_sides_of_a_user_namespace(uid, uid_map, ids):
+    assert set(fw._user_ids(uid, uid_map)) == ids
 
 
 def test_without_proc_only_the_names_count(monkeypatch):

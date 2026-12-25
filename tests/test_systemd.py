@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 
 import firewatcher as fw
-from conftest import (P, Q, ROOT, exec_start_words, file_size_limit, install_over, parse_cli, ok_systemctl, service_settings,
+from conftest import (P, Q, REAL_PLACE_OTHERS_CAN_CHANGE, ROOT, exec_start_words, file_size_limit, install_over, parse_cli, ok_systemctl, service_settings,
                       systemctl_recorder)
 
 def no_warning(capsys):
@@ -464,6 +464,61 @@ def test_uninstall_service_without_systemd_warns(capsys):
     rc = fw.uninstall_service(parsed, systemd_available=False)
     assert rc == 1
     assert 'systemd is not available' in capsys.readouterr().err
+
+
+def test_an_install_names_a_place_that_others_than_root_can_change_and_goes_on(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(fw, '_place_others_can_change', REAL_PLACE_OTHERS_CAN_CHANGE)
+    home = tmp_path / 'home'
+    (home / 'bin').mkdir(parents=True)
+    program, link = home / 'bin' / 'firewatcher', tmp_path / 'firewatcher'
+    program.write_text('#!/bin/sh\n')
+    link.symlink_to(program)
+    for path, mode in ((tmp_path, 0o755), (home, 0o755), (home / 'bin', 0o755), (program, 0o755)):
+        os.chmod(str(path), mode)
+    module, checkout = tmp_path / 'firewatcher.py', tmp_path / 'checkout'
+    monkeypatch.setattr(fw, '__file__', str(module))
+
+    def said(*command):
+        args = parse_cli(['--install-service', '-o', str(tmp_path / 'out'), P])
+        assert fw.install_service(args, systemd_available=True, unit_dir=str(tmp_path / 'units'), systemctl=ok_systemctl,
+                                  command=[str(word) for word in command]) == 0
+        return capsys.readouterr().err
+
+    assert said(link) == said('/bin/sh', program) == ''
+    # a folder above the file, the file a link leads to, a file that all may write
+    os.chmod(str(home), 0o777)
+    for command in ((program,), (link,), ('/bin/sh', program)):
+        assert said(*command) == ('Warning: the service runs %s as root at every start, and accounts other than root can change %s: '
+                                  'install firewatcher where only root can write (README, "systemd service")\n'
+                                  % (' '.join(str(word) for word in command), home))
+    os.chmod(str(home), 0o1777)
+    assert said(program) == ''
+    # the folder of a link, whatever it leads to, and the file a program only imports
+    checkout.mkdir()
+    (checkout / 'python3').symlink_to('/bin/sh')
+    os.chmod(str(checkout), 0o777)
+    assert 'can change %s:' % checkout in said(checkout / 'python3', program)
+    monkeypatch.setattr(fw, '__file__', str(checkout / 'firewatcher.py'))
+    (checkout / 'firewatcher.py').write_text('')
+    os.chmod(str(checkout / 'firewatcher.py'), 0o644)  # under umask 0002 its group could write to it, and it would be the place named
+    assert 'can change %s:' % checkout in said(program)
+    monkeypatch.setattr(fw, '__file__', str(module))
+    os.chmod(str(program), 0o757)
+    assert 'can change %s:' % program in said(program)
+    if os.geteuid() == 0:
+        os.chmod(str(program), 0o755)
+        os.chown(str(home / 'bin'), 4321, -1)
+        assert 'can change %s:' % (home / 'bin') in said(program)
+        # a group that may write, root's aside
+        os.chown(str(home / 'bin'), 0, 4321)
+        assert said(program) == ''
+        os.chmod(str(home / 'bin'), 0o775)
+        assert 'can change %s:' % (home / 'bin') in said(program)
+        os.chown(str(home / 'bin'), 0, 0)
+        assert said(program) == said(link) == ''
+        # a link that another user can put another in the place of
+        os.chown(str(link), 4321, -1, follow_symlinks=False)
+        assert 'can change %s:' % link in said(link)
 
 
 def test_install_service_writes_unit_and_seeds_examples(tmp_path):
@@ -1594,7 +1649,7 @@ def test_every_setting_flag_reaches_the_service_through_the_config(tmp_path, bef
     assert rc == 0
     assert exec_start_words(unit) == ['/bin/sh', '--config', str(conf)]
     def settings(resolved):  # whether the patterns came from the file is bookkeeping, not a setting
-        return dict((key, value) for key, value in vars(resolved).items() if key not in ('raw', 'config_has_patterns'))
+        return dict((key, value) for key, value in vars(resolved).items() if key not in ('raw', 'config_has_patterns', 'config_open'))
     assert settings(service_settings(unit)) == settings(as_flags)
     # and again: nothing left to change, so the file is not written
     stamp = os.stat(str(conf))

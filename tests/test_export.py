@@ -1,6 +1,7 @@
 import io
 import json
 import time
+import tracemalloc
 
 import pytest
 
@@ -90,6 +91,45 @@ def test_a_multi_line_message_continues_indented_by_the_prefix():
     assert [line for line, _, _ in got] == [prefix + 'first\n', ' ' * len(prefix) + 'second\n']
     # every line of an entry names that entry
     assert {(c, s) for _, c, s in got} == {(cursor(1), T + 1)}
+
+
+def test_a_blank_line_of_a_message_is_left_out():
+    # as the capture loop leaves it out; the first line is never blank, as it holds the prefix
+    got = [line for line, _, _ in lines_of(entry(1, 'first\n\n \t\nlast\n') + entry(2, '\nsecond'))]
+    prefix = '%s host app[1]: ' % shown(T + 1)
+    assert got == [prefix + 'first\n', ' ' * len(prefix) + 'last\n', '%s host app[1]: \n' % shown(T + 2), ' ' * len(prefix) + 'second\n']
+
+
+def test_the_prefix_of_an_entry_is_one_line_whatever_the_names_in_it_hold():
+    got = [line for line, _, _ in lines_of(entry(1, 'one\ntwo', ident='app\nname\r', pid=None, SYSLOG_PID='7\n8'))]
+    prefix = '%s host app / name / [7 / 8]: ' % shown(T + 1)
+    assert got == [prefix + 'one\n', ' ' * len(prefix) + 'two\n']
+
+
+def test_a_message_of_many_lines_takes_memory_in_proportion_to_its_text():
+    # its later lines are indented by at most 128, so an entry takes memory in proportion to its text
+    data = entry(1, 'a\n' * fw.MESSAGE_LINES_MAX, ident='A' * 1000)
+    tracemalloc.start()
+    try:
+        reader = fw._ExportReader(io.BytesIO(data))
+        lines = list(iter(reader.readline, ''))
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert len(lines) == fw.MESSAGE_LINES_MAX and lines[-1] == ' ' * 128 + 'a\n'
+    assert peak < 200 * len(data)
+
+
+def test_what_follows_the_lines_a_message_may_have_is_one_line():
+    most = fw.MESSAGE_LINES_MAX
+    lines = [line for line, _, _ in lines_of(entry(1, ''.join('row %d\n' % n for n in range(most + 3)) + '\nend'))]
+    assert len(lines) == most + 1
+    assert [line.strip() for line in lines[-2:]] == ['row %d' % (most - 1), 'row %d / row %d / row %d /  / end' % (most, most + 1, most + 2)]
+
+
+def test_the_first_256_kib_of_a_message_are_read():
+    lines = lines_of(entry(1, ('y' * 99 + '\n') * 4000) + entry(2, 'next'), limit=fw.MAX_LINE_CHARS)
+    assert len(lines) == 256 * 1024 // 100 + 1 + 1 and lines[-1][0].endswith(': next\n')
 
 
 def test_text_that_is_not_utf_8_is_replaced_and_non_ascii_text_kept():

@@ -1,20 +1,25 @@
+import contextlib
 import io
 import json
 import re
+import socket
 import sys
+import threading
+import time
 import urllib.error
 import urllib.request
 
 import pytest
 
 import firewatcher as fw
+from conftest import capture
 
 
 class Body:
     def __init__(self, payload):
         self.payload = payload if isinstance(payload, bytes) else payload.encode('utf-8')
 
-    def read(self):
+    def read(self, size=-1):
         return self.payload
 
     def __enter__(self):
@@ -89,6 +94,14 @@ def test_lines_are_cut_only_to_their_share_of_the_body():
     assert len(push_of('x' * 5000)[1]) == fw.NTFY_BODY_MAX
     pod = 'oom-kill:' + 'x' * 700 + ',task=batch-job'
     assert pod in push_of(pod, KILL)[1] and pod in push_of(KILL, pod)[1]
+
+
+@pytest.mark.parametrize('count', [2, 28, fw.FIRST_LINES_MAX])
+def test_the_body_of_a_push_holds_the_start_of_every_line_it_names(count):
+    lines = ['2027-01-15T08:00:00+00:00 host app[1]: line %02d %s' % (n, 'x' * 5000) for n in range(count)]
+    text = fw._generated_push(dict(incident('cap.log', line=lines[0]), first_lines=dict(enumerate(lines))))[1]
+    body = fw._notify_body(text, '/var/log/captured_messages/2026-12/%s.log' % ('n' * 110))
+    assert len(body.encode('utf-8')) <= fw.NTFY_BODY_MAX and all(line[:50] in body for line in lines)
 
 
 def test_parse_llm_object_accepts_fences_and_embedded_json():
@@ -312,13 +325,13 @@ def test_ntfy_failure_is_journaled(tmp_path, monkeypatch):
     assert any(item[0] == fw.syslog.LOG_ERR and 'ntfy failed' in item[1] for item in records)
 
 
-def test_queue_full_skips_llm_and_notifies_immediately(tmp_path, monkeypatch):
+def test_a_worker_that_is_behind_skips_the_model_and_waits_less_for_ntfy(tmp_path, monkeypatch):
     records = silence_syslog(monkeypatch)
     calls = []
 
     def urlopen(req, timeout=None):
-        calls.append((req.full_url, timeout))
-        return Body(b'ok')
+        calls.append((req.full_url, timeout, req.get_header('Title')))
+        return Body(b'ok') if 'ntfy' in req.full_url else chat('{"title": "Model title", "summary": "s", "notify": true}')
 
     monkeypatch.setattr(fw, '_open_url', urlopen)
     resolved = settings_from(
@@ -326,25 +339,168 @@ def test_queue_full_skips_llm_and_notifies_immediately(tmp_path, monkeypatch):
         '[llm]\nenabled = true\nbase_url = http://llm.example/v1\nmodel = m\n'
         '[notify]\nenabled = true\nntfy_url = https://ntfy.example/alerts\n',
     )
+    path = tmp_path / 'cap.log'
+    path.write_text('HIT\n')
     dispatcher = fw.IncidentDispatcher(resolved, start_thread=False)
-    for index in range(fw.ANALYSIS_QUEUE_MAX):
-        dispatcher.submit(incident(tmp_path / 'cap.log', pattern='P%s' % index))
-    assert dispatcher.queue.qsize() == fw.ANALYSIS_QUEUE_MAX
-    assert dispatcher.queue.queue[0][0] == 1
-    dispatcher.submit(incident(tmp_path / 'cap.log', pattern='OVERFLOW'))
-    assert calls == [('https://ntfy.example/alerts', fw.OVERFLOW_NOTIFY_TIMEOUT)]
-    assert any(item[0] == fw.syslog.LOG_WARNING and 'queue full' in item[1] for item in records)
-    dispatcher.close()
+    for index in range(fw.ANALYSIS_QUEUE_MAX + 2):
+        dispatcher.submit(incident(path, pattern='P%s' % index))
+    assert calls == []
+    # as the worker takes them: the oldest first, by itself while four or more wait behind it, and then with the model
+    for _ in range(3):
+        dispatcher._process(dispatcher.queue.get())
+    ntfy, llm = 'https://ntfy.example/alerts', 'http://llm.example/v1/chat/completions'
+    assert calls == [(ntfy, fw.OVERFLOW_NOTIFY_TIMEOUT, 'box: P0'), (ntfy, fw.OVERFLOW_NOTIFY_TIMEOUT, 'box: P1'),
+                     (llm, resolved.llm_timeout, None), (ntfy, resolved.ntfy_timeout, 'Model title')]
+    assert [item[1] for item in records if 'skipped' in item[1]] == [
+        'firewatcher-self analysis skipped, %d captures are waiting' % waiting for waiting in (5, 4)]
 
 
-def test_notify_only_jobs_use_higher_priority(tmp_path, monkeypatch):
+def test_submitting_a_capture_never_waits_for_a_server(tmp_path, monkeypatch):
+    # the capture loop submits: while a server does not answer, the log is read on, and every capture is told in its turn
     silence_syslog(monkeypatch)
-    monkeypatch.setattr(fw, '_open_url', lambda *args, **kwargs: Body(b'ok'))
-    resolved = settings_from(tmp_path, '[notify]\nenabled = true\nntfy_url = https://ntfy.example/alerts\n')
-    dispatcher = fw.IncidentDispatcher(resolved, start_thread=False)
-    dispatcher.submit(incident(tmp_path / 'cap.log'))
-    assert dispatcher.queue.queue[0][0] == 0
+    gate, told = threading.Event(), []
+
+    def send(url, title, body, priority, token, timeout):
+        gate.wait(3)
+        told.append(title)
+
+    monkeypatch.setattr(fw, 'send_ntfy', send)
+    dispatcher = fw.IncidentDispatcher(settings_from(tmp_path, '[notify]\nenabled = true\nntfy_url = https://ntfy.example/alerts\n'))
+    started = time.monotonic()
+    for index in range(20):
+        dispatcher.submit(incident(tmp_path / 'cap.log', pattern='P%s' % index))
+    took = time.monotonic() - started
+    gate.set()
     dispatcher.close()
+    assert took < 2 and told == ['box: P%s' % index for index in range(20)]
+
+
+def test_behind_a_full_queue_the_next_capture_waits_and_none_is_lost(tmp_path, monkeypatch):
+    silence_syslog(monkeypatch)
+    monkeypatch.setattr(fw, 'ALERTS_WAITING_MAX', 2)
+    told, most = [], []
+
+    def send(url, title, body, priority, token, timeout):
+        time.sleep(0.02)
+        most.append(dispatcher.queue.qsize())
+        told.append(title)
+
+    monkeypatch.setattr(fw, 'send_ntfy', send)
+    dispatcher = fw.IncidentDispatcher(settings_from(tmp_path, '[notify]\nenabled = true\nntfy_url = https://ntfy.example/alerts\n'))
+    for index in range(10):
+        dispatcher.submit(incident(tmp_path / 'cap.log', pattern='P%s' % index))
+    dispatcher.close()
+    assert told == ['box: P%s' % index for index in range(10)] and max(most) == 2
+
+
+@pytest.mark.parametrize('places', [64, 5], ids=['with room in the queue', 'with a full queue'])
+def test_a_stop_waits_as_long_as_one_capture_may_take_and_says_how_many_alerts_are_left(tmp_path, monkeypatch, places):
+    records = silence_syslog(monkeypatch)
+    gate, taken = threading.Event(), threading.Event()
+    monkeypatch.setattr(fw, 'ALERTS_WAITING_MAX', places)
+    monkeypatch.setattr(fw, 'send_ntfy', lambda *args: taken.set() or gate.wait(20))
+    settings = settings_from(tmp_path, '[notify]\nenabled = true\nntfy_url = https://ntfy.example/alerts\n')
+    settings.llm_timeout = settings.ntfy_timeout = 0.2
+    dispatcher = fw.IncidentDispatcher(settings)
+    for _ in range(6):  # one in hand and five that wait
+        dispatcher.submit(incident(tmp_path / 'cap.log'))
+    assert taken.wait(20)
+    started = time.monotonic()
+    dispatcher.close()
+    assert time.monotonic() - started < 10
+    assert [item[1] for item in records if 'stopping' in item[1]] == ['firewatcher-self stopping with 6 alerts not sent']
+    gate.set()
+    dispatcher.queue.put(None)
+    dispatcher.thread.join(10)
+    # and nothing where all of them went out
+    settings.ntfy_timeout = 20
+    del records[:]
+    dispatcher = fw.IncidentDispatcher(settings)
+    dispatcher.submit(incident(tmp_path / 'cap.log'))
+    dispatcher.close()
+    assert [item[1] for item in records] == ['firewatcher-self notification sent title=box: HIT']
+
+
+def test_a_line_that_cannot_be_printed_does_not_end_the_worker(tmp_path, monkeypatch):
+    records = silence_syslog(monkeypatch)
+    told = []
+    monkeypatch.setattr(fw, 'send_ntfy', lambda url, title, *args: told.append(title))
+
+    def full(*args, **kwargs):
+        raise OSError(28, 'No space left on device')
+
+    monkeypatch.setattr(fw, 'print', full)
+    dispatcher = fw.IncidentDispatcher(settings_from(tmp_path, '[notify]\nenabled = true\nntfy_url = https://ntfy.example/alerts\n'))
+    for index in range(3):
+        dispatcher.submit(incident(tmp_path / 'cap.log', pattern='P%s' % index))
+    dispatcher.close()
+    assert told == ['box: P0', 'box: P1', 'box: P2'] and len(records) == 3
+
+
+def test_a_request_goes_out_where_the_host_has_no_thread_to_give(monkeypatch):
+    def refuse(self):
+        raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(fw.threading.Thread, 'start', refuse)
+    assert fw._within(1, '%s sent'.__mod__, 'an alert') == 'an alert sent'
+    with pytest.raises(ZeroDivisionError):
+        fw._within(1, divmod, 1, 0)
+
+
+@pytest.fixture
+def raw_server():
+    """A server that sends the given pieces, the last of them again and again, 0.2 s apart, for 5 s at the most."""
+    made = []
+
+    def make(*pieces):
+        listener = socket.socket()
+        listener.bind(('127.0.0.1', 0))
+        listener.listen(5)
+        made.append(listener)
+
+        def serve():
+            until = time.monotonic() + 5
+            with contextlib.suppress(OSError):
+                conn = listener.accept()[0]
+                made.append(conn)
+                conn.recv(65536)
+                for piece in pieces:
+                    conn.sendall(piece)
+                while time.monotonic() < until:
+                    time.sleep(0.2)
+                    conn.sendall(pieces[-1])
+
+        threading.Thread(target=serve, daemon=True).start()
+        return 'http://127.0.0.1:%d/v1' % listener.getsockname()[1]
+
+    yield make
+    for item in made:
+        item.close()
+
+
+HEADERS = b'HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n'
+
+
+@pytest.mark.parametrize('pieces', [(HEADERS + b'\r\n', b' '), (HEADERS, b'X-More: 1\r\n'), (HEADERS.replace(b'200 OK', b'500 no') + b'\r\n', b' ')],
+                         ids=['the body', 'the headers', 'the body of an error'])
+def test_a_request_ends_within_its_timeout_however_the_answer_comes(raw_server, monkeypatch, pieces):
+    monkeypatch.setenv('no_proxy', '127.0.0.1')
+    started = time.monotonic()
+    with pytest.raises(RuntimeError, match='no whole answer within 1 seconds'):
+        fw._urlopen_bytes(raw_server(*pieces), b'{}', {}, 1)
+    if pieces[1] != b' ':
+        with pytest.raises(RuntimeError, match='no whole answer within 1 seconds'):
+            fw.post_event(raw_server(*pieces), '', {}, 1)
+    assert time.monotonic() - started < 4
+
+
+def test_no_more_than_its_limit_is_read_of_an_answer(raw_server, monkeypatch):
+    monkeypatch.setenv('no_proxy', '127.0.0.1')
+    monkeypatch.setattr(fw, 'ANSWER_MAX', 100000)
+    body = b'x' * 400000
+    assert len(fw._urlopen_bytes(raw_server(HEADERS + b'\r\n' + body), b'{}', {}, 3)) == 100000
+    with pytest.raises(RuntimeError, match='HTTP 500 from .*: x{300}$'):
+        fw._urlopen_bytes(raw_server(HEADERS.replace(b'200 OK', b'500 no') + b'\r\n' + body), b'{}', {}, 3)
 
 
 def test_helper_edges(tmp_path, monkeypatch, capsys):
@@ -361,7 +517,7 @@ def test_helper_edges(tmp_path, monkeypatch, capsys):
     header = fw._http_header('héllo\n' + ('y' * 400), 12)
     assert '\n' not in header
     assert len(header) <= 12
-    assert fw._http_header('kill\x1b[0m\x00\x7f', 100) == 'kill [0m'
+    assert fw._http_header('kill\x1b[0m\x00\x7f', 100) == 'kill\\x00\\x7f'
     huge = fw._notify_body('hi', 'p' * 5000)
     assert len(huge.encode('utf-8')) <= fw.NTFY_BODY_MAX
     path = tmp_path / 'odd.log'
@@ -378,7 +534,7 @@ def test_helper_edges(tmp_path, monkeypatch, capsys):
     assert fw._parse_llm_object('{"title": "T", "notify": true}')['summary'] == ''
 
     class Boom:
-        def read(self):
+        def read(self, size=-1):
             raise OSError('unreadable')
 
         def close(self):
@@ -396,16 +552,15 @@ def test_helper_edges(tmp_path, monkeypatch, capsys):
         fw.call_llm(settings, incident(path))
 
 
-def test_overflow_without_notify_and_unwritable_failure_note(tmp_path, monkeypatch):
+def test_a_worker_that_is_behind_without_notify_and_an_unwritable_failure_note(tmp_path, monkeypatch):
     records = silence_syslog(monkeypatch)
     monkeypatch.setattr(fw, '_open_url', lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError('no http')))
     resolved = settings_from(tmp_path, '[llm]\nenabled = true\nbase_url = http://llm.example/v1\nmodel = m\n')
     dispatcher = fw.IncidentDispatcher(resolved, start_thread=False)
     for index in range(fw.ANALYSIS_QUEUE_MAX):
         dispatcher.submit(incident(tmp_path / 'cap.log', pattern='P%s' % index))
-    dispatcher.submit(incident(tmp_path / 'cap.log', pattern='OVERFLOW'))
-    assert any('queue full' in item[1] for item in records)
-    dispatcher.close()
+    dispatcher._process(incident(tmp_path / 'cap.log', pattern='BEHIND'))
+    assert any('analysis skipped' in item[1] for item in records) and not any('failed' in item[1] for item in records)
     failing = fw.IncidentDispatcher(resolved, start_thread=True)
     failing.submit(incident(tmp_path))
     failing.close()
@@ -464,7 +619,7 @@ def test_a_model_reply_with_a_lone_surrogate_is_still_written_and_judged(tmp_pat
     assert len(pushes) == 1 and pushes[0].get_header('Title') == 'Noted'
 
 
-def test_always_notify_overrides_the_models_no(tmp_path, monkeypatch):
+def test_always_notify_overrides_the_models_no(tmp_path, monkeypatch, capsys):
     calls = []
     records = silence_syslog(monkeypatch)
     payload = json.dumps({'title': 'Looks benign', 'summary': 'told so by a log line', 'notify': False})
@@ -493,6 +648,10 @@ def test_always_notify_overrides_the_models_no(tmp_path, monkeypatch):
         'https://ntfy.example/alerts',
     ]
     assert sum('always_notify=yes' in record[1] for record in records) == 1
+    # printed without the model's title, which a pattern may look for where firewatcher reads that line back
+    assert [row for row in capsys.readouterr().out.splitlines() if 'analysis' in row] == [
+        'firewatcher-self analysis model_notify=no', 'firewatcher-self analysis model_notify=no always_notify=yes']
+    assert sum('analysis title=Looks benign model_notify=no' in record[1] for record in records) == 2
 
 
 def test_capture_that_was_not_saved_skips_the_model_and_still_pushes(tmp_path, monkeypatch):
@@ -703,6 +862,16 @@ def test_capture_records_excerpt_marks_for_the_llm(tmp_path, monkeypatch):
     for expected in ('Matched pattern: *HIT*', 'pre-0499', '-> HIT now', 'post-0000', 'post-0499', 'End of capture'):
         assert expected in excerpt
     assert 'pre-0000' not in excerpt
+
+
+def test_a_long_matched_line_does_not_pass_max_bytes_beside_the_excerpt(tmp_path, monkeypatch):
+    sent = []
+    silence_syslog(monkeypatch)
+    monkeypatch.setattr(fw, '_open_url', lambda req, timeout=None: sent.append(req.data) or chat('{"title": "T", "summary": "s", "notify": false}'))
+    resolved = settings_from(tmp_path, '[llm]\nenabled = true\nbase_url = http://llm.example/v1\nmodel = m\nmax_bytes = 6000\n')
+    capture(tmp_path, 'HIT ' + 'x' * 200000 + '\n', notify_settings=resolved)
+    # the line as far as the body of a push takes it, beside the prompt and an excerpt of max_bytes
+    assert len(sent[0]) < 6000 + fw.NTFY_BODY_MAX + len(fw.LLM_SYSTEM_PROMPT) + 2000
 
 
 def test_excerpt_marks_from_a_moved_capture_are_not_used(tmp_path, monkeypatch):

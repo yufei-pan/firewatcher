@@ -4,9 +4,11 @@ import json
 import os
 import re
 import signal
+import stat
 import subprocess
 import sys
 import time
+import types
 import zlib
 
 import pytest
@@ -1113,6 +1115,114 @@ def test_a_match_that_opens_a_capture_saves_the_position_at_once(tmp_path, monke
     assert saves == [cursor(0, 'quiet'), cursor(0, 'HIT one'), cursor(0, 'after')]
 
 
+def recorded_alerts(monkeypatch):
+    """What the capture loop hands to the notifier."""
+    handed = []
+    monkeypatch.setattr(fw, '_start_dispatcher', lambda settings: types.SimpleNamespace(submit=handed.append, close=lambda: None))
+    return handed
+
+
+def test_the_alert_of_a_capture_that_was_open_at_a_kill_is_told_by_the_next_start(tmp_path, monkeypatch):
+    path = tmp_path / 'journal.position'
+    handed, files = recorded_alerts(monkeypatch), []
+    real_save = fw.JournalPosition.save
+
+    def save(self, now=None):
+        real_save(self, now)
+        files.append(path.read_text())
+
+    monkeypatch.setattr(fw.JournalPosition, 'save', save)
+    always = {'fnmatch': {'*Killed*'}, 'regex': {re.compile('HIT.*7')}}
+    run(tmp_path, monkeypatch, [entry(0, 'HIT Killed caf\u00e9 7')], fw.JournalPosition(str(path), now=T), always_notify_patterns=always)
+    (told,) = handed
+    # saved as the capture opened, which is what a kill leaves; the save after its end holds the alert no longer
+    assert 'alert' in json.loads(files[0]) and 'alert' not in json.loads(files[-1])
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600  # it holds log lines
+    for left, tells in ((files[0], 1), (files[-1], 0)):
+        del handed[:]
+        path.write_text(left)
+        again = fw.JournalPosition(str(path), context_time=60, now=T + 10)
+        resume(tmp_path, monkeypatch, again, cursor=([entry(0, 'HIT Killed caf\u00e9 7'), entry(1, 'on')], 0),
+               reverse=([entry(0, 'HIT Killed caf\u00e9 7')], 0), follow=([], 0))
+        assert len(handed) == tells
+        if tells:
+            assert fw._generated_push(handed[0]) == fw._generated_push(told) and handed[0]['path'] == told['path']
+            assert fw._excerpt_marks(handed[0]) == list(fw._excerpt_marks(told)) and handed[0]['alerts']
+        assert 'alert' not in json.loads(path.read_text())
+
+
+@pytest.mark.parametrize('runs', [dict(cursor=([], 1)), dict(cursor=([entry(0, 'saved')], 1), reverse=([entry(0, 'saved')], 0))],
+                         ids=['before the saved entry', 'after the saved entry'])
+def test_a_start_whose_journalctl_fails_keeps_the_alert_for_the_first_one_that_reads_on(tmp_path, monkeypatch, runs):
+    # systemd starts the service again every few seconds meanwhile
+    path = tmp_path / 'journal.position'
+    path.write_text(json.dumps({'cursor': cursor(0, 'saved'), 'time': T, 'alert': {
+        'pattern': 'p', 'matched_line': 'the line', 'path': None, 'alerts': [], 'first_lines': []}}))
+    left = path.read_text()
+    handed = recorded_alerts(monkeypatch)
+    for _ in range(3):
+        resume(tmp_path, monkeypatch, fw.JournalPosition(str(path), context_time=60, now=T + 10), **runs)
+        assert handed == [] and path.read_text() == left
+    resume(tmp_path, monkeypatch, fw.JournalPosition(str(path), context_time=60, now=T + 10),
+           cursor=([entry(0, 'saved'), entry(1, 'on')], 0), reverse=([entry(0, 'saved')], 0), follow=([entry(2, 'and on')], 0))
+    assert [job['matched_line'] for job in handed] == ['the line'] and 'alert' not in json.loads(path.read_text())
+
+
+def of_lines(offset, body):
+    """The entry stored at T + offset whose message has the lines of body."""
+    text = body.encode()
+    return entry(offset, body[:8])[:-len('MESSAGE=\n\n') - 8] + b'MESSAGE\n' + len(text).to_bytes(8, 'little') + text + b'\n\n'
+
+
+def test_the_saved_alert_holds_a_match_on_a_later_line_of_an_entry(tmp_path, monkeypatch):
+    # the entry's first line had its position saved, so the later ones call for no save by themselves
+    path = tmp_path / 'journal.position'
+    recorded_alerts(monkeypatch)
+    alerts = []
+    real_save = fw.JournalPosition.save
+
+    def save(self, now=None):
+        real_save(self, now)
+        alerts.append(json.loads(path.read_text()).get('alert'))
+
+    monkeypatch.setattr(fw.JournalPosition, 'save', save)
+    run(tmp_path, monkeypatch, [of_lines(0, 'the first line\nHIT on the second\n')], fw.JournalPosition(str(path), now=T))
+    assert {alert['matched_line'] for alert in alerts if alert} == {'HIT on the second'}
+
+
+@pytest.mark.parametrize('alert', [7, 'x', [], {}, {'alerts': 'x', 'first_lines': []}, {'alerts': []}])
+def test_an_alert_in_the_position_file_that_is_none_is_passed_over(tmp_path, monkeypatch, alert):
+    path = tmp_path / 'journal.position'
+    path.write_text(json.dumps({'cursor': cursor(0, 'saved'), 'time': T, 'alert': alert}))
+    position = fw.JournalPosition(str(path), now=T + 10)
+    assert position.saved_alert is None and position.cursor == cursor(0, 'saved')
+
+
+def test_without_a_notifier_the_position_file_holds_no_alert(tmp_path, monkeypatch):
+    files = []
+    real_save = fw.JournalPosition.save
+    monkeypatch.setattr(fw.JournalPosition, 'save', lambda self, now=None: (real_save(self, now), files.append(saved(tmp_path))))
+    run(tmp_path, monkeypatch, [entry(0, 'HIT')], fw.JournalPosition(str(tmp_path / 'journal.position'), now=T))
+    assert files and not any('alert' in record for record in files)
+
+
+def test_an_alert_names_the_first_line_of_each_user_that_a_pattern_matched(tmp_path, monkeypatch):
+    def by(uid, offset, text):
+        return entry(offset, text)[:-1] + (b'' if uid is None else b'_UID=%d\n' % uid) + b'\n'
+
+    handed = recorded_alerts(monkeypatch)
+    run(tmp_path, monkeypatch, [by(1000, 0, 'HIT of a user'), by(1000, 1, 'HIT again')]
+        + [by(uid, 2, 'HIT of one of many') for uid in range(2000, 2100)]
+        + [by(None, 3, 'HIT of the kernel'), by(0, 4, 'HIT of root'), by(None, 5, 'HIT of the kernel again')],
+        fw.JournalPosition(str(tmp_path / 'journal.position'), now=T))
+    (job,) = handed
+    lines = fw._generated_push(job)[1].split('\n')
+    # one for each user, however many others there are before the kernel's
+    assert lines == [jline(offset, text).strip() for offset, text in (
+        (0, 'HIT of a user'), (2, 'HIT of one of many'), (3, 'HIT of the kernel'), (4, 'HIT of root'))]
+    assert len(job['first_lines']) == fw.FIRST_LINES_MAX // 2 + 2
+
+
 def test_the_position_of_a_line_that_matches_nothing_is_saved_while_the_journal_is_quiet(tmp_path, monkeypatch):
     # No capture is open, and no later line or stop comes to save it: the wait's own deadline does. 1.71 saved it only at
     # the next line or the stop.
@@ -1196,6 +1306,20 @@ def test_lines_read_back_keep_their_age_in_the_context(tmp_path, monkeypatch):
     text = incident_logs(out)[0].read_text()
     assert 'recent' in text and 'the saved line' in text
     assert 'too old for the window' not in text
+
+
+def test_a_journal_entry_counts_once_toward_the_line_cap(tmp_path, monkeypatch):
+    many = of_lines(1, ''.join('row-%04d\n' % n for n in range(50)))
+    for name, events, whole in (('one', [many, entry(2, 'plain'), entry(3, 'last')], True),
+                                ('own', [entry(n, 'plain') for n in range(1, 5)] + [entry(5, 'last')], False)):
+        folder = tmp_path / name
+        folder.mkdir()
+        position = fw.JournalPosition(str(folder / 'journal.position'), now=T)
+        out = run(folder, monkeypatch, [entry(0, 'HIT')] + events, position, capture_line_count_max=3)
+        text = incident_logs(out)[0].read_text()
+        # an entry of 50 lines and two more are within a cap of 3; the fourth entry ends the capture
+        assert ('app[1]: last' in text) == whole and ('exceeded capture_line_count_max 3' in text) == (not whole)
+        assert text.count('row-') == (50 if whole else 0)
 
 
 def test_a_line_that_crashes_the_loop_is_not_read_again(tmp_path, monkeypatch):
@@ -1317,8 +1441,14 @@ def test_a_carriage_return_in_a_message_cannot_start_a_line_of_its_own(tmp_path,
               position)
     assert saved(tmp_path) == {'cursor': cursor(2, 'after'), 'time': T + 2, 'exe': this_exe()}
     logs = incident_logs(out)
-    # one line, the CR in it as it came (read_text would turn it into a line break)
-    assert len(logs) == 1 and b'app[1]: x\r2026-13-01T00:00:00Z HIT poison' in logs[0].read_bytes()
+    assert len(logs) == 1 and b'app[1]: x\\x0d2026-13-01T00:00:00Z HIT poison' in logs[0].read_bytes()
+
+
+def test_the_context_read_back_holds_no_control_character(tmp_path, monkeypatch):
+    position = saved_at(tmp_path, 0, 'saved')
+    out, _ = resume(tmp_path, monkeypatch, position, cursor=([entry(0, 'saved'), entry(5, 'HIT after')], 0),
+                    reverse=([entry(0, 'saved'), entry(-5, 'con\x07text')], 0))
+    assert 'app[1]: con\\x07text\n' in incident_logs(out)[0].read_text()
 
 
 def test_a_stop_between_lines_keeps_the_last_one_read(tmp_path, monkeypatch):
