@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 
 import firewatcher as fw
-from conftest import (P, Q, ROOT, exec_start_words, file_size_limit, install_over, parse_cli, ok_systemctl, service_settings,
+from conftest import (P, Q, REAL_PLACE_OTHERS_CAN_CHANGE, ROOT, exec_start_words, file_size_limit, install_over, parse_cli, ok_systemctl, service_settings,
                       systemctl_recorder)
 
 def no_warning(capsys):
@@ -464,6 +464,39 @@ def test_uninstall_service_without_systemd_warns(capsys):
     rc = fw.uninstall_service(parsed, systemd_available=False)
     assert rc == 1
     assert 'systemd is not available' in capsys.readouterr().err
+
+
+def test_an_install_names_a_place_that_others_than_root_can_change_and_goes_on(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(fw, '_place_others_can_change', REAL_PLACE_OTHERS_CAN_CHANGE)
+    home = tmp_path / 'home'
+    (home / 'bin').mkdir(parents=True)
+    program, link = home / 'bin' / 'firewatcher', tmp_path / 'firewatcher'
+    program.write_text('#!/bin/sh\n')
+    link.symlink_to(program)
+    for path, mode in ((tmp_path, 0o755), (home, 0o755), (home / 'bin', 0o755), (program, 0o755)):
+        os.chmod(str(path), mode)
+
+    def said(*command):
+        args = parse_cli(['--install-service', '-o', str(tmp_path / 'out'), P])
+        assert fw.install_service(args, systemd_available=True, unit_dir=str(tmp_path / 'units'), systemctl=ok_systemctl,
+                                  command=[str(word) for word in command]) == 0
+        return capsys.readouterr().err
+
+    assert said(link) == said('/bin/sh', program) == ''
+    # a folder above the file, the file a link leads to, a file that all may write
+    os.chmod(str(home), 0o777)
+    for command in ((program,), (link,), ('/bin/sh', program)):
+        assert said(*command) == ('Warning: the service runs %s as root at every start, and accounts other than root can change %s: '
+                                  'install firewatcher where only root can write (README, "systemd service")\n'
+                                  % (' '.join(str(word) for word in command), home))
+    os.chmod(str(home), 0o1777)
+    assert said(program) == ''
+    os.chmod(str(program), 0o757)
+    assert 'can change %s:' % program in said(program)
+    if os.geteuid() == 0:
+        os.chmod(str(program), 0o755)
+        os.chown(str(home / 'bin'), 4321, -1)
+        assert 'can change %s:' % (home / 'bin') in said(program)
 
 
 def test_install_service_writes_unit_and_seeds_examples(tmp_path):

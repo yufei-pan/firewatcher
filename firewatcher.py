@@ -3375,6 +3375,24 @@ def _command_problem(command):
 	return None
 
 
+def _place_others_can_change(command):
+	"""The first of the files command names, what they lead to and the folders above them that an account other than root (or the one
+	this runs as) owns or may write to, else None: whoever can change it decides what the service runs as root."""
+	for word in command:
+		for path in (word, os.path.realpath(word)):
+			while path:
+				try:
+					st = os.stat(path)
+				except OSError:
+					break
+				# a folder with the sticky bit (/tmp) lets nobody change what is another's in it
+				open_to = st.st_mode & 0o002 or (st.st_mode & 0o020 and st.st_gid != 0)
+				if st.st_uid not in (0, os.geteuid()) or (open_to and not st.st_mode & stat.S_ISVTX):
+					return path
+				path = os.path.dirname(path) if path != os.path.dirname(path) else None
+	return None
+
+
 def install_service(args, systemd_available=None, unit_dir=None, systemctl=None, command=None, raw=None):
 	if systemd_available is None:
 		systemd_available = systemd_is_available()
@@ -3494,6 +3512,10 @@ def install_service(args, systemd_available=None, unit_dir=None, systemctl=None,
 		return 1
 	if wrote:
 		print(f"Wrote {unit_path}")
+	place = _place_others_can_change(command)
+	if place:
+		print(f"Warning: the service runs {' '.join(command)} as root at every start, and accounts other than root can change {place}: "
+			  f"install firewatcher where only root can write (README, \"systemd service\")", file=sys.stderr)
 	written = f"{config_path} and {unit_path} are written"
 
 	def step(*cmd):
