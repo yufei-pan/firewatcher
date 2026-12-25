@@ -827,6 +827,9 @@ class PatternMatcher(object):
 			else:
 				# fnmatch.fnmatch is fnmatchcase on POSIX; this is its compiled form.
 				self.globs.append((re.compile(fnmatch.translate(pattern)).match, pattern))
+				if '[' in inner:
+					# a line copied from a log (mce: [Hardware Error]: ...) reads as a class of characters: its own text counts too
+					self.substrings.append((inner, pattern))
 
 	def matches(self, line):
 		"""(pattern, label) of each pattern the line matches, in the order above. The label is what is shown: the fnmatch
@@ -882,6 +885,7 @@ class Settings(object):
 		self.config_has_patterns = False
 		self.config_open = False  # whether it holds a secret and every local user can read it
 		self.wrong = []  # a line for each mistake under [llm] and [notify] that a watch goes on without (validate_settings)
+		self.odd = []  # a line for each place in the config that does not do what it looks like (_config_oddities)
 		self.pattern_file = []
 		self.log_file = None
 		self.capture_time = 300
@@ -1033,13 +1037,9 @@ def _read_config(path):
 	return data, text.replace('\r\n', '\n').replace('\r', '\n')
 
 
-def _read_config_file(path, wrong=None):
-	return _config_values(_read_config(path)[1], path, wrong)
-
-
-def _config_values(text, path, wrong=None):
-	"""{Settings attribute: value} for each setting a config file's text sets, by ConfigParser's rules. A value of another kind than its
-	setting's under [llm] or [notify] goes into wrong, a list, as (Settings attribute, message), where one is given."""
+def _config_items(text, path):
+	"""{(section, key): text} of a config file, by ConfigParser's rules. A section's name counts in any case, and a - in a key as the _
+	that every key has there; of two spellings of one key the last counts."""
 	parser = _ConfigParser(interpolation=None)
 	broken = None
 	try:
@@ -1049,17 +1049,43 @@ def _config_values(text, path, wrong=None):
 	if broken is not None:
 		# raised outside the handler, so the error that quotes the offending line is not chained to ours
 		raise ConfigError('cannot read config %s: %s' % (path, broken))
+	return dict(((_config_name(section), _config_name(key)), parser.get(section, key))
+				for section in parser.sections() for key in parser.options(section))
+
+
+def _config_name(text):
+	return text.strip().lower().replace('-', '_')
+
+
+def _config_oddities(text, path):
+	"""A line for each place in a config file that does not do what it looks like: a key that is no setting, and a path or a text that
+	took in the indented line after it. Each names the key, never the value, which can be a secret."""
+	kinds = dict(((section, key), kind) for section, key, _attr, kind in _CONFIG_KEYS)
+	kinds['llm', 'note'] = kinds['llm', 'notes'] = 'note'
+	lines = []
+	for (section, key), value in _config_items(text, path).items():
+		if (section, key) not in kinds:
+			lines.append('Warning: %s: %s.%s is not a setting of firewatcher, so it does nothing' % (path, section, key))
+		elif kinds[section, key] in ('path', 'str') and '\n' in value:
+			lines.append('Warning: %s: %s.%s took in the line after it, which is indented' % (path, section, key))
+	return lines
+
+
+def _config_values(text, path, wrong=None):
+	"""{Settings attribute: value} for each setting a config file's text sets. A value of another kind than its setting's under [llm] or
+	[notify] goes into wrong, a list, as (Settings attribute, message), where one is given."""
+	items = _config_items(text, path)
 	values = {}
 
 	def take(section, key, dest, kind):
-		if not parser.has_section(section) or not parser.has_option(section, key):
+		if (section, key) not in items:
 			return
-		raw = parser.get(section, key)
+		raw = items[section, key]
 		label = '%s.%s' % (section, key)
 		if kind == 'patterns':
-			values[dest] = [_fs_path(path) for path in _split_patterns(raw)]
+			values[dest] = [_fs_path(path) for path in map(_unquoted, _split_patterns(raw)) if path]
 		elif kind == 'path':
-			values[dest] = _fs_path(str(raw).strip())
+			values[dest] = _fs_path(_unquoted(raw.strip()))
 		elif kind == 'int':
 			values[dest] = _coerce_int(raw, label)
 		elif kind == 'float':
@@ -1067,7 +1093,7 @@ def _config_values(text, path, wrong=None):
 		elif kind == 'bool':
 			values[dest] = _coerce_bool(raw, label)
 		else:
-			values[dest] = str(raw).strip()
+			values[dest] = raw.strip()
 
 	for section, key, dest, kind in _CONFIG_KEYS:
 		try:
@@ -1080,6 +1106,11 @@ def _config_values(text, path, wrong=None):
 	if not values.get('llm_notes'):
 		take('llm', 'note', 'llm_notes', 'str')
 	return values
+
+
+def _unquoted(path):
+	"""A path from the config without one pair of quotes around it, which a shell or a unit would take off too."""
+	return path[1:-1] if len(path) > 1 and path[0] == path[-1] and path[0] in '"\'' else path
 
 
 def _config_error_summary(exc):
@@ -1140,12 +1171,14 @@ def resolve_settings(args, environ=None, watching=False):
 	if not existed:
 		if required:
 			raise ConfigError('config file not found: %s' % config_path)
-		file_values = {}
+		file_values, odd = {}, []
 	else:
-		file_values = _read_config_file(config_path, wrong)
+		text = _read_config(config_path)[1]
+		file_values, odd = _config_values(text, config_path, wrong), _config_oddities(text, config_path)
 	settings = Settings()
 	settings.raw = args
 	settings.config_path = config_path
+	settings.odd = odd
 	settings.config_has_patterns = bool(file_values.get('pattern_file'))
 	settings.config_open = _holds_secret(file_values) and bool(os.stat(config_path).st_mode & stat.S_IROTH)
 	for key, value in file_values.items():
@@ -1620,10 +1653,10 @@ def _set_in_config(text, changes):
 		level = indent
 		header = parser.SECTCRE.match(clean)
 		if header:
-			section, key = header.group('header'), None
+			section, key = _config_name(header.group('header')), None
 		else:
 			# the reader read this text before, so every other line sets a key
-			key = parser.OPTCRE.match(clean).group('option').rstrip().lower()
+			key = _config_name(parser.OPTCRE.match(clean).group('option'))
 			where[(section, key)] = [index]
 		last[section] = (index, line[:indent])
 	replaced, added, appended = {}, {}, []
@@ -2913,7 +2946,7 @@ def capture_messages(command_to_run, patterns, capture_time=300, output_folder=D
 								matcher = _as_matcher(new_patterns)
 								always_matcher = _as_matcher(new_always) if new_always else None
 								_journal(syslog.LOG_INFO, 'reloaded patterns: %d regex, %d plain%s' % (
-									len(matcher.regexes), len(matcher.substrings) + len(matcher.globs),
+									len(matcher.regexes), len(set(pattern for _test, pattern in matcher.substrings + matcher.globs)),
 									', always_notify too' if always_matcher else ''))
 
 					line_time = read_time
@@ -4616,7 +4649,7 @@ def main(argv=None):
 		parser.error(str(exc))
 	if not resolved.pattern_file and not (args.install_service or args.print_unit):
 		parser.error('pattern file or directory required (for example /etc/firewatcher/patterns.d)')
-	for row in userinfo_warnings(resolved):
+	for row in resolved.odd + userinfo_warnings(resolved):
 		print(row, file=sys.stderr)
 	if resolved.config_open and not args.install_service:  # an install takes that access off itself
 		print(f"Warning: every local user can read {resolved.config_path}, which holds a secret (the ntfy URL, a token or the API "

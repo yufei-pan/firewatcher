@@ -27,7 +27,7 @@ firewatcher /etc/firewatcher/patterns.d
 firewatcher -t 300 -o /var/log/captured_messages/ /etc/firewatcher/patterns.d
 ```
 
-A directory argument loads every non-hidden pattern file inside it. Files ending in `.regex` are compiled as regular expressions. Any other pattern file is treated as fnmatch (bash-like) substrings, with `*` added on both ends. Lines starting with `#` are comments; to match text that starts with `#`, such as the kernel's `#PF:`, write `[#]PF:` in a plain file or `\#PF:` in a `.regex` file. Matching is case-sensitive; for a case-insensitive pattern, put it in a `.regex` file with `(?i)` in front. A `.regex` pattern is tried on every line anybody logs, so write it to take time in proportion to the line: between two parts, say what may stand there, as `examples/nvme_failure.regex` does, or how much of it (`.{0,200}`), rather than `.*` after a start that one line can hold many times. The `nvme_failure.regex` that an install of 1.82 or earlier wrote is read as the one of now, which matches the same lines.
+A directory argument loads every non-hidden pattern file inside it. Files ending in `.regex` are compiled as regular expressions. Any other pattern file is treated as fnmatch (bash-like) substrings, with `*` added on both ends. Lines starting with `#` are comments; to match text that starts with `#`, such as the kernel's `#PF:`, write `[#]PF:` in a plain file or `\#PF:` in a `.regex` file. A plain pattern with `[...]` in it also matches its own text, so a line copied from the log (`mce: [Hardware Error]: Machine check`) works as it is. Matching is case-sensitive; for a case-insensitive pattern, put it in a `.regex` file with `(?i)` in front. A `.regex` pattern is tried on every line anybody logs, so write it to take time in proportion to the line: between two parts, say what may stand there, as `examples/nvme_failure.regex` does, or how much of it (`.{0,200}`), rather than `.*` after a start that one line can hold many times. The `nvme_failure.regex` that an install of 1.82 or earlier wrote is read as the one of now, which matches the same lines.
 
 `firewatcher` exits with an error when no pattern loads, for example when a pattern path is mistyped or every regex is invalid, instead of running while matching nothing.
 
@@ -223,7 +223,7 @@ events_token =
 always_notify =
 ```
 
-`patterns` and `always_notify` are one path per line, or comma-separated. Positional pattern arguments replace the `patterns` list.
+`patterns` and `always_notify` are one path per line, or comma-separated. Positional pattern arguments replace the `patterns` list. Section names count in any case, `capture-time` is `capture_time`, and a pair of quotes around a path is dropped. At a start and at an install, a line on stderr names a key that is no setting (`always_notify` under `[watch]`), and a path or text that took in an indented line after it; neither stops anything.
 
 A value of the wrong kind or out of its range under `[watch]` stops `firewatcher` at startup: a negative time or count, `capture_time` over 7 days or `capture_time_max` over 30 days, `min_free_percent` outside 0–50, `purge_interval` or `resume_max` over 30 days, `buffer_max_mb` outside 1–65536.
 
@@ -298,6 +298,8 @@ Upgrade if you count on a push for a kill: it now comes within a second of the l
 - **A mistake under `[llm]` or `[notify]` no longer stops the capturing:** it turns off what the setting is for, with one error line in the journal, where 1.83 ended (and under a unit was started again every 5 seconds). Look for `going on without` after a change there. An install still refuses such a config ([Config file](#config-file)).
 - **A start with no saved position reads from the boot** when that was less than `--resume-max` (an hour) ago, where 1.83 read the last 20 lines. On a node that keeps nothing from one boot to the next, each boot now gives a capture of what the kernel logged then (the example patterns match its first line, `Linux version`).
 - **An install looks whether the service stays up,** 3 seconds after its start. One that ended is a failed install now (a line that says so, and a non-zero exit); over a service that ran before, its old unit is put back and started, as after a failed restart. 1.83 said `Enabled and started` and left it to be started again every 5 seconds. An install also names what the unit it replaces had and the new one has not, and restarts a service whose unit is not in `/etc/systemd/system`.
+- **Lines in the config that 1.83 read past now count:** `[LLM]` is `[llm]`, `capture-time` is `capture_time`, and `output_folder = "/mnt/x"` is that folder, not one with quotes in its name. Look for such lines before you restart, as they take effect then. A key that is no setting is named at start (`... is not a setting of firewatcher, so it does nothing`).
+- A plain pattern copied from a log line with `[...]` in it matches that line ([Quick start](#quick-start)); 1.83 read the brackets as a class of characters only.
 - After a kill or a power cut, the capture that was open is told by its lines, without the model.
 - The position file holds what is not told under the keys `owed` and `unlisted`, no longer under `alert`; 1.84 reads 1.83's, and 1.83 reads past the new ones.
 

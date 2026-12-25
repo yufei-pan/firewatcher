@@ -307,7 +307,7 @@ def test_print_unit_without_patterns_names_only_the_config():
 
 def test_unreadable_and_duplicate_config(tmp_path):
     with pytest.raises(fw.ConfigError, match='cannot read'):
-        fw._read_config_file(str(tmp_path / 'missing.conf'))
+        fw._read_config(str(tmp_path / 'missing.conf'))
     conf = tmp_path / 'dup.conf'
     conf.write_text('[watch]\na = 1\n[watch]\nb = 2\n')
     with pytest.raises(fw.ConfigError, match='cannot read'):
@@ -326,6 +326,49 @@ def test_a_section_header_is_read_the_same_on_every_python(tmp_path):
     conf = tmp_path / 'fw.conf'
     conf.write_text(text)
     assert fw.resolve_settings(parse_cli(['--config', str(conf), 'p.txt']), environ={}).notify_enabled is True
+
+
+@pytest.mark.parametrize('text, read', [
+    ('[LLM]\nModel = m\n[ Watch ]\ncapture-time = 7\n', {'llm_model': 'm', 'capture_time': 7}),
+    ('[watch]\ncapture_time = 5\ncapture-time = 6\n[WATCH]\ncapture_time = 7\n', {'capture_time': 7}),  # the last counts
+    ('[watch]\noutput_folder = "/mnt/x"\nfallback_folder = \'\'\npatterns = "/a", /b\n\t\'/c\'\n',
+     {'output_folder': '/mnt/x', 'fallback_folder': '', 'pattern_file': ['/a', '/b', '/c']}),
+    ('[watch]\noutput_folder = "/mnt/x\nlog_file = "\npatterns = \'\'\n', {'output_folder': '"/mnt/x', 'log_file': '"', 'pattern_file': []}),
+    ('[notify]\ntoken = "secret"\n[llm]\nnotes = "quiet" at night\n', {'ntfy_token': '"secret"', 'llm_notes': '"quiet" at night'}),
+])
+def test_a_config_is_read_as_it_is_meant(text, read):
+    # 1.83 read [LLM] and capture-time as nothing, and "/mnt/x" as a folder of that name under /
+    assert fw._config_values(text, 'fw.conf') == read and fw._config_oddities(text, 'fw.conf') == []
+
+
+@pytest.mark.parametrize('spelled', ['[LLM]\nBase-URL = http://old/v1\n', '[llm]\nbase_url = http://old/v1\n'])
+def test_an_install_writes_a_setting_over_its_own_line_however_that_is_spelled(tmp_path, spelled):
+    conf = tmp_path / 'fw.conf'
+    conf.write_text('[watch]\npatterns = %s\n%smodel = m\n' % (P, spelled))
+    rc, _unit = install_over(conf, ['--llm-base-url', 'http://new/v1'], tmp_path / 'units')
+    assert rc == 0 and 'old' not in conf.read_text() and conf.read_text().count('http://new/v1') == 1
+    assert fw._config_values(conf.read_text(), 'fw.conf')['llm_base_url'] == 'http://new/v1'
+
+
+def test_what_a_config_does_not_do_is_named_at_start_and_at_an_install_without_its_value(tmp_path, monkeypatch, capsys):
+    text = ('[watch]\npatterns = %s\nalways_notify = /private\n[notify]\nevents_token =\n always_notify = /private\n'
+            '[llm]\nnotes = one\n two\nnote = three\n[mail]\nto = private@example\n' % P)
+    conf = tmp_path / 'fw.conf'
+    conf.write_text(text)
+    monkeypatch.setattr(fw, '_watch', lambda resolved: 0)
+    for route in ([], ['--print-unit']):
+        assert fw.main(['--config', str(conf)] + route) == 0
+        assert capsys.readouterr().err.splitlines()[:3] == [
+            'Warning: %s: %s' % (conf, line) for line in (
+                'watch.always_notify is not a setting of firewatcher, so it does nothing',
+                'notify.events_token took in the line after it, which is indented',
+                'mail.to is not a setting of firewatcher, so it does nothing')]
+
+
+def test_a_config_an_install_writes_has_nothing_odd_in_it():
+    settings = fw.Settings()
+    settings.pattern_file, settings.always_notify = ['/a', '/b'], ['/c', '/d']
+    assert fw._config_oddities(fw.render_config_text(settings), 'fw.conf') == []
 
 
 def test_install_fills_empty_patterns_and_reports_config_write_errors(tmp_path, monkeypatch, capsys):
