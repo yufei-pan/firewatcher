@@ -105,7 +105,7 @@ Installed from a clone, a venv, `pipx` or `uv tool` in a home folder, or from a 
 
 `systemctl reload firewatcher` reloads the pattern files without a restart; see SIGHUP above.
 
-Captures, their month folders, `journal.log` and the archives are for the user firewatcher runs as and for the folder's group; other users get no access, whatever the umask, as the journal they copy from is not for them either. The group gets what the umask gives it (read, under systemd's default). To let a group read them, here `adm`, give it the folder and the setgid bit, which passes the group on to whatever is made there:
+Captures, their month folders, `journal.log` and the archives are for the user firewatcher runs as and for the folder's group; other users get no access, whatever the umask, as the journal they copy from is not for them either. The group gets what the umask gives it (read, under systemd's default). To let a group read them, here `adm`, give it the folder and the setgid bit, which passes the group on to whatever is made there (the fallback folder the same way, with `/var/lib/firewatcher`, which holds it):
 
 ```bash
 sudo chgrp -R adm /var/log/captured_messages
@@ -265,8 +265,26 @@ Captures are posted whatever `push` says, so the service sees them all. Any 2xx 
 
 ## Upgrading to 1.83 from 1.82
 
-Nothing to change, unless a script reads the patterns out of firewatcher's startup lines. What is different:
+Upgrade if others have accounts on the host, if its logs carry text from outside, or if the output folder is a share: from 1.83 captures and secrets are read only by those you choose, and what a log line costs, and what it can do to whoever reads it, has a limit. After it, close the folders that are there, unless everybody is meant to read them:
 
+```bash
+sudo systemctl restart firewatcher
+sudo chmod o-rwx /var/log/captured_messages /var/lib/firewatcher/captured_messages
+```
+
+What is different:
+
+- **Captures are no longer readable by every local user.** What firewatcher makes from now on (captures, month folders, `journal.log`, archives) is for the user it runs as and the group of the output folder, whatever the umask. A person or a script that reads captures as an ordinary user needs that group: [systemd service](#systemd-service) has the two commands. Folders that are there keep their mode, and a line at start names one that is open.
+- A line at start also names a config that holds a secret and that every local user can read, and an install names a place that others than root can change ([systemd service](#systemd-service)).
+- In captures, alerts and the journal, a color code in a log line is left out and any other control character but a tab is written as `\xNN`; patterns are matched against that text. A pattern that looks for such a character has to look for that text.
+- `nvme_failure.regex` takes time in proportion to the line and matches the same lines. The file an install wrote stays as it is and is read as the new pattern; in a copy with words of your own, put what [`examples/nvme_failure.regex`](https://github.com/yufei-pan/firewatcher/blob/master/examples/nvme_failure.regex) has between `\W` and the words in place of `.*`.
+- A line is matched in pieces of 64 KiB (1 MiB before), and the first 256 KiB of a journal message are read (4 MiB before). A journal entry counts as one line toward `--capture-line-count-max`, however many lines its message has. The lines kept before a match are written out as eight times `--buffer-max-mb` at the most.
+- The text a `.regex` pattern matched is shown as far as 200 characters: in titles, the event's `pattern`, `journal.log` and the capture's header. The echo of a match in the journal shows 500 characters of the line. The capture holds the line whole.
+- The body of a push or an event goes on, after its own lines, with the first line of every other pattern that matched in the capture, once for each user that wrote one; the model gets those lines too.
+- The alert of a capture that is open when firewatcher is killed, or when the host goes down, is sent at the next start (with the journal, not with a log file). It is kept in the position file, under the new key `alert`.
+- The log is read on whatever a model, ntfy or events server does: one worker sends every alert, in the order the captures ended. The timeouts are for a whole request, so a model that sends something now and then but needs longer than `[llm] timeout` in all now counts as failed: raise the timeout for it. The journal says `analysis skipped, N captures are waiting` where it said `queue full`.
+- A `journal.log` or month folder that is a link is not written through (the capture then goes to the fallback folder); the output folder itself may be one.
+- A key or token from the environment loses the line end of the file it came from, and is sent whole, however long it is.
 - `Monitoring ... for patterns:` and `Always notify for patterns:` say how many patterns were loaded (`1 regex, 17 plain`), as a reload does, no longer which: the pattern files say that. The lines held the patterns' text, so wherever firewatcher read them back without its tag (docker's journald driver without `--log-opt tag=firewatcher`, a unit that hides journald's socket, a log file that its own output goes into) it opened a capture of its own startup line at each start (GitHub issue #3). That no longer happens, whatever the lines are tagged. The echo of a match can still be read back there, so the tag is still worth setting ([Its own lines](#its-own-lines)).
 
 ## Upgrading to 1.82 from 1.81
