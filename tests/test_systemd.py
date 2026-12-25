@@ -475,6 +475,8 @@ def test_an_install_names_a_place_that_others_than_root_can_change_and_goes_on(t
     link.symlink_to(program)
     for path, mode in ((tmp_path, 0o755), (home, 0o755), (home / 'bin', 0o755), (program, 0o755)):
         os.chmod(str(path), mode)
+    module, checkout = tmp_path / 'firewatcher.py', tmp_path / 'checkout'
+    monkeypatch.setattr(fw, '__file__', str(module))
 
     def said(*command):
         args = parse_cli(['--install-service', '-o', str(tmp_path / 'out'), P])
@@ -491,12 +493,31 @@ def test_an_install_names_a_place_that_others_than_root_can_change_and_goes_on(t
                                   % (' '.join(str(word) for word in command), home))
     os.chmod(str(home), 0o1777)
     assert said(program) == ''
+    # the folder of a link, whatever it leads to, and the file a program only imports
+    checkout.mkdir()
+    (checkout / 'python3').symlink_to('/bin/sh')
+    os.chmod(str(checkout), 0o777)
+    assert 'can change %s:' % checkout in said(checkout / 'python3', program)
+    monkeypatch.setattr(fw, '__file__', str(checkout / 'firewatcher.py'))
+    (checkout / 'firewatcher.py').write_text('')
+    assert 'can change %s:' % checkout in said(program)
+    monkeypatch.setattr(fw, '__file__', str(module))
     os.chmod(str(program), 0o757)
     assert 'can change %s:' % program in said(program)
     if os.geteuid() == 0:
         os.chmod(str(program), 0o755)
         os.chown(str(home / 'bin'), 4321, -1)
         assert 'can change %s:' % (home / 'bin') in said(program)
+        # a group that may write, root's aside
+        os.chown(str(home / 'bin'), 0, 4321)
+        assert said(program) == ''
+        os.chmod(str(home / 'bin'), 0o775)
+        assert 'can change %s:' % (home / 'bin') in said(program)
+        os.chown(str(home / 'bin'), 0, 0)
+        assert said(program) == said(link) == ''
+        # a link that another user can put another in the place of
+        os.chown(str(link), 4321, -1, follow_symlinks=False)
+        assert 'can change %s:' % link in said(link)
 
 
 def test_install_service_writes_unit_and_seeds_examples(tmp_path):

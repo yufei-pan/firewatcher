@@ -112,8 +112,10 @@ def test_a_group_given_the_output_folder_reads_what_is_made_in_it(tmp_path):
     finally:
         os.umask(kept)
     (log,) = incident_logs(out)
-    made = {path: (stat.S_IMODE(path.stat().st_mode), path.stat().st_gid) for path in (log.parent, log, out / 'journal.log', out / '2020-01.tar.xz')}
-    assert made == {log.parent: (0o2750, group), log: (0o640, group), out / 'journal.log': (0o640, group),
+    # Linux passes the bit on to a folder made there; elsewhere what is made in a folder may take its group without it
+    bits = 0o7777 if sys.platform.startswith('linux') else 0o777
+    made = {path: (path.stat().st_mode & bits, path.stat().st_gid) for path in (log.parent, log, out / 'journal.log', out / '2020-01.tar.xz')}
+    assert made == {log.parent: (0o2750 & bits, group), log: (0o640, group), out / 'journal.log': (0o640, group),
                     out / '2020-01.tar.xz': (0o640, group)}
 
 

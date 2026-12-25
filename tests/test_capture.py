@@ -596,7 +596,7 @@ def test_an_output_folder_that_is_a_link_is_written_into(tmp_path):
     assert str(out / cap.relative_to(disk)) in (disk / 'journal.log').read_text()
 
 
-def test_a_pipe_in_the_place_of_journal_log_is_not_waited_for(tmp_path):
+def test_a_pipe_in_the_place_of_journal_log_is_neither_waited_for_nor_written_to(tmp_path):
     out = tmp_path / 'out'
     out.mkdir()
     os.mkfifo(str(out / 'journal.log'))
@@ -604,6 +604,13 @@ def test_a_pipe_in_the_place_of_journal_log_is_not_waited_for(tmp_path):
     src.write_text('HIT now\n')
     assert fw.main(['--filter_only', '--log-file', str(src), '-o', str(out), conftest.P]) == 0
     assert len([path for path in out.rglob('hit_*.log')]) == 1
+    # one that somebody reads takes nothing either
+    reader = os.open(str(out / 'journal.log'), os.O_RDONLY | os.O_NONBLOCK)
+    try:
+        assert fw.main(['--filter_only', '--log-file', str(src), '-o', str(out), conftest.P]) == 0
+        assert os.read(reader, 4096) == b''
+    finally:
+        os.close(reader)
 
 
 def test_a_capture_name_taken_since_it_was_looked_for_is_not_written(tmp_path):
@@ -1200,11 +1207,12 @@ def test_move_for_space_respects_the_fallback_floor_and_duplicates_nothing(tmp_p
 
 
 def test_a_line_bigger_than_the_room_moves_the_capture_first(tmp_path, monkeypatch):
-    lines = ['HIT now\n', 'small\n', 'huge ' + 'z' * 60_000 + '\n', 'after\n']
+    # 120,000 bytes in one piece
+    lines = ['HIT now\n', 'small\n', 'huge ' + '\u00e9' * 60_000 + '\n', 'after\n']
     disks = fast_capture(tmp_path, monkeypatch, lines, out_room=100_000)
     assert disks['out'].headroom_at(0.10) >= 0
-    moved = incident_logs(tmp_path / 'fallback')[0].read_text()
-    assert 'z' * 60_000 in moved and 'after' in moved
+    moved = incident_logs(tmp_path / 'fallback')[0].read_text(encoding='utf-8')
+    assert '\u00e9' * 60_000 in moved and 'after' in moved
 
 
 def test_capture_with_no_room_anywhere_is_not_saved(tmp_path, monkeypatch):
@@ -1261,8 +1269,7 @@ def test_context_buffer_memory_stays_bounded():
 
 
 def test_context_buffer_holds_no_more_text_than_eight_times_its_memory():
-    # long lines that repeat compress about 200 times, and a match writes all of the window out; lines of an ordinary
-    # length are kept as before: what they count for beside their text is more than an eighth of it
+    # lines of an ordinary length are kept as before: what they count for beside their text is more than an eighth of it
     long, ordinary = fw.ContextBuffer(10 ** 9, 1024 * 1024), fw.ContextBuffer(10 ** 9, 1024 * 1024)
     for seq in range(3000):
         long.append(float(seq), seq, 'x' * 9999 + '\n', False)

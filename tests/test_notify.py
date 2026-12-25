@@ -96,6 +96,14 @@ def test_lines_are_cut_only_to_their_share_of_the_body():
     assert pod in push_of(pod, KILL)[1] and pod in push_of(KILL, pod)[1]
 
 
+@pytest.mark.parametrize('count', [2, 28, fw.FIRST_LINES_MAX])
+def test_the_body_of_a_push_holds_the_start_of_every_line_it_names(count):
+    lines = ['2027-01-15T08:00:00+00:00 host app[1]: line %02d %s' % (n, 'x' * 5000) for n in range(count)]
+    text = fw._generated_push(dict(incident('cap.log', line=lines[0]), first_lines=dict(enumerate(lines))))[1]
+    body = fw._notify_body(text, '/var/log/captured_messages/2026-12/%s.log' % ('n' * 110))
+    assert len(body.encode('utf-8')) <= fw.NTFY_BODY_MAX and all(line[:50] in body for line in lines)
+
+
 def test_parse_llm_object_accepts_fences_and_embedded_json():
     fenced = fw._parse_llm_object('```json\n{"title": "T", "summary": "line\\nmore", "notify": false}\n```')
     assert fenced['notify'] is False
@@ -383,6 +391,58 @@ def test_behind_a_full_queue_the_next_capture_waits_and_none_is_lost(tmp_path, m
         dispatcher.submit(incident(tmp_path / 'cap.log', pattern='P%s' % index))
     dispatcher.close()
     assert told == ['box: P%s' % index for index in range(10)] and max(most) == 2
+
+
+@pytest.mark.parametrize('places', [64, 5], ids=['with room in the queue', 'with a full queue'])
+def test_a_stop_waits_as_long_as_one_capture_may_take_and_says_how_many_alerts_are_left(tmp_path, monkeypatch, places):
+    records = silence_syslog(monkeypatch)
+    gate = threading.Event()
+    monkeypatch.setattr(fw, 'ALERTS_WAITING_MAX', places)
+    monkeypatch.setattr(fw, 'send_ntfy', lambda *args: gate.wait(20))
+    settings = settings_from(tmp_path, '[notify]\nenabled = true\nntfy_url = https://ntfy.example/alerts\n')
+    settings.llm_timeout = settings.ntfy_timeout = 0.2
+    dispatcher = fw.IncidentDispatcher(settings)
+    for _ in range(6):  # one in hand and five that wait
+        dispatcher.submit(incident(tmp_path / 'cap.log'))
+    started = time.monotonic()
+    dispatcher.close()
+    assert time.monotonic() - started < 10
+    assert [item[1] for item in records if 'stopping' in item[1]] == ['firewatcher-self stopping with 6 alerts not sent']
+    gate.set()
+    dispatcher.queue.put(None)
+    dispatcher.thread.join(10)
+    # and nothing where all of them went out
+    del records[:]
+    dispatcher = fw.IncidentDispatcher(settings)
+    dispatcher.submit(incident(tmp_path / 'cap.log'))
+    dispatcher.close()
+    assert [item[1] for item in records] == ['firewatcher-self notification sent title=box: HIT']
+
+
+def test_a_line_that_cannot_be_printed_does_not_end_the_worker(tmp_path, monkeypatch):
+    records = silence_syslog(monkeypatch)
+    told = []
+    monkeypatch.setattr(fw, 'send_ntfy', lambda url, title, *args: told.append(title))
+
+    def full(*args, **kwargs):
+        raise OSError(28, 'No space left on device')
+
+    monkeypatch.setattr(fw, 'print', full)
+    dispatcher = fw.IncidentDispatcher(settings_from(tmp_path, '[notify]\nenabled = true\nntfy_url = https://ntfy.example/alerts\n'))
+    for index in range(3):
+        dispatcher.submit(incident(tmp_path / 'cap.log', pattern='P%s' % index))
+    dispatcher.close()
+    assert told == ['box: P0', 'box: P1', 'box: P2'] and len(records) == 3
+
+
+def test_a_request_goes_out_where_the_host_has_no_thread_to_give(monkeypatch):
+    def refuse(self):
+        raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(fw.threading.Thread, 'start', refuse)
+    assert fw._within(1, '%s sent'.__mod__, 'an alert') == 'an alert sent'
+    with pytest.raises(ZeroDivisionError):
+        fw._within(1, divmod, 1, 0)
 
 
 @pytest.fixture

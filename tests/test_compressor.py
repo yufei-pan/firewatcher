@@ -377,21 +377,28 @@ def test_a_stale_partial_archive_with_this_process_pid_is_removed_too(tmp_path):
         assert archive.getnames() == ['2020-01', '2020-01/x.log']
 
 
-def test_tar_writes_to_the_file_that_was_made_whatever_its_name_leads_to(tmp_path, monkeypatch):
+@pytest.mark.parametrize('put', [lambda path, target: path.symlink_to(target), lambda path, target: path.write_text('another'),
+                                 lambda path, target: os.mkfifo(str(path)), lambda path, target: None],
+                         ids=['a link', 'a file', 'a pipe', 'nothing'])
+def test_a_month_goes_only_for_the_archive_that_tar_wrote(tmp_path, monkeypatch, capsys, put):
     logs = month_dirs(tmp_path, '2020-01')
     target = tmp_path / 'elsewhere'
     target.write_text('as it was')
     partial = logs / ('2020-01.tar.xz.%d.partial' % fw.os.getpid())
-    real_run = fw.subprocess.run
+    real_run, codes = fw.subprocess.run, []
 
     def run(cmd, **kwargs):
         partial.unlink()
-        partial.symlink_to(target)
-        return real_run(cmd, **kwargs)
+        put(partial, target)
+        result = real_run(cmd, **kwargs)
+        codes.append(result.returncode)
+        return result
 
     monkeypatch.setattr(fw.subprocess, 'run', run)
     fw.Log_Compressor(str(logs), compressAfterMonths=1, deleteLogAfterMonths=0)
-    assert target.read_text() == 'as it was'
+    assert codes == [0] and target.read_text() == 'as it was'
+    assert (logs / '2020-01' / 'x.log').read_text() == 'x' and os.listdir(str(logs)) == ['2020-01']
+    assert 'failed' in capsys.readouterr().out
 
 
 def test_a_partial_archive_name_already_taken_is_never_written(tmp_path, monkeypatch):
