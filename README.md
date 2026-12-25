@@ -147,7 +147,7 @@ A log file that firewatcher's own output is written into directly (`StandardOutp
 |------|-------------|
 | `pattern_file …` | Pattern files or directories |
 | `--log-file` | Log file to follow (default: the journal when journald runs, else `/var/log/syslog`, else `/var/log/messages`) |
-| `-t`, `--capture-time` | Seconds of context after a match (default: 300) |
+| `-t`, `--capture-time` | Seconds of context after a match (default: 300; 0 counts as 1) |
 | `--capture-time-max` | Longest one capture may run, in seconds (default: 3600; 0 = no limit) |
 | `-o`, `--output-folder` | Where to write captures (default: `/var/log/captured_messages/`) |
 | `--fallback-folder` | Where a capture continues when the output folder cannot be written (default: `/var/lib/firewatcher/captured_messages/`; `''` disables) |
@@ -292,7 +292,7 @@ What is different:
   ```
 
   `smartd` logs the last two at every check (each half hour by default) while the disk is in that state; `-C 197+` in `smartd.conf` makes it log an increase of the pending sectors alone. `nvme_failure.regex` takes time in proportion to the line and matches the same lines; there is nothing to do for the file an install wrote, which is read as the new pattern. In a copy with words of your own, put what [`examples/nvme_failure.regex`](https://github.com/yufei-pan/firewatcher/blob/master/examples/nvme_failure.regex) has between `\W` and the words in place of `.*`.
-- A line is matched in pieces of 64 KiB (1 MiB before), and the first 256 KiB of a journal message are read (4 MiB before). A journal entry counts as one line toward `--capture-line-count-max`, however many lines its message has. The lines kept before a match are written out as eight times `--buffer-max-mb` at the most.
+- A line is matched in pieces of 64 KiB (1 MiB before), and the first 256 KiB of a journal message are read (4 MiB before). A journal entry counts as one line toward `--capture-line-count-max`, however many lines its message has. The lines kept before a match are written out as eight times `--buffer-max-mb` at the most. `--capture-time 0` counts as 1 second.
 - The text a `.regex` pattern matched is shown as far as 200 characters: in titles, the event's `pattern`, `journal.log` and the capture's header. The echo of a match in the journal shows 500 characters of the line. The capture holds the line whole.
 - The body of a push or an event goes on, after its own lines, with the first line of every other pattern that matched in the capture, once for each user that wrote one; the model gets those lines too.
 - The alert of a capture that is open when firewatcher is killed, or when the host goes down, is sent at the next start (with the journal, not with a log file). It is kept in the position file, under the new key `alert`.

@@ -390,6 +390,15 @@ def test_capture_time_max_default_matches_cli():
     assert defaults['capture_time_max'].default == fw.DEFAULT_CAPTURE_TIME_MAX == fw.Settings().capture_time_max
 
 
+def test_with_a_window_of_0_the_echo_of_a_match_stays_in_its_capture(tmp_path, monkeypatch):
+    # its own output comes back in the log it reads, with nothing that tells it, 0.1 s after it was printed
+    clock = Clock(1_000_000.0)
+    monkeypatch.setattr(fw.time, 'time', clock.time)
+    lines = [('HIT 1\n', 0), ('  Matched pattern: *HIT*\n', 0.1), ('  Matched line:    HIT 1\n', 0), ('HIT 2\n', 5)]
+    first, second = incident_logs(run_scripted(tmp_path, monkeypatch, ScriptedPopen(lines, clock=clock), capture_time=0))
+    assert '-> Matched line:    HIT 1' in first.read_text() and 'Matched line:    HIT 2' in second.read_text()
+
+
 # --- unwritable output folder ---
 
 def test_unwritable_output_folder_falls_back_and_keeps_running(tmp_path, monkeypatch):

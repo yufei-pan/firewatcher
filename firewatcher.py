@@ -2935,8 +2935,9 @@ def capture_messages(command_to_run, patterns, capture_time=300, output_folder=D
 						if opened and journal_position is not None:
 							# Now that the capture holds the match, a crash repeats this capture after the restart rather than losing it.
 							journal_position.save(read_time)
-						# If a match is found, set to capture the next capture_time seconds
-						capture_until = read_time + capture_time
+						# If a match is found, set to capture the next capture_time seconds; 1 where it is 0, so that the echo of the match,
+						# where it comes back in what is read, falls into this capture and opens none
+						capture_until = read_time + (capture_time or 1)
 						if capture_ends_by is not None:
 							capture_until = min(capture_until, capture_ends_by)
 						if captured_line_counter > capture_line_count_max:
@@ -3679,7 +3680,7 @@ def build_parser():
 	parser.add_argument('--log-file', type=str, help='Path to the log file to monitor. Default: the journal (journalctl) when journald runs, else /var/log/syslog, else /var/log/messages.')
 	# Never implemented; still accepted so existing units that pass it keep starting.
 	parser.add_argument('--workers', type=int, default=1, help=argparse.SUPPRESS)
-	parser.add_argument('-t','--capture-time', type=int, default=None, help='Time in seconds to capture logs after a match. Default: 300 seconds.')
+	parser.add_argument('-t','--capture-time', type=int, default=None, help='Time in seconds to capture logs after a match (0 counts as 1). Default: 300 seconds.')
 	parser.add_argument('--capture-time-max', type=int, default=None, help='Longest one capture may run, in seconds, however often its pattern repeats. A later match starts a new capture. 0 disables. Default: %d.' % DEFAULT_CAPTURE_TIME_MAX)
 	parser.add_argument('-o','--output-folder', type=str, default=None, help='Output folder for matched logs. Default: /var/log/captured_messages/')
 	parser.add_argument('--fallback-folder', type=str, default=None, help='Where a capture continues when the output folder cannot be written, such as a dead NFS mount. An empty string disables it. Default: %s' % DEFAULT_FALLBACK_FOLDER)
