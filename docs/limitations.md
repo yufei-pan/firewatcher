@@ -36,70 +36,31 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   these were three entries, as the startup line held the patterns' text and was read back as an incident at every start;
   1.83 prints how many patterns there are instead, which also ends the case of C817 (systemd's own child before the exec).
 
-### A unit's other stream settings no longer apply to firewatcher's own lines
+### firewatcher's own journal stream is not the one its unit was given
 - Kind: known limitation
-- What the operator sees: from 1.81 firewatcher's own journal stream carries a unit's defaults (priority info, facility
-  daemon, a `<N>` prefix read as a line's level) and asks for no copy of its own, so in a unit with `SyslogLevel=`,
-  `SyslogFacility=`, `SyslogLevelPrefix=no`, or `+console` or `kmsg` in `StandardOutput=` or `StandardError=`, the lines
-  it prints and its children's are stored at `PRIORITY=6` and `SYSLOG_FACILITY=3`, and the unit's console and kernel-log
-  copies of them are gone. journald.conf's own `ForwardToSyslog=`, `ForwardToKMsg=` and `ForwardToConsole=` still apply
-  to them, as to any stream (journald combines a stream's flags with its own; EL7's default has `ForwardToSyslog=yes`).
-  What it sends through `syslog(3)` (a capture error among it) keeps its own level (a capture error is stored at
-  `PRIORITY=3`), as in 1.80. Measured on real systemd 257 and 239 units with `SyslogLevel=warning`,
-  `SyslogFacility=local0`, `SyslogLevelPrefix=no` and `StandardOutput=journal+console` (2026-12-15): 1.80's lines were
-  stored at `PRIORITY=4` and `SYSLOG_FACILITY=16` and all 16 reached the console; 1.81's at 6 and 3, none on the console
-  (journald.conf's `ForwardToConsole=` was off); `journalctl -u` found 14 lines of each, and each opened its one capture on another
-  program's line. No line firewatcher prints starts with `<N>`, so `SyslogLevelPrefix=no` changed nothing measurable. The
-  tag itself (`SyslogIdentifier=`) is the change 1.81 is for. Settings journald applies by the unit's cgroup
-  (`LogLevelMax=`, `LogExtraFields=`) were not measured.
-- Why: journald takes these settings from the first lines of a stream, which systemd writes for the stream it gives the
-  unit; firewatcher cannot read them back from that stream, and reading them from the unit's settings would copy
-  systemd's rules for them into firewatcher.
-- Revisit when: an operator needs firewatcher's lines at another level or facility, or on the console.
-- Approved: chief's decision C843, 2026-12-15 (not the user's words; the user may reverse it): option (A), a known
-  limitation named in the README and in the upgrade notes. Undo: "hold firewatcher's own journal stream until a unit's
-  stream settings can be kept".
-
-### On systemd 219, a unit not run as root has firewatcher's last lines without the unit
-- Kind: known limitation
-- What the operator sees: on systemd 219 (EL7), in a unit run as another user (`User=`), firewatcher's last lines
-  (`Exiting.`, `Processed ... lines.`) that journald reads only after firewatcher has exited (journald busy at the stop)
-  carry no unit, so `journalctl -u UNIT` misses them; `journalctl -t firewatcher` finds them. Measured 2026-12-15 on a
-  journald 219 started by hand that takes a stream's unit as systemd 219 does, with journald held until the process was
-  gone: run as root, 3 of 3 such lines carried the unit (1.80 3 of 3); run as user 99, none did (1.80 3 of 3, through
-  the stream systemd gave the unit). Last lines journald reads while firewatcher still runs carry the unit either way (45
-  of 45 as root, 15 of 15 as user 99, at normal timing), and journald 239 and 257 keep the unit on all of them.
-- Why: journald 219 reads a unit from the process's cgroup, which is gone once the process has exited, and then takes
-  the unit the stream names, but only from a stream opened by root. firewatcher's own stream names its unit, and is
-  opened by firewatcher, as the user the unit runs it as.
-- Revisit when: an operator on EL7 runs firewatcher as another user and needs `journalctl -u` to find its last lines.
-- Approved: chief's decision C844, 2026-12-15 (not the user's words; the user may reverse it): a known limitation for a
-  unit not run as root on systemd 219, with `journalctl -t firewatcher` as its way out; a unit run as root keeps the unit
-  through the stream's header. Undo: "take the 219 unit-name header out and accept the late lines without a unit as a
-  known limitation".
-
-### Without CAP_NET_ADMIN, firewatcher's own stream has the kernel's default send buffer
-- Kind: known limitation
-- What the operator sees: systemd gives a unit's stream an 8 MiB send buffer, which the kernel doubles (16,777,216
-  bytes), when it connects the unit's output (`fd_inc_sndbuf`; measured on systemd 257 with units run as root and as
-  nobody, 2026-12-15); firewatcher asks the same for its own stream with `SO_SNDBUFFORCE`, which needs `CAP_NET_ADMIN`.
-  A unit run as another user (`User=`), or as root where that capability is taken away (`CapabilityBoundingSet=`, a
-  container without it), gets the kernel's default (`net.core.wmem_default`, 212,992 bytes on most hosts). Measured
-  2026-12-15 on firewatcher's own stream in real systemd 239 and 257 units: 16,777,216 bytes run as root, 212,992 run as
-  nobody. While journald does not read (paused, or slow in a burst), a print then blocks after about 27,600 bytes of
-  100-byte lines (measured on the default, 2026-12-15) and firewatcher waits until journald reads again; nothing is
-  lost.
-- Why: the kernel lets only a process with `CAP_NET_ADMIN` pass `net.core.wmem_max`.
-- Revisit when: an operator sees firewatcher stall behind a journald that does not read.
-- Approved: chief's decision C845, 2026-12-15 (not the user's words; the user may reverse it): a known limitation for a
-  unit not run as root. Undo: "leave the smaller send buffer of a unit not run as root an open finding".
-- Widened: chief's decision C855, 2026-12-15 (not the user's words; the user may reverse it): a unit without
-  `CAP_NET_ADMIN` (not run as root, or root without that capability, as under a `CapabilityBoundingSet=` that drops it or
-  in a container without it), the same cause. The unit `--install-service` writes runs as root with the capability.
-  Undo: "leave root without CAP_NET_ADMIN an open finding".
-- Confirmed: chief's decision C860, 2026-12-15 (not the user's words; the user may reverse it): C845 and C855 stand on
-  the measured figure above (a print blocks after about 27,600 bytes of 100-byte lines, about 276 lines); the question
-  had named about 212 KB, the buffer's size. Undo: "leave the smaller send buffer of a unit without CAP_NET_ADMIN an open finding".
+- What the operator sees: from 1.81, where firewatcher's output is the stream journald made for it (a unit's by default),
+  it prints to a stream of its own under the tag `firewatcher`. Three things of the unit's stream do not come with it:
+  - **The unit's other settings.** `SyslogLevel=`, `SyslogFacility=`, `SyslogLevelPrefix=no` and a `+console` or `kmsg`
+    copy do not apply to what it and its children print: the lines are stored at `PRIORITY=6` and `SYSLOG_FACILITY=3`, and
+    no copy goes to the console or the kernel log (measured on systemd 239 and 257). journald.conf's own `ForwardTo...=`
+    settings still apply, and what it sends through `syslog(3)`, a capture error among it, keeps its own level.
+    `LogLevelMax=` and `LogExtraFields=` were not measured.
+  - **On systemd 219 (EL7), the unit's name on the last lines of a unit not run as root** (`User=`): what journald reads
+    only after firewatcher has exited (`Exiting.`, `Processed ... lines.`, when journald is busy at the stop) is missing
+    from `journalctl -u UNIT`; `journalctl -t firewatcher` finds it. Lines read while it runs carry the unit.
+  - **Without `CAP_NET_ADMIN` (a unit not run as root, or a container or `CapabilityBoundingSet=` that lacks it), the
+    8 MiB send buffer** that systemd gives a unit: the stream has the kernel's default (212,992 bytes on most hosts), so
+    while journald does not read, a print blocks after about 27,600 bytes of 100-byte lines (about 276 lines), and
+    firewatcher waits until journald reads again. Nothing is lost.
+  None of the three touches the unit that `--install-service` writes: it runs as root and sets none of those settings.
+- Why: systemd writes a unit's settings into the start of the stream it makes, where firewatcher cannot read them back, and
+  reading them from the unit would copy systemd's rules; journald 219 takes a unit's name from a stream only when root opened
+  it, and the process's cgroup is gone once it has exited; the kernel lets only `CAP_NET_ADMIN` pass `net.core.wmem_max`.
+- Revisit when: an operator needs one of the three, or the part needs another fix. Since the startup lines hold no pattern
+  (1.83), the stream only keeps the echo of a match from being read back in a unit written by hand without the tag, so
+  taking the stream out, which ends this entry, is then to be weighed before another fix.
+- Approved: chief's decisions of 2026-12-15, not the user's words (each undo is in docs/progress/questions-decided.md): C843
+  (the settings), C844 (the 219 unit's name), C845, widened by C855 and confirmed by C860 (the send buffer).
 
 ### On systemd 229 and older, some mount paths are written wrong
 - Kind: known limitation
