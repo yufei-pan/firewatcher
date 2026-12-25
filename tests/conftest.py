@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import types
 from pathlib import Path
 
@@ -77,10 +78,15 @@ def isolated_firewatcher_config(tmp_path, monkeypatch):
     # R2 as where firewatcher's own stream could not be opened (the module's value until main() runs), whatever a main()
     # run by an earlier test left: R2 takes the PID unless a test says not
     monkeypatch.setattr(fw, '_output_untagged', True)
+    # a host that has been up for ten days, however long the machine running the tests has been: a start with no saved
+    # position then reads the last lines
+    monkeypatch.setattr(fw, '_uptime', lambda: 864000.0)
     # whatever the modes of the folders the tests and their Python are in
     monkeypatch.setattr(fw, '_place_others_can_change', lambda command: None)
     # an install that leaves its unit_dir out writes here, not into /etc/systemd/system
     monkeypatch.setattr(fw, 'SYSTEMD_UNIT_DIR', str(tmp_path / 'system'))
+    # the doubles of systemctl know at once whether the service stays up
+    monkeypatch.setattr(fw, 'START_LOOK', 0)
     monkeypatch.delenv(fw.LLM_API_KEY_ENV, raising=False)
     monkeypatch.delenv(fw.NTFY_TOKEN_ENV, raising=False)
     monkeypatch.delenv(fw.EVENTS_TOKEN_ENV, raising=False)
@@ -157,6 +163,14 @@ def ok_systemctl(*cmd):
     class R:
         returncode = 0
     return R()
+
+
+def filter_only_in_config(tmp_path):
+    """--config of a file that says filter_only: a run that ends with its input and does all that a watch does, which a typed
+    --filter-only does not (it only captures and prints)."""
+    conf = tmp_path / 'filter_only.conf'
+    conf.write_text('[watch]\nfilter_only = true\n')
+    return ['--config', str(conf)]
 
 
 def exec_start_words(unit):
@@ -239,6 +253,36 @@ def capture(tmp_path, lines, pattern='HIT', regex=False, **kw):
     return out
 
 
+def finished(path='/tmp/cap.log', pattern='HIT', line='HIT now', **extra):
+    """A finished capture as the capture loop hands it to the notifier, on a host named box: line opened it."""
+    return dict({'path': None if path is None else str(path), 'pattern': pattern, 'matched_line': line, 'hostname': 'box',
+                 'first_lines': {(pattern, None): line}, 'untold': {line: (pattern, [pattern, None])}}, **extra)
+
+
+def kill_alert(line='HIT now', label='HIT', others=(), incident=None):
+    """The alert of a line that matched always_notify in a capture."""
+    return fw._alert(incident or finished(), label, [line] + list(others), True, [[label, None]])
+
+
+def tell(settings, *incidents, **kw):
+    """A notifier that was handed these captures and owes these alerts, and was closed: each capture is judged, the alerts told."""
+    worker = fw.IncidentDispatcher(settings)
+    worker.owe(list(kw.get('alerts', ())))
+    for incident in incidents:
+        worker.submit(incident)
+    worker.close()
+    return worker
+
+
+def old_month(out, name='2001-01'):
+    """A month folder with a capture in it, both last changed two days ago, as one that is over is."""
+    folder, then = out / name, time.time() - 2 * 86400
+    folder.mkdir(parents=True)
+    (folder / 'old.log').write_text('old\n')
+    for path in (folder / 'old.log', folder):
+        os.utime(str(path), (then, then))
+
+
 def incident_logs(out):
     # in the order they were opened: name_SECOND.log, then name_SECOND-1.log, name_SECOND-2.log, ...
     def opened(path):
@@ -264,6 +308,11 @@ class Clock:
 
     def time(self):
         return self.t
+
+    def install(self, monkeypatch):
+        """Both clocks firewatcher reads go by this one: the time of day, and the one it measures intervals by."""
+        monkeypatch.setattr(fw.time, 'time', self.time)
+        monkeypatch.setattr(fw.time, 'monotonic', self.time)
 
 
 _FEEDS = {}  # the descriptor firewatcher reads: its Feed

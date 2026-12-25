@@ -54,15 +54,12 @@ def test_render_unit_file_has_the_unit_settings_and_names_only_the_config():
     parsed = parse_cli([
         '--print-unit',
         '-o', '/mnt/logs/captured_messages',
-        '--requires-mounts-for', '/mnt/logs/captured_messages',
         '/etc/firewatcher/patterns.d',
     ])
     unit = fw.render_unit_file(parsed, command=['/usr/local/bin/firewatcher'])
     assert 'Description=firewatcher:' in unit
     assert 'nebula' not in unit.lower()
-    assert 'After=systemd-journald.socket' in unit
-    assert 'RequiresMountsFor=/mnt/logs/captured_messages' in unit
-    assert 'remote-fs.target' in unit
+    assert 'After=systemd-journald.socket network-online.target mnt.mount mnt-logs.mount mnt-logs-captured_messages.mount ' in unit
     assert 'KillSignal=SIGINT' in unit
     assert 'ExecReload=/bin/kill -HUP $MAINPID' in unit
     assert 'Restart=always' in unit
@@ -102,19 +99,6 @@ def test_render_unit_quotes_a_config_path_with_spaces_and_specifiers(tmp_path):
     unit = fw.render_unit_file(parse_cli(['--print-unit', '--config', str(conf)]), command=['/bin/fw'])
     assert '"%s"' % str(conf).replace('%', '%%').replace('$', '$$') in unit
     assert exec_start_words(unit) == ['/bin/fw', '--config', str(conf)]
-
-
-def test_render_unit_repeatable_requires_mounts():
-    parsed = parse_cli([
-        '--print-unit',
-        '--requires-mounts-for', '/mnt/a',
-        '--requires-mounts-for', '/mnt/b',
-        P,
-    ])
-    unit = fw.render_unit_file(parsed, command=['/bin/fw'])
-    assert 'RequiresMountsFor=/mnt/a' in unit
-    assert 'RequiresMountsFor=/mnt/b' in unit
-    assert unit.count('remote-fs.target') == 1
 
 
 def test_unit_name_sanitized():
@@ -325,6 +309,10 @@ def test_the_unit_the_real_command_prints_runs_what_the_install_ran(tmp_path, ve
                              universal_newlines=True, timeout=120)
     assert printed.returncode == 0, printed.stderr
     words = exec_start_words(printed.stdout)
+    if how == 'venv -m':
+        # the module by the path this Python found it by: Rocky 8's 3.6 has a venv's lib64, a link to lib, first on sys.path
+        assert os.path.realpath(words[1]) == os.path.realpath(module)
+        expected = [python, words[1]]
     assert words == expected + ['--config', str(conf)]
     # the unit's command, as systemd runs it: no PATH lookup, its own folder no part of it
     env.pop('PYTHONPATH', None)
@@ -353,7 +341,7 @@ def test_a_copy_installs_through_the_installs_interpreter_whatever_its_mode_and_
     no_warning(capsys)
     assert exec_start_words((unit_dir / 'firewatcher.service').read_text()) == [
         sys.executable, str(copy), '--config', fw.DEFAULT_CONFIG_PATH]
-    assert [call[0] for call in calls] == ['daemon-reload', 'enable']
+    assert [call[0] for call in calls][:3] == ['daemon-reload', 'is-active', 'enable']
 
 
 @pytest.mark.parametrize('mode, first_line', [
@@ -379,42 +367,7 @@ def test_with_no_interpreter_path_the_install_runs_any_copy_through_the_executab
     no_warning(capsys)
     assert exec_start_words((unit_dir / 'firewatcher.service').read_text()) == [
         '/usr/bin/python3.11', str(copy), '--config', fw.DEFAULT_CONFIG_PATH]
-    assert [call[0] for call in calls] == ['daemon-reload', 'enable']
-
-
-@pytest.mark.parametrize('route', ['install', 'no-enable', 'no-enable-over-a-unit', 'print-unit'])
-def test_with_no_interpreter_known_at_all_no_route_makes_a_unit_with_an_empty_program(tmp_path, monkeypatch, capsys, route):
-    # sys.executable is empty and /proc/self/exe cannot be read: nothing a later deploy brings says what runs the file, and
-    # systemd rejects an ExecStart whose program is empty ("Empty path in command line"), so the install, --no-enable and
-    # --print-unit all refuse (exit 2, nothing written) with the remedy, which names the option that was run (a bare
-    # `python3 FILE` would start the monitor, not the install)
-    folder = tmp_path / 'a dir'  # (a space, which the hint's command line quotes)
-    folder.mkdir()
-    copy = a_copy(folder / 'firewatch', 0o755)
-    started_as(monkeypatch, [str(copy), '--install-service'], '')
-    kernel_exe(monkeypatch, None)
-    unit_dir = tmp_path / 'system'
-    unit = unit_dir / 'firewatcher.service'
-    if route == 'no-enable-over-a-unit':
-        unit_dir.mkdir()
-        unit.write_text(OLD_UNIT)
-    calls = []
-    options = {'install': '--install-service', 'no-enable': '--install-service --no-enable',
-               'no-enable-over-a-unit': '--install-service --no-enable', 'print-unit': '--print-unit'}[route]
-    problem = ("the unit would run %s with this process's Python, whose path is not known (sys.executable is empty and "
-               "/proc/self/exe cannot be read; start it as /path/to/python3 %s %s)" % (copy, shlex.quote(str(copy)), options))
-    flags = ['--no-enable'] if route.startswith('no-enable') else []
-    if route == 'print-unit':
-        assert fw.main(['--print-unit', '-o', str(tmp_path / 'captures'), P]) == 2
-    else:
-        args = parse_cli(['--install-service'] + flags + ['-o', str(tmp_path / 'captures'), P])
-        assert fw.install_service(args, systemd_available=True, unit_dir=str(unit_dir),
-                                  systemctl=systemctl_recorder(calls)) == 2
-        assert calls == []
-    captured = capsys.readouterr()
-    assert captured.err == problem + '\n' and captured.out == ''
-    assert not os.path.exists(fw.DEFAULT_CONFIG_PATH) and not os.path.exists(str(tmp_path / 'captures'))
-    assert (unit.read_text() == OLD_UNIT) if route == 'no-enable-over-a-unit' else not unit_dir.exists()
+    assert [call[0] for call in calls][:3] == ['daemon-reload', 'is-active', 'enable']
 
 
 @pytest.mark.skipif(not os.path.exists('/proc/self/exe'), reason='needs /proc')
@@ -597,22 +550,32 @@ def test_install_service_no_enable_skips_enable(tmp_path):
 class Systemctl(object):
     """A systemctl that records each call with whether the unit file and the config exist at that moment (and, in texts
     and configs, the unit file's and the config's text then, None when it is not there), and fails the calls
-    fails(cmd) names: with an exit status, or with the OSError a systemctl that cannot be run raises."""
+    fails(cmd) names: with an exit status, or with the OSError a systemctl that cannot be run raises. A service whose unit file
+    was not there is not running before a start. After one, each look at whether it still runs (looks) is answered by the next of
+    stays, 0 where none is left."""
 
-    def __init__(self, unit_path, fails=lambda cmd: 0):
+    def __init__(self, unit_path, fails=lambda cmd: 0, stays=()):
         self.unit_path, self.fails, self.calls, self.texts, self.configs = unit_path, fails, [], [], []
+        self.stays, self.looks, self.started, self.running = list(stays), [], False, os.path.exists(unit_path)
 
     def __call__(self, *cmd):
-        self.calls.append((cmd, os.path.exists(self.unit_path), os.path.exists(fw.DEFAULT_CONFIG_PATH)))
-        for path, texts in ((self.unit_path, self.texts), (fw.DEFAULT_CONFIG_PATH, self.configs)):
-            try:
-                with open(path) as handle:
-                    texts.append(handle.read())
-            except OSError:
-                texts.append(None)
-        outcome = self.fails(cmd)
+        if cmd[0] == 'is-active' and self.started:
+            self.looks.append(cmd)
+            outcome = self.stays.pop(0) if self.stays else 0
+        else:
+            self.calls.append((cmd, os.path.exists(self.unit_path), os.path.exists(fw.DEFAULT_CONFIG_PATH)))
+            for path, texts in ((self.unit_path, self.texts), (fw.DEFAULT_CONFIG_PATH, self.configs)):
+                try:
+                    with open(path) as handle:
+                        texts.append(handle.read())
+                except OSError:
+                    texts.append(None)
+            outcome = self.fails(cmd)
+            if cmd[0] == 'is-active' and not self.running:
+                outcome = outcome or 3
         if isinstance(outcome, BaseException):
             raise outcome
+        self.started = self.started or cmd[0] in ('enable', 'restart', 'start') and not outcome
 
         class Result:
             returncode = outcome
@@ -653,7 +616,7 @@ def test_a_failed_step_of_a_new_install_leaves_the_config_and_unit_and_the_same_
     assert fw.install_service(parse_cli(argv), systemd_available=True, unit_dir=str(unit_dir), systemctl=systemctl,
                               command=['/bin/sh']) == 7
     # no disable, no second reload, no start
-    assert systemctl.verbs() == (['daemon-reload'] if failing == 'daemon-reload' else ['daemon-reload', 'enable'])
+    assert systemctl.verbs() == (['daemon-reload'] if failing == 'daemon-reload' else ['daemon-reload', 'is-active', 'enable'])
     err = capsys.readouterr().err
     assert err.count('\n') == 1 and 'failed (exit 7): %s and %s are written' % (fw.DEFAULT_CONFIG_PATH, unit) in err
     assert 'run the same command again' in err and 'private-topic' not in err
@@ -677,8 +640,8 @@ OLD_UNIT = '[Service]\nExecStart=/bin/sh -t 60 --ntfy-url https://ntfy.example/o
 
 @pytest.mark.parametrize('running', [True, False])
 def test_a_failed_enable_over_a_unit_leaves_the_new_files_and_says_whether_the_old_service_runs(tmp_path, capsys, running):
-    # enable --now starts a unit that is stopped and leaves a running one alone, so a failure there (a mount the new unit
-    # needs that cannot be made) leaves its process running with the settings it started with. 1.74 put the old unit and
+    # enable --now starts a unit that is stopped and leaves a running one alone, so a failure there (a start that systemd
+    # refuses) leaves its process running with the settings it started with. 1.74 put the old unit and
     # config back; 1.75 puts back only the unit of a service that was running, and only where it names nothing but the
     # config. This one, as 1.73 and earlier wrote it over a config, has the settings on its ExecStart, where any local
     # user reads them; a service that is not running has nothing to put back for, so its line says nothing of it.
@@ -745,7 +708,7 @@ def test_an_install_without_a_unit_before_it_has_nothing_to_restart(tmp_path):
     systemctl = Systemctl(str(tmp_path / 'system' / 'firewatcher.service'))
     assert fw.install_service(parse_cli(['--install-service', str(tmp_path / 'p.d')]), systemd_available=True,
                               unit_dir=str(tmp_path / 'system'), command=['/bin/sh'], systemctl=systemctl) == 0
-    assert systemctl.verbs() == ['daemon-reload', 'enable']
+    assert systemctl.verbs() == ['daemon-reload', 'is-active', 'enable']
 
 
 def test_a_failed_restart_starts_the_service_again_with_the_new_files(tmp_path, capsys):
@@ -802,7 +765,7 @@ def unit_174(config_path, command=COMMANDS['1.74']):
     install replaces it. With a command of two words, as 1.78 writes it."""
     return ('[Unit]\nDescription=firewatcher: persist log context around incident patterns\nAfter=systemd-journald.socket '
             'network-online.target\nWants=network-online.target\n\n[Service]\nType=simple\nUser=root\nExecStart=%s --config '
-            '%s\nRestart=always\nRestartSec=5\nTimeoutStopSec=30\nKillSignal=SIGINT\nExecReload=/bin/kill -HUP $MAINPID\n'
+            '%s\nRestart=always\nRestartSec=5\nTimeoutStopSec=85\nKillSignal=SIGINT\nExecReload=/bin/kill -HUP $MAINPID\n'
             'StandardOutput=journal\nStandardError=journal\n\n[Install]\nWantedBy=multi-user.target\n'
             % (' '.join([fw._quote_unit_arg(command[0], program=True)] + [fw._quote_unit_arg(word) for word in command[1:]]),
                fw._quote_unit_arg(str(config_path))))
@@ -819,20 +782,20 @@ def over_a_174_unit(tmp_path, mode=0o640, form='1.74'):
     os.chmod(str(unit), mode)
     with open(fw.DEFAULT_CONFIG_PATH, 'w') as config:
         config.write('[watch]\npatterns = %s\n' % P)
-    return unit, old, parse_cli(['--install-service', '-t', '15', '--requires-mounts-for', '/mnt/nas'])
+    return unit, old, parse_cli(['--install-service', '-t', '15'])
 
 
-# what the line says of a unit that is put back: what its command line holds, the config it runs, and what it lacks
-PUT_BACK = "(its ExecStart has no flag but --config, so it runs the config it names, without this run's unit settings)"
+# what the line says of a unit that is put back: what its command line holds, and the config it runs
+PUT_BACK = '(its ExecStart has no flag but --config, so it runs the config it names)'
 
 
 @pytest.mark.parametrize('form', ['1.74', '1.78', '1.78-pypy', '1.78-platform-python'])
 def test_a_failed_enable_puts_back_the_old_unit_of_a_running_service_that_names_only_the_config_and_starts_nothing(
         tmp_path, capsys, form):
-    # The new unit needs a mount that cannot be made. 1.75 as first built left it, so a crash of the running service
+    # The new unit cannot be started. 1.75 as first built left it, so a crash of the running service
     # started the new unit, which failed, and the service stayed down; 1.74 put back both files. The old unit holds no
     # setting, so it goes back, by the same rename, and is loaded: the process enable --now left running runs on, and
-    # comes back with it after a crash, with the config's new settings and without the new unit's RequiresMountsFor=.
+    # comes back with it after a crash, with the config's new settings.
     # A unit 1.78 wrote (the interpreter and the file) is one too: without that, a failed reinstall over it stays down.
     unit, old, args = over_a_174_unit(tmp_path, form=form)
     systemctl = Systemctl(str(unit), lambda cmd: 3 if enabling(cmd) else 0)
@@ -840,7 +803,7 @@ def test_a_failed_enable_puts_back_the_old_unit_of_a_running_service_that_names_
                               systemctl=systemctl) == 3
     assert systemctl.verbs() == ['daemon-reload', 'is-active', 'enable', 'daemon-reload']
     # enable --now saw the new unit, the reload after it the old one, as it was, with its mode
-    assert 'RequiresMountsFor=/mnt/nas' in systemctl.texts[2] and systemctl.texts[3] == old
+    assert 'SyslogIdentifier=firewatcher' in systemctl.texts[2] and systemctl.texts[3] == old
     assert unit.read_text() == old and unit.stat().st_mode & 0o7777 == 0o640 and os.listdir(str(unit.parent)) == [unit.name]
     with open(fw.DEFAULT_CONFIG_PATH) as config:
         assert config.read() == '[watch]\npatterns = %s\ncapture_time = 15\n' % P
@@ -848,11 +811,11 @@ def test_a_failed_enable_puts_back_the_old_unit_of_a_running_service_that_names_
         'systemctl enable --now failed (exit 3): %s is written, %s is put back as it was %s, and firewatcher.service still '
         'runs with the settings it started with. When what stopped it is fixed, run the same command again\n'
         % (fw.DEFAULT_CONFIG_PATH, unit, PUT_BACK))
-    # the same command, run again once the mount works, writes the new unit and restarts the service with it
+    # the same command, run again once a start works, writes the new unit and restarts the service with it
     systemctl = Systemctl(str(unit))
     assert fw.install_service(args, systemd_available=True, unit_dir=str(unit.parent), command=['/bin/sh'],
                               systemctl=systemctl) == 0
-    assert 'RequiresMountsFor=/mnt/nas' in unit.read_text() and systemctl.verbs()[-1] == 'restart'
+    assert 'SyslogIdentifier=firewatcher' in unit.read_text() and systemctl.verbs()[-1] == 'restart'
 
 
 def test_a_unit_put_back_runs_the_config_it_names_where_the_install_changed_the_config(tmp_path, capsys):
@@ -862,35 +825,36 @@ def test_a_unit_put_back_runs_the_config_it_names_where_the_install_changed_the_
     unit, old, _args = over_a_174_unit(tmp_path)
     other = tmp_path / 'other.conf'
     other.write_text('[watch]\npatterns = %s\n' % P)
-    args = parse_cli(['--install-service', '--config', str(other), '--requires-mounts-for', '/mnt/nas'])
+    args = parse_cli(['--install-service', '--config', str(other)])
     systemctl = Systemctl(str(unit), lambda cmd: 3 if enabling(cmd) else 0)
     assert fw.install_service(args, systemd_available=True, unit_dir=str(unit.parent), command=['/bin/sh'],
                               systemctl=systemctl) == 3
     assert exec_start_words(systemctl.texts[2])[-1] == str(other)
     assert unit.read_text() == old and exec_start_words(old)[-1] == fw.DEFAULT_CONFIG_PATH != str(other)
-    err = capsys.readouterr().err
+    named, err = capsys.readouterr().err.splitlines()
+    assert named == 'The unit it replaces had --config %s, and this one has not' % fw.DEFAULT_CONFIG_PATH
     assert err == (
         'systemctl enable --now failed (exit 3): %s is written, %s is put back as it was %s, and firewatcher.service still '
-        'runs with the settings it started with. When what stopped it is fixed, run the same command again\n'
+        'runs with the settings it started with. When what stopped it is fixed, run the same command again'
         % (other, unit, PUT_BACK))
     assert 'new config' not in err
 
 
 def test_a_failed_enable_over_a_stopped_service_leaves_the_new_unit_and_puts_nothing_back(tmp_path, capsys):
     # A service that is not running gains nothing from the old unit: enable has made the link, so a put-back would leave the
-    # old unit enabled without the RequiresMountsFor= this run adds, and a boot would start it ungated, with the new
-    # config. The new unit stays, and the line says so as it does over no unit (nothing is "not put back").
+    # old unit enabled, and a boot would start it with the new config. The new unit stays, and the line says so as it does
+    # over no unit (nothing is "not put back").
     unit, old, args = over_a_174_unit(tmp_path)
     systemctl = Systemctl(str(unit), lambda cmd: 3 if enabling(cmd) or 'is-active' in cmd else 0)
     assert fw.install_service(args, systemd_available=True, unit_dir=str(unit.parent), command=['/bin/sh'],
                               systemctl=systemctl) == 3
     assert systemctl.verbs() == ['daemon-reload', 'is-active', 'enable']
-    assert 'RequiresMountsFor=/mnt/nas' in unit.read_text() and unit.read_text() != old
+    assert 'SyslogIdentifier=firewatcher' in unit.read_text() and unit.read_text() != old
     assert capsys.readouterr().err == (
         'systemctl enable --now failed (exit 3): %s and %s are written, and firewatcher.service is not started. When what '
         'stopped it is fixed, run the same command again, or: systemctl enable --now -- firewatcher.service\n'
         % (fw.DEFAULT_CONFIG_PATH, unit))
-    # the same command, run again once the mount works, starts it
+    # the same command, run again once what stopped it is gone, starts it
     systemctl = Systemctl(str(unit), lambda cmd: 3 if 'is-active' in cmd else 0)
     assert fw.install_service(args, systemd_available=True, unit_dir=str(unit.parent), command=['/bin/sh'],
                               systemctl=systemctl) == 0
@@ -926,6 +890,73 @@ def test_a_failed_restart_and_start_put_back_an_old_unit_that_names_only_the_con
         '%s, and firewatcher.service is started again with it. When what stopped it is fixed, run the same command again\n'
         % (fw.DEFAULT_CONFIG_PATH, unit, PUT_BACK))
     assert 'Enabled and' not in captured.out
+
+
+# systemctl answers a start as soon as the process is made, so an install looks once more whether the service still runs
+
+def test_a_service_that_ends_right_after_its_first_start_is_no_successful_install(tmp_path, capsys, monkeypatch):
+    # a Python that needs an environment of its own, or one that SELinux does not let systemd run: 1.83 said "Enabled and
+    # started" over a service that was started again every 5 s and captured nothing
+    slept = []
+    monkeypatch.setattr(fw, 'START_LOOK', 0.001)
+    monkeypatch.setattr(fw.time, 'sleep', slept.append)
+    unit = tmp_path / 'system' / 'firewatcher.service'
+    systemctl = Systemctl(str(unit), stays=[3])
+    argv = ['--install-service', P]
+    assert fw.install_service(parse_cli(argv), systemd_available=True, unit_dir=str(unit.parent), command=['/bin/sh'], systemctl=systemctl) == 3
+    assert systemctl.looks == [('is-active', '--quiet', '--', 'firewatcher.service')] and slept == [0.001]
+    captured = capsys.readouterr()
+    assert captured.err == (
+        'firewatcher.service is enabled, and ended right after its start (journalctl -u firewatcher.service says why): %s and %s '
+        'are written. When what stopped it is fixed, run the same command again\n' % (fw.DEFAULT_CONFIG_PATH, unit))
+    assert 'Enabled and' not in captured.out and unit.is_file()
+
+
+@pytest.mark.parametrize('stays, comes_back', [([3], True), ([3, 3], False)], ids=['the old one runs', 'nor does the old one'])
+def test_a_service_that_ends_right_after_its_restart_goes_back_to_the_unit_it_ran_with(tmp_path, capsys, stays, comes_back):
+    unit, old, args = over_a_174_unit(tmp_path)
+    systemctl = Systemctl(str(unit), stays=stays)
+    assert fw.install_service(args, systemd_available=True, unit_dir=str(unit.parent), command=['/bin/sh'], systemctl=systemctl) == 1
+    assert systemctl.verbs() == ['daemon-reload', 'is-active', 'enable', 'restart', 'daemon-reload', 'start']
+    assert unit.read_text() == systemctl.texts[-1] == old
+    captured = capsys.readouterr()
+    assert captured.err == (
+        'firewatcher.service ended right after its restart (journalctl -u firewatcher.service says why): %s is written, %s is put '
+        'back as it was %s%s\n' % (fw.DEFAULT_CONFIG_PATH, unit, PUT_BACK, ', and firewatcher.service is started again with it. When '
+                                   'what stopped it is fixed, run the same command again' if comes_back else
+                                   '; start it with: systemctl reset-failed -- firewatcher.service, then systemctl start -- '
+                                   'firewatcher.service; when what stopped it is fixed, run the same command again'))
+    assert 'Enabled and' not in captured.out
+
+
+def test_a_service_whose_unit_is_not_in_the_folder_of_the_install_is_restarted_too(tmp_path, capsys):
+    # its unit was removed by hand, or is in /usr/lib: enable --now leaves the old process running with the old settings, and
+    # 1.83 said "Enabled and started"
+    calls = []
+    assert fw.install_service(parse_cli(['--install-service', P]), systemd_available=True, unit_dir=str(tmp_path / 'system'),
+                              command=['/bin/sh'], systemctl=systemctl_recorder(calls)) == 0
+    assert [call[0] for call in calls] == ['daemon-reload', 'is-active', 'enable', 'restart', 'is-active']
+    assert 'Enabled and restarted firewatcher.service, which was running' in capsys.readouterr().out
+
+
+def test_an_install_names_what_the_unit_it_replaces_had_and_the_new_one_has_not(tmp_path, capsys):
+    unit, _old, _args = over_a_174_unit(tmp_path)
+    unit.write_text(unit_174('/etc/site.conf') + '# a note\nUMask=0027\nUser=nobody\n'
+                    'After=systemd-journald.socket network-online.target remote-fs.target\nRequiresMountsFor=/mnt/logs\n'
+                    'Environment=FIREWATCHER_NTFY_TOKEN=private-token\nExecStartPre=/bin/sh -c private\nTimeoutStopSec=30\n'
+                    'Environment = A=1 \\\n  TOKEN=private\nSetCredential=token:private\n')
+    argv = ['--install-service', '--no-enable', P]
+    assert fw.install_service(parse_cli(argv), systemd_available=True, unit_dir=str(unit.parent), command=['/bin/sh'], systemctl=ok_systemctl) == 0
+    # (not the RequiresMountsFor= and the remote-fs.target, which 1.83 wrote and 1.84 means to be gone, nor the TimeoutStopSec=, which
+    # follows the settings)
+    had = ['--config /etc/site.conf', 'UMask=0027', 'User=nobody', 'Environment=...', 'ExecStartPre=...', 'Environment=...', 'SetCredential=...']
+    assert capsys.readouterr().err == ''.join('The unit it replaces had %s, and this one has not\n' % line for line in had) + (
+        'To keep a line of your own across installs, put it into a drop-in: systemctl edit -- firewatcher.service\n')
+    # the settings on the ExecStart of a 1.73 unit are not said, as the ntfy topic can be among them; the same unit says nothing
+    unit.write_text(OLD_UNIT)
+    for _ in range(2):
+        assert fw.install_service(parse_cli(argv), systemd_available=True, unit_dir=str(unit.parent), command=['/bin/sh'], systemctl=ok_systemctl) == 0
+        assert capsys.readouterr().err == ''
 
 
 def test_a_unit_that_holds_the_new_text_already_is_not_put_back(tmp_path, capsys):
@@ -2376,183 +2407,25 @@ def test_quote_unit_arg_keeps_a_bare_semicolon_and_newlines_inside_one_argument(
     assert fw._quote_unit_arg('m\nExecStartPre=/bin/false\r') == '"m\\nExecStartPre=/bin/false\\r"'
 
 
-# --- RequiresMountsFor= paths ---
-# Checked against systemd 257: a bind mount at each path, then which mount unit the unit's After= named.
+# --- an output folder on a network share ---
 
-def _mounts_line(*paths):
-    argv = ['--print-unit']
-    for path in paths:
-        argv += ['--requires-mounts-for', path]
-    unit = fw.render_unit_file(parse_cli(argv + ['/etc/firewatcher/patterns.d']), command=['/bin/sh'])
-    return [line for line in unit.splitlines() if line.startswith('RequiresMountsFor=')]
-
-
-def _systemd_reads(value):
-    """How systemd reads one RequiresMountsFor= value: words split on whitespace, quotes group, a backslash
-    inside double quotes takes the next character, %% is one %."""
-    words, word, quoted, started, chars = [], '', False, False, iter(value)
-    for ch in chars:
-        if quoted and ch == '\\':
-            word += next(chars)
-        elif ch == '"':
-            quoted, started = not quoted, True
-        elif ch.isspace() and not quoted:
-            if started or word:
-                words.append(word)
-            word, started = '', False
-        else:
-            word += ch
-    if started or word:
-        words.append(word)
-    return [w.replace('%%', '%') for w in words]
-
-
-@pytest.mark.parametrize('path, line', [
-    ('/mnt/logs/captured_messages', 'RequiresMountsFor=/mnt/logs/captured_messages'),
-    ('/mnt/a$b', 'RequiresMountsFor=/mnt/a$b'),
-    ('/mnt/a;b', 'RequiresMountsFor=/mnt/a;b'),
-    ('/mnt/a#b', 'RequiresMountsFor=/mnt/a#b'),
-    ('/mnt/my logs', 'RequiresMountsFor="/mnt/my logs"'),
-    ('/mnt/a\tb', 'RequiresMountsFor="/mnt/a\tb"'),
-    ('/mnt/100%', 'RequiresMountsFor=/mnt/100%%'),
-    ('/mnt/%h y', 'RequiresMountsFor="/mnt/%%h y"'),
-    ('/mnt/a"b', 'RequiresMountsFor="/mnt/a\\"b"'),
-    ('/mnt/a\\b', 'RequiresMountsFor="/mnt/a\\\\b"'),
-    ("/mnt/a'b", 'RequiresMountsFor="/mnt/a\'b"'),
-    ('/mnt/a b\\', 'RequiresMountsFor="/mnt/a b\\\\"'),
-    ('/mnt/a"b c\\d', 'RequiresMountsFor="/mnt/a\\"b c\\\\d"'),
+@pytest.mark.parametrize('flags, after, wants', [
+    ([], ' out.mount back.mount state.mount state-p.mount', ''),  # a share can be mounted at a default folder too
+    (['--requires-mounts-for', '', '--fallback-folder', '', '--position-file', ''], ' out.mount', ''),
+    (['-o', '/mnt/my-logs/a b/', '--fallback-folder', '/var/f', '--position-file', '/mnt/p', '--log-file', '/srv/.x/log'],
+     r' mnt.mount mnt-my\x2dlogs.mount mnt-my\x2dlogs-a\x20b.mount var.mount var-f.mount mnt-p.mount srv.mount srv-.x.mount srv-.x-log.mount', ''),
+    (['-o', '/mnt/logs/fw', '--requires-mounts-for', '/mnt/logs', '--requires-mounts-for', '/.m%\n', '--position-file', ''],
+     r' mnt.mount mnt-logs.mount \x2em\x25.mount mnt-logs-fw.mount back.mount', r' mnt.mount mnt-logs.mount \x2em\x25.mount'),
+    (['-o', '/mnt/' + 'n' * 300, '--fallback-folder', '', '--position-file', ''], ' mnt.mount', ''),  # longer than a unit's name may be
 ])
-def test_requires_mounts_for_line_is_quoted_so_systemd_reads_the_path_back(path, line):
-    assert _mounts_line(path) == [line]
-    assert _systemd_reads(line.partition('=')[2]) == [path]
-
-
-def test_requires_mounts_for_paths_are_normalized_as_text(tmp_path):
-    # systemd ignores '..', '//' and '.' ("not normalized"); normalize as text, follow no symlinks.
-    assert _mounts_line('/mnt/logs/') == ['RequiresMountsFor=/mnt/logs']
-    assert _mounts_line('//mnt/./logs') == ['RequiresMountsFor=/mnt/logs']
-    assert _mounts_line('/mnt/nfs/../logs') == ['RequiresMountsFor=/mnt/logs']
-    assert _mounts_line('/mnt/a..b') == ['RequiresMountsFor=/mnt/a..b']
-    (tmp_path / 'nfs').mkdir()
-    (tmp_path / 'data').symlink_to(tmp_path / 'nfs')
-    assert _mounts_line(str(tmp_path / 'data' / 'logs')) == ['RequiresMountsFor=%s' % (tmp_path / 'data' / 'logs')]
-
-
-def test_requires_mounts_for_touches_no_file(monkeypatch):
-    # A hung hard NFS mount or an automount point must not stall or trigger anything.
-    def no_fs(*args, **kwargs):
-        raise AssertionError('the file system was touched')
-
-    for name in ('lstat', 'stat', 'readlink'):
-        monkeypatch.setattr(fw.os, name, no_fs)
-    assert fw._mount_paths(['/mnt/nfs/../logs', '/mnt/x']) == ['/mnt/logs', '/mnt/x']
-
-
-def test_requires_mounts_for_refuses_a_newline_the_current_directory_brings_in(tmp_path, monkeypatch):
-    odd = tmp_path / 'a\nb'
-    odd.mkdir()
-    monkeypatch.chdir(str(odd))
-    with pytest.raises(fw.ConfigError) as err:
-        fw.resolve_settings(parse_cli(['--print-unit', '--requires-mounts-for', 'logs', 'p.d']), environ={})
-    assert 'newline' in str(err.value)
-
-
-def test_requires_mounts_for_keeps_a_utf8_path_whatever_python_decoded(tmp_path):
-    # Python 3.6 under a C locale hands over 'caf\u00e9' as surrogate-escaped bytes; the unit gets the text.
-    path = b'/mnt/caf\xc3\xa9'.decode('ascii', 'surrogateescape')
-    # render_unit_file keeps the escaped bytes of a locale that cannot spell the text; what is written is the text
-    assert [fw._strict_utf8(line) for line in _mounts_line(path)] == ['RequiresMountsFor=/mnt/caf\u00e9']
-
-
-def test_requires_mounts_for_refuses_a_path_that_is_not_utf8():
-    path = b'/mnt/caf\xe9'.decode('utf-8', 'surrogateescape')
-    with pytest.raises(fw.ConfigError) as err:
-        fw.resolve_settings(parse_cli(['--print-unit', '--requires-mounts-for', path, 'p.d']), environ={})
-    assert 'not UTF-8' in str(err.value)
-
-
-def test_requires_mounts_for_relative_path_with_the_current_directory_gone(monkeypatch):
-    def gone():
-        raise FileNotFoundError(2, 'No such file or directory')
-
-    monkeypatch.setattr(fw.os, 'getcwd', gone)
-    monkeypatch.setattr(fw.os, 'getcwdb', gone)
-    with pytest.raises(fw.ConfigError) as err:
-        fw.resolve_settings(parse_cli(['--print-unit', '--requires-mounts-for', 'logs', 'p.d']), environ={})
-    assert 'cannot make' in str(err.value)
-
-
-def test_requires_mounts_for_relative_path_in_a_non_utf8_directory_is_refused(tmp_path, monkeypatch):
-    # The current directory's bytes count too: the resolved path must be UTF-8 as a whole.
-    odd = os.path.join(os.fsencode(str(tmp_path)), b'caf\xe9')
-    try:
-        os.mkdir(odd)
-    except OSError as exc:
-        if exc.errno != errno.EILSEQ:
-            raise
-        pytest.skip('this filesystem refuses a name that is not UTF-8 (APFS on macOS)')
-    monkeypatch.chdir(odd)
-    with pytest.raises(fw.ConfigError) as err:
-        fw.resolve_settings(parse_cli(['--print-unit', '--requires-mounts-for', 'logs', 'p.d']), environ={})
-    assert 'not UTF-8' in str(err.value)
-
-
-def test_requires_mounts_for_keeps_each_path_a_separate_line_and_adds_remote_fs():
-    lines = _mounts_line('/mnt/my logs', '/mnt/b')
-    assert lines == ['RequiresMountsFor="/mnt/my logs"', 'RequiresMountsFor=/mnt/b']
-    unit = fw.render_unit_file(parse_cli(['--print-unit', '--requires-mounts-for', '/mnt/my logs', 'p.d']),
-                               command=['/bin/sh'])
-    assert 'remote-fs.target' in unit
-
-
-def test_requires_mounts_for_makes_a_relative_path_absolute(tmp_path, monkeypatch):
-    monkeypatch.chdir(tmp_path)
-    assert _mounts_line('nfs/logs') == ['RequiresMountsFor=' + str(tmp_path / 'nfs' / 'logs')]
-    assert _mounts_line('./a b') == ['RequiresMountsFor="%s"' % (tmp_path / 'a b')]
-    assert fw.resolve_settings(parse_cli(['--requires-mounts-for', 'x', 'p.d']),
-                               environ={}).requires_mounts_for == [str(tmp_path / 'x')]
-
-
-def test_requires_mounts_for_empty_path_is_dropped():
-    assert _mounts_line('') == []
-
-
-def test_requires_mounts_for_strips_a_space_at_either_end_as_every_other_path_is(tmp_path, monkeypatch):
-    # 1.73 read ' /mnt/nas' as a relative path, '<current directory>/ /mnt/nas', a mount the unit then waited for in vain
-    monkeypatch.chdir(tmp_path)
-    # a newline at either end goes too, as any whitespace does (the help says so); one inside the path is refused
-    assert _mounts_line(' /mnt/nas', '/mnt/logs ', '\t/mnt/a b\t', '/mnt/c\n', '\n/mnt/d') == [
-        'RequiresMountsFor=/mnt/nas', 'RequiresMountsFor=/mnt/logs', 'RequiresMountsFor="/mnt/a b"',
-        'RequiresMountsFor=/mnt/c', 'RequiresMountsFor=/mnt/d']
-    assert _mounts_line('  ', '\t', '\n') == []
-
-
-@pytest.mark.parametrize('path', ['/mnt/a\nb', '/mnt/a\rb', 'rel\nx'])
-def test_requires_mounts_for_refuses_a_newline_or_carriage_return(path, capsys):
-    with pytest.raises(fw.ConfigError) as exc:
-        fw.resolve_settings(parse_cli(['--requires-mounts-for', path, 'p.d']), environ={})
-    assert '--requires-mounts-for' in str(exc.value)
-    assert 'newline' in str(exc.value)
-    with pytest.raises(SystemExit) as exit_info:
-        fw.main(['--print-unit', '--requires-mounts-for', path])
-    assert exit_info.value.code == 2
-    assert '--requires-mounts-for' in capsys.readouterr().err
-
-
-def test_install_refuses_a_bad_mount_path_before_writing_anything(tmp_path, capsys):
-    unit_dir = tmp_path / 'system'
-    patterns = tmp_path / 'patterns.d'
-    out = tmp_path / 'captures'
-    calls = []
-    parsed = parse_cli(['--install-service', '-o', str(out), '--requires-mounts-for', '/mnt/a\nb', str(patterns)])
-    rc = fw.install_service(parsed, systemd_available=True, unit_dir=str(unit_dir),
-                            systemctl=systemctl_recorder(calls), command=['/bin/sh'])
-    assert rc == 2
-    err = capsys.readouterr().err
-    assert '--requires-mounts-for' in err and 'newline' in err
-    assert not unit_dir.exists() and not patterns.exists() and not out.exists()
-    assert not os.path.exists(fw.DEFAULT_CONFIG_PATH)
-    assert calls == []
+def test_the_unit_starts_once_the_mounts_of_its_paths_were_tried_and_needs_none(monkeypatch, flags, after, wants):
+    # RequiresMountsFor= kept the service down for good where a mount failed at boot: systemd then drops the start, which
+    # Restart=always does not cover (measured on systemd 219 and 239). An order alone waits, for a nofail mount too.
+    for name, path in (('OUTPUT_FOLDER', '/out/'), ('FALLBACK_FOLDER', '/back/'), ('POSITION_FILE', '/state/p')):
+        monkeypatch.setattr(fw, 'DEFAULT_' + name, path)
+    unit = fw.render_unit_file(parse_cli(['--print-unit'] + flags + ['p.d']), command=['/bin/sh'])
+    journald = '' if '--log-file' in flags else 'systemd-journald.socket '
+    assert '\nAfter=%snetwork-online.target%s\nWants=network-online.target%s\n' % (journald, after, wants) in unit and 'Requires' not in unit
 
 
 @pytest.mark.parametrize('content', [None, '', '# only a comment\n', '(\n'], ids=['missing', 'empty', 'comments', 'invalid regex'])
@@ -2810,7 +2683,7 @@ def test_a_removed_working_folder_does_not_stop_an_install_over_a_config_that_ho
 
 @pytest.mark.parametrize('argv', [['--install-service'], ['--print-unit'], []], ids=['install', 'print-unit', 'watch'])
 def test_a_relative_config_path_from_a_removed_working_folder_is_a_message_that_names_the_path(tmp_path, capsys, monkeypatch, argv):
-    # a message, as for --requires-mounts-for (1.73: a traceback for --config)
+    # a message (1.73: a traceback for --config)
     removed_working_folder(tmp_path, monkeypatch)
     with pytest.raises(SystemExit) as exit_info:
         fw.main(argv + ['--config', 'site.conf', P])
@@ -2918,24 +2791,6 @@ def test_a_start_from_no_file_refuses_the_install_before_anything_is_written(tmp
     assert exec_start_words((unit_dir / 'firewatcher.service').read_text())[:2] == [sys.executable, str(exe)]
 
 
-def test_main_install_refuses_a_bad_mount_path_with_exit_2_and_no_traceback(tmp_path, capsys):
-    out = tmp_path / 'captures'
-    with pytest.raises(SystemExit) as exit_info:
-        fw.main(['--install-service', '-o', str(out), '--requires-mounts-for', '/mnt/a\rb', str(tmp_path / 'p.d')])
-    assert exit_info.value.code == 2
-    assert 'Traceback' not in capsys.readouterr().err
-    assert not out.exists() and not os.path.exists(fw.DEFAULT_CONFIG_PATH)
-
-
-def test_install_writes_a_quoted_mount_path_to_the_unit(tmp_path):
-    unit_dir = tmp_path / 'system'
-    parsed = parse_cli(['--install-service', '--no-enable', '-o', str(tmp_path / 'out'),
-                        '--requires-mounts-for', '/mnt/my logs', str(tmp_path / 'p.d')])
-    assert fw.install_service(parsed, systemd_available=True, unit_dir=str(unit_dir),
-                              systemctl=ok_systemctl, command=['/bin/sh']) == 0
-    assert 'RequiresMountsFor="/mnt/my logs"\n' in (unit_dir / 'firewatcher.service').read_text()
-
-
 # --- values that are not UTF-8 ---
 # Python decodes argv, paths and the environment with surrogateescape: bytes the locale cannot decode (every
 # non-ASCII byte on Python 3.6 under a C locale) arrive as lone surrogates. An install writes them as the UTF-8
@@ -2966,8 +2821,7 @@ def test_a_value_that_is_not_utf8_is_refused_before_anything_is_written(tmp_path
     root.mkdir()
     monkeypatch.setattr(fw, 'DEFAULT_PATTERNS_DIR', str(root / 'patterns.d'))
     monkeypatch.setattr(fw, 'DEFAULT_CONFIG_PATH', str(root / 'etc' / 'firewatcher.conf'))
-    for flags in (['-o', not_utf8(root)], ['--llm-notes', not_utf8('note')], [not_utf8(root)],
-                  ['-o', str(root / 'out'), '--requires-mounts-for', not_utf8(root)]):
+    for flags in (['-o', not_utf8(root)], ['--llm-notes', not_utf8('note')], [not_utf8(root)]):
         install_refused_and_nothing_written(root, flags, capsys)
 
 
@@ -2997,13 +2851,10 @@ def test_a_path_python_3_6_hands_over_escaped_goes_into_the_unit_as_the_utf8_it_
     # unit's and the config's bytes are read back here as UTF-8, not converted by the test.
     escaped = c_locale_utf8(tmp_path)
     here = os.fsencode(str(tmp_path))
-    args = parse_cli(['--install-service', '--no-enable', '--requires-mounts-for', escaped, '-o', escaped,
-                      str(tmp_path / 'p.d')])
+    args = parse_cli(['--install-service', '--no-enable', '-o', escaped, str(tmp_path / 'p.d')])
     assert fw.install_service(args, systemd_available=True, unit_dir=str(tmp_path / 'units'), systemctl=ok_systemctl,
                               command=['/bin/sh']) == 0
     no_warning(capsys)
-    unit = (tmp_path / 'units' / 'firewatcher.service').read_bytes().decode('utf-8')
-    assert 'RequiresMountsFor=%s/caf\u00e9\n' % tmp_path in unit
     with open(fw.DEFAULT_CONFIG_PATH, 'rb') as config:
         assert 'output_folder = %s/caf\u00e9\n' % tmp_path in config.read().decode('utf-8')
     # over a config whose own name is such a path: the unit names it as the text it spells
@@ -3387,6 +3238,6 @@ def test_an_output_folder_that_cannot_be_made_is_a_warning_and_the_install_goes_
     systemctl = Systemctl(str(tmp_path / 'system' / 'firewatcher.service'))
     rc = fw.install_service(parse_cli(['--install-service', '-o', str(out), P]), systemd_available=True,
                             unit_dir=str(tmp_path / 'system'), systemctl=systemctl, command=['/bin/sh'])
-    assert rc == 0 and systemctl.verbs() == ['daemon-reload', 'enable']
+    assert rc == 0 and systemctl.verbs() == ['daemon-reload', 'is-active', 'enable']
     assert capsys.readouterr().err == 'Warning: cannot make the output folder %s: Not a directory; each capture tries again\n' % out
     assert 'output_folder = %s' % out in open(fw.DEFAULT_CONFIG_PATH).read()

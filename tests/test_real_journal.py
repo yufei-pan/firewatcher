@@ -97,12 +97,12 @@ class Journal(object):
         """The position file a stop after that entry leaves."""
         self.position.write_text(json.dumps({'cursor': next(c for c, m in self.entries() if m == message), 'time': self.T}))
 
-    def start(self, program=None):
+    def start(self, program=None, up=864000):
         """firewatcher, or program (a script that runs it, given the same arguments). Its output is a pipe, not journald's
         stream, so no stream of its own is opened and R2 is off (a program sets that itself)."""
         head = [str(program)] if program else [
             sys.executable, '-c', 'import sys; sys.path.insert(0, sys.argv[1]); import firewatcher as fw; '
-            'fw._journald_present = lambda: True; sys.exit(fw.main(sys.argv[2:]))', str(ROOT)]
+            'fw._journald_present, fw._uptime = (lambda: True), (lambda: %d); sys.exit(fw.main(sys.argv[2:]))' % up, str(ROOT)]
         return subprocess.Popen(
             head + ['--config', str(self.conf), '-o', str(self.out), '-t', '300', '--fallback-folder', '',
                     '--position-file', str(self.position), str(self.pat)],
@@ -213,6 +213,23 @@ def test_a_restart_after_a_reboot_reads_what_the_old_boot_logged_after_the_stop(
         'new boot more']
 
 
+def test_a_first_start_after_a_boot_reads_all_of_it_whatever_the_clock_did(journal):
+    # a node that keeps nothing from one boot to the next, whose clock was a year behind until it was put right before the start
+    with open('/proc/sys/kernel/random/boot_id') as handle:
+        boot = handle.read().strip().replace('-', '')
+    journal.write('system.journal', (-300, 'HIT in the old boot', journal.old_boot), (-31536000, 'the first line', boot),
+                  (-31535999, 'HIT of the hardware', boot), (30, 'after the clock was put right', boot))
+    proc = journal.start(up=120)
+    try:
+        journal.wait_for_the_end(proc)
+    finally:
+        output = journal.stop(proc)
+    assert 'matching every line since the boot, 120 seconds ago' in output, output
+    lines, openers = journal.captured()
+    assert openers == ['HIT of the hardware']
+    assert messages(lines) == ['the first line', 'HIT of the hardware', 'after the clock was put right']
+
+
 def test_a_restart_after_the_journal_lost_the_saved_entry_reads_by_time(journal):
     journal.write('a.journal', *[(-200 + 10 * k, ('HIT in the window %d' if k == 15 else 'a %d') % k) for k in range(20)] + [(0, 'saved')])
     journal.save_at('saved')
@@ -247,7 +264,7 @@ def test_a_restart_after_the_clock_was_set_back_takes_no_later_line_as_context(j
 
 # a copy as where its own stream could not be opened (a unit that hides journald's socket): R2 tells its entries by the PID
 COPY = ('#!%s\nimport sys\nsys.path.insert(0, %r)\nimport firewatcher as fw\nfw._journald_present = lambda: True\n'
-        'fw._tag_own_output = lambda: None\nsys.exit(fw.main(sys.argv[1:]))\n')
+        'fw._uptime = lambda: 864000.0\nfw._tag_own_output = lambda: None\nsys.exit(fw.main(sys.argv[1:]))\n')
 
 
 @pytest.mark.skipif(not os.path.exists('/proc/self/comm'), reason='needs /proc')
@@ -406,7 +423,7 @@ def test_a_busy_capture_stopped_hundreds_of_times_loses_no_line_and_matches_none
             while done < 50 and reached != cursors[-1]:
                 proc = subprocess.Popen(
                     [sys.executable, '-c', 'import sys; sys.path.insert(0, sys.argv[1]); import firewatcher as fw; '
-                     'fw._journald_present = lambda: True; sys.exit(fw.main(sys.argv[2:]))', str(ROOT),
+                     'fw._journald_present, fw._uptime = (lambda: True), (lambda: 864000.0); sys.exit(fw.main(sys.argv[2:]))', str(ROOT),
                      '--config', str(journal.conf), '-o', str(out), '-t', '10', '--fallback-folder', '',
                      '--position-file', str(position), str(journal.pat)],
                     stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=journal.env)

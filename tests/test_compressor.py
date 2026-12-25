@@ -21,6 +21,7 @@ def test_log_compressor_deletes_every_old_month(tmp_path):
         d = logs / name
         d.mkdir()
         (d / 'x.log').write_text('x')
+    aged_all(logs)
     fw.Log_Compressor(str(logs), compressAfterMonths=0, deleteLogAfterMonths=1)
     left = {p.name for p in logs.iterdir()}
     assert '2020-01' not in left
@@ -37,6 +38,7 @@ def test_log_compressor_compresses_every_old_month(tmp_path):
         d = logs / name
         d.mkdir()
         (d / 'x.log').write_text('x')
+    aged_all(logs)
     fw.Log_Compressor(str(logs), compressAfterMonths=1, deleteLogAfterMonths=0)
     names = sorted(p.name for p in logs.iterdir())
     assert names == ['2020-01.tar.xz', '2020-02.tar.xz', '2020-03.tar.xz']
@@ -48,6 +50,7 @@ def test_log_compressor_keeps_current_month(tmp_path):
     current = datetime.datetime.now().strftime('%Y-%m')
     (logs / current).mkdir()
     (logs / current / 'x.log').write_text('x')
+    aged_all(logs)
     fw.Log_Compressor(str(logs), compressAfterMonths=1, deleteLogAfterMonths=1)
     assert (logs / current).is_dir()
 
@@ -59,6 +62,7 @@ def test_log_compressor_deletes_old_tarballs_and_ignores_other_names(tmp_path):
     old.write_bytes(b'not-a-real-tar')
     (logs / 'readme.txt').write_text('keep')
     (logs / 'journal.log').write_text('keep')
+    aged_all(logs)
     fw.Log_Compressor(str(logs), compressAfterMonths=0, deleteLogAfterMonths=1)
     left = {p.name for p in logs.iterdir()}
     assert '2020-01.tar.xz' not in left
@@ -72,11 +76,13 @@ def test_log_compressor_skips_rerun_within_48h(tmp_path):
     d = logs / '2020-01'
     d.mkdir()
     (d / 'x.log').write_text('x')
+    aged_all(logs)
     c = fw.Log_Compressor(str(logs), compressAfterMonths=0, deleteLogAfterMonths=1)
     assert not (logs / '2020-01').exists()
     later = logs / '2019-06'
     later.mkdir()
     (later / 'x.log').write_text('x')
+    aged_all(logs)
     c.compressLogs()
     assert later.is_dir()
 
@@ -94,6 +100,7 @@ def test_log_compressor_deletes_plain_files_and_symlinks(tmp_path):
     target = tmp_path / 'target-file'
     target.write_text('keep-target')
     (logs / '2020-02').symlink_to(target)
+    aged_all(logs)
     fw.Log_Compressor(str(logs), compressAfterMonths=0, deleteLogAfterMonths=1)
     left = {p.name for p in logs.iterdir()}
     assert '2020-01' not in left
@@ -118,6 +125,7 @@ def month_dirs(tmp_path, *names):
     for name in names:
         (logs / name).mkdir()
         (logs / name / 'x.log').write_text('x')
+    aged_all(logs)
     return logs
 
 
@@ -129,6 +137,7 @@ def test_log_compressor_leaves_a_month_that_is_a_link_to_a_folder_and_compresses
     elsewhere.mkdir(parents=True)
     (elsewhere / 'x.log').write_text('x')
     (logs / '2020-01').symlink_to(elsewhere)
+    aged(logs / '2020-01', 2 * DAY)
     real_listdir = os.listdir
     monkeypatch.setattr(fw.os, 'listdir', lambda path: sorted(real_listdir(path)))  # the link first, as a folder may list it
     fw.Log_Compressor(str(logs), compressAfterMonths=1, deleteLogAfterMonths=0)
@@ -334,6 +343,40 @@ def aged(path, seconds):
 DAY = fw.RECENT_MONTH_ACTIVITY
 
 
+def aged_all(root):
+    """Make everything under root look last changed two days ago, as a month that is over is."""
+    for path in list(root.rglob('*')):
+        aged(path, 2 * DAY)
+
+
+@pytest.mark.parametrize('compress, delete, today, left', [
+    (0, 1, (2026, 12, 2), '2026-11'), (0, 1, (2026, 12, 31), '2026-11'), (0, 1, (2027, 1, 1), None),
+    (3, 0, (2027, 2, 28), '2026-11'), (3, 0, (2027, 3, 1), '2026-11.tar.xz'), (1, 14, (2027, 12, 31), '2026-11.tar.xz'),
+])
+def test_a_month_is_kept_for_whole_months_after_its_end(tmp_path, monkeypatch, compress, delete, today, left):
+    # 1.83 counted 30 days for each month from the month's first day: with 1, a capture of 30 November was gone on 2 December
+    class Then(datetime.datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(*today)
+
+    logs = month_dirs(tmp_path, '2026-11')
+    monkeypatch.setattr(fw.datetime, 'datetime', Then)
+    fw.Log_Compressor(str(logs), compressAfterMonths=compress, deleteLogAfterMonths=delete)
+    assert [path.name for path in logs.iterdir()] == ([left] if left else [])
+
+
+@pytest.mark.parametrize('compress, delete, doing', [(1, 0, 'compressing'), (0, 1, 'deleting')])
+def test_a_month_that_changed_within_the_last_day_is_left_alone_whatever_its_name_says(tmp_path, capsys, compress, delete, doing):
+    # a capture that is still written when a clock that was years behind is put right is in a month of that time, which the next run
+    # archived or deleted while it was still being judged (what was closed before that carries the wrong time itself)
+    logs = month_dirs(tmp_path, '2020-01', '2020-02')
+    aged(logs / '2020-01' / 'x.log', DAY - 60)
+    fw.Log_Compressor(str(logs), compressAfterMonths=compress, deleteLogAfterMonths=delete)
+    assert (logs / '2020-01' / 'x.log').read_text() == 'x' and not (logs / '2020-02').exists()
+    assert 'Not %s 2020-01 now: something in it changed within the last day' % doing in capsys.readouterr().out
+
+
 def test_a_compression_run_removes_a_partial_archive_unchanged_for_a_day(tmp_path, capsys):
     # 1.72 kept it, archive-sized, until a purge removed its month: a stop or a crash while tar wrote it
     logs = month_dirs(tmp_path, '2020-01')
@@ -537,6 +580,7 @@ def test_run_that_reads_to_the_end_finishes_compressing(tmp_path, monkeypatch):
     out.mkdir()
     (out / '2020-01').mkdir()
     (out / '2020-01' / 'x.log').write_text('x')
+    aged_all(out)
     real = fw.Log_Compressor.compressLogs
 
     def slow(self):

@@ -1,4 +1,5 @@
 import codecs
+import errno
 import io
 import json
 import os
@@ -8,7 +9,7 @@ import sys
 import pytest
 
 import firewatcher as fw
-from conftest import ROOT, incident_logs
+from conftest import ROOT, finished, incident_logs, tell
 
 # --- Python 3.6 under a C locale, where file names, stdout and open() are ASCII ---
 # Python 3.7 and later behave the same with PYTHONCOERCECLOCALE=0 and PYTHONUTF8=0, so these run on every Python.
@@ -100,6 +101,18 @@ def test_print_escapes_what_the_stream_cannot_encode():
     assert stream.read() == 'Matched line: HIT caf\\xe9\n'
 
 
+def test_a_full_disk_costs_a_line_that_the_stream_cannot_encode_as_any_other(tmp_path):
+    with open(str(tmp_path / 'output'), 'wb') as behind:
+        class Full(io.BytesIO):
+            def fileno(self):
+                return behind.fileno()
+
+            def write(self, data):
+                raise OSError(errno.ENOSPC, 'No space left on device')
+
+        fw.print('Matched line: HIT café', file=io.TextIOWrapper(Full(), encoding='ascii'))
+
+
 def test_text_firewatcher_logs_or_sends_spells_escaped_bytes_as_utf8(tmp_path, monkeypatch):
     path = escaped(tmp_path / 'café.log')
     with open(path, 'w') as capture:
@@ -117,23 +130,14 @@ def test_text_firewatcher_logs_or_sends_spells_escaped_bytes_as_utf8(tmp_path, m
     monkeypatch.setattr(fw, 'post_event', lambda url, token, payload, timeout: posted.append(json.dumps(payload)))
     settings = fw.resolve_settings(fw.build_parser().parse_args(['p.txt']), environ={})
     settings.events_url = 'http://events.example/api'
-    incident = {'path': path, 'pattern': 'HIT', 'matched_line': 'HIT now', 'hostname': 'box'}
-    fw.IncidentDispatcher(settings, start_thread=False)._post_event(incident, False, 'box: HIT', 'HIT now', 3)
+    incident = finished(path)
+    tell(settings, incident)
     assert json.loads(posted[0])['path'] == str(tmp_path / 'café.log')
     # so does the model
     requests = []
 
-    class Reply(object):
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *exc):
-            return False
-
-        def read(self, size=-1):
-            return json.dumps({'choices': [{'message': {'content': '{"title": "t", "summary": "s", "notify": false}'}}]}).encode()
-
-    monkeypatch.setattr(fw, '_open_url', lambda request, timeout: requests.append(request.data) or Reply())
+    reply = json.dumps({'choices': [{'message': {'content': '{"title": "t", "summary": "s", "notify": false}'}}]}).encode()
+    monkeypatch.setattr(fw, '_open_url', lambda request, timeout: requests.append(request.data) or io.BytesIO(reply))
     settings.llm_base_url, settings.llm_model = 'http://llm.example/v1', 'm'
     fw.call_llm(settings, incident)
     assert 'Capture path: %s\n' % (tmp_path / 'café.log') in json.loads(requests[0])['messages'][1]['content']
@@ -168,12 +172,11 @@ def test_an_appended_note_holds_what_the_model_wrote_however_it_spelled_it(tmp_p
 
 def test_print_unit_writes_utf8_bytes_whatever_the_locale(tmp_path):
     # piped into a unit file it held backslash escapes in place of the path (1.69 as built); 1.68 stopped
-    folder = tmp_path / 'café'
-    conf = tmp_path / 'fw.conf'
+    conf = tmp_path / 'café.conf'
     conf.write_text('')  # the child reads no config of this host
-    rc, output = run_in_ascii_locale('--print-unit', '--config', conf, '--requires-mounts-for', folder, tmp_path / 'p.txt')
+    rc, output = run_in_ascii_locale('--print-unit', '--config', conf, tmp_path / 'p.txt')
     assert rc == 0 and 'Traceback' not in output
-    assert 'RequiresMountsFor=%s\n' % folder in output
+    assert ' --config %s\n' % conf in output
 
 
 def test_print_unit_refuses_what_an_install_would_refuse(tmp_path, capsys):

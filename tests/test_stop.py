@@ -13,7 +13,7 @@ import time
 import pytest
 
 import firewatcher as fw
-from conftest import ROOT, ScriptedPopen, incident_logs, patch_popen
+from conftest import ROOT, ScriptedPopen, incident_logs, old_month, patch_popen
 
 # firewatcher with a thread that hands the stop to the thread named by argv[2] ('another thread': to itself) once a line
 # comes on stdin, so that thread takes it; or, for 'a line being handled', a stop sent while the line with LAST in it is
@@ -22,6 +22,7 @@ LAUNCH = r'''
 import os, signal, sys, threading, time
 sys.path.insert(0, sys.argv[1])
 import firewatcher as fw
+fw._uptime = lambda: 864000.0  # as in the tests themselves (conftest)
 who, signum = sys.argv[2], int(sys.argv[3])
 if who == 'a line being handled':
     find = fw.PatternMatcher.find
@@ -122,7 +123,7 @@ def stopped(proc, seen, signum):
 
 @pytest.mark.parametrize('capture_open', [False, True], ids=['no capture', 'capture open'])
 @pytest.mark.parametrize('signum', [signal.SIGTERM, signal.SIGINT], ids=['SIGTERM', 'SIGINT'])
-@pytest.mark.parametrize('who', ['MainThread', 'firewatcher-notify', 'firewatcher-compress', 'a line being handled'])
+@pytest.mark.parametrize('who', ['MainThread', 'firewatcher-judge', 'firewatcher-notify', 'firewatcher-compress', 'a line being handled'])
 def test_a_stop_ends_the_run_at_once_whichever_thread_takes_it(tmp_path, who, signum, capture_open):
     # A log file read through tail -F, the notifier (events_url set) and a compression run (an old month, a slow tar)
     # alive, the main thread waiting for the next line: 1.71 waited for that line when another thread took the stop.
@@ -130,8 +131,7 @@ def test_a_stop_ends_the_run_at_once_whichever_thread_takes_it(tmp_path, who, si
     pat.write_text('HIT\n')
     conf.write_text('[notify]\nevents_url = http://127.0.0.1:9/e\n')
     log.write_text('one\ntwo\n' + ('HIT three\n' if capture_open else ''))
-    (out / '2001-01').mkdir(parents=True)
-    (out / '2001-01' / 'old.log').write_text('old\n')
+    old_month(out)
     proc = start(tmp_path, who, signum, ['--config', conf, '-o', out, '-t', '300', '--fallback-folder', '',
                                          '--log-file', log, pat])
     try:
@@ -156,15 +156,13 @@ def test_a_stop_ends_the_run_at_once_whichever_thread_takes_it(tmp_path, who, si
 
 @pytest.mark.parametrize('signum', [signal.SIGTERM, signal.SIGINT], ids=['SIGTERM', 'SIGINT'])
 def test_a_stop_ends_the_last_wait_of_a_run_that_read_its_input_to_the_end(tmp_path, signum):
-    # --filter-only waits for the compressor at the end of its input; 1.71 ended there with a traceback
+    # filter_only in the config waits for the compressor at the end of its input; 1.71 ended there with a traceback
     log, out, pat, conf = tmp_path / 'app.log', tmp_path / 'out', tmp_path / 'p.txt', tmp_path / 'fw.conf'
     pat.write_text('HIT\n')
-    conf.write_text('')
+    conf.write_text('[watch]\nfilter_only = true\n')
     log.write_text('one\nHIT two\n')
-    (out / '2001-01').mkdir(parents=True)
-    (out / '2001-01' / 'old.log').write_text('old\n')
-    proc = start(tmp_path, 'MainThread', signum, ['--config', conf, '-o', out, '--fallback-folder', '', '--filter-only',
-                                                  '--log-file', log, pat])
+    old_month(out)
+    proc = start(tmp_path, 'MainThread', signum, ['--config', conf, '-o', out, '--fallback-folder', '', '--log-file', log, pat])
     try:
         seen = read_until(proc, 'End of capture')
         deadline = time.time() + 20

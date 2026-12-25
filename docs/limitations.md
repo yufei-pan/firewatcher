@@ -15,10 +15,11 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   - However it reads, what it prints can be matched where it does not carry the tag `firewatcher`. From 1.83 its startup
     lines hold no pattern's text, so what is left is the echo of a match (`Matched pattern:`, `Matched line:`, the
     capture's file name), and an error line, its own or of a program it starts (`journalctl`, `tar`), that names a capture
-    or a pattern file. Such a line that arrives while a capture is open only goes into it, marked `->`. One that arrives
-    while none is open opens a capture at once, and so does one that a start reads again (a first start, which reads the
-    last `--tail-lines` lines, or one after a hard kill, after a stop before journald had delivered the last lines, or
-    after the journal lost the saved entry). That capture is pushed like any other.
+    or a pattern file. Such a line that arrives while a capture is open only goes into it, marked `->`; from 1.84 one that
+    also matches `always_notify` is pushed at once as well. One that arrives while
+    none is open opens a capture at once, and so does one that a start reads again (a first start, which reads the last
+    `--tail-lines` lines, or from a recent boot on (1.84), or one after a hard kill, after a stop before journald had
+    delivered the last lines, or after the journal lost the saved entry). That capture is pushed like any other.
   - The lines without the tag are: what another program writes to the log for it (a container runtime's journald driver,
     which docker's tags with the container's id, or `logger`) and output sent straight into the log file it reads; the
     lines of a unit that hides journald's socket from it or allows it no Unix socket, which it says at start (there an
@@ -35,7 +36,8 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Approved: chief's decisions, not the user's words (each undo is in docs/progress/questions-decided.md): C763,
   2026-12-14, text told by name; C806 and C808, 2026-12-15, lines written by another process, and a first start among the
   starts that read an earlier run's lines back; C830 and C842, 2026-12-15, a unit in a PID namespace of its own; C1351, 2026-12-25, that such
-  a line opens a capture at once, in a normal run too, and that it is pushed like any other. Until 1.82
+  a line opens a capture at once, in a normal run too, and that it is pushed like any other; C1373, 2026-12-25, that from
+  1.84 such a line that also matches `always_notify` is pushed at once as well. Until 1.82
   these were three entries, as the startup line held the patterns' text and was read back as an incident at every start;
   1.83 prints how many patterns there are instead, which also ends the case of C817 (systemd's own child before the exec).
 
@@ -63,33 +65,21 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Approved: chief's decisions of 2026-12-15, not the user's words (each undo is in docs/progress/questions-decided.md): C843
   (the settings), C844 (the 219 unit's name), C845, widened by C855 and confirmed by C860 (the send buffer).
 
-### On systemd 229 and older, some mount paths are written wrong
-- Kind: known limitation
-- What the operator sees: on systemd 229 and older (CentOS/RHEL 7's 219, Ubuntu 16.04's 229), a
-  `--requires-mounts-for` path holding `%`, `"` or `\` is written into `RequiresMountsFor=` in a form those
-  versions read as a different path: they keep 1.64's `%%` and its backslash escapes as they are. The unit then
-  does not wait for that mount. 1.63 wrote such a path unchanged, which those versions read correctly. Paths
-  with spaces work there too.
-- Why: those versions neither expand `%` specifiers nor unescape in `RequiresMountsFor=` (systemd 219's
-  `config_parse_unit_requires_mounts_for` splits on whitespace and quotes, nothing more); newer ones (239 and
-  later) do both, and 1.64 writes for them. Writing per systemd version would mean detecting the version, for
-  an end-of-life systemd and a mount path that holds one of these three characters.
-- Revisit when: someone runs firewatcher on such a systemd with such a mount path.
-- Approved: 2026-11-01, the user chose "Known limitation (Recommended)".
-
 ### While the events receiver is down, each alert waits one timeout before ntfy
 - Kind: known limitation
 - What the operator sees: with `events_url` set and its receiver not answering (the host down, its packets
-  dropped), each alert (only `always_notify` captures fall back to ntfy) is pushed one `ntfy_timeout` late (10 s by
-  default; 5 s while four or more captures wait), because firewatcher tries the POST first and pushes to ntfy only when
-  it fails, and later still by the tries of the captures that wait ahead of it (64 at most, so about 5 minutes after a
-  flood). Other captures are not pushed then; they stay in the capture folder and the journal.
+  dropped), each alert (only lines of `always_notify` fall back to ntfy) is pushed one `ntfy_timeout` late (10 s by
+  default), because firewatcher tries the POST first and pushes to ntfy only when it fails. Finished captures are not
+  pushed then; they stay in the capture folder and the journal. A finished capture that the receiver does not take, or that
+  ends while 64 wait, is not posted again.
 - Why: the POST and the push run one after the other. A separate short timeout, or skipping the POST for a while
   after a failure, would shorten the wait at the cost of a second setting or of state; a few seconds' delay while
   the receiver is down was judged acceptable.
 - Revisit when: the delay matters in practice (a burst of alerts while the receiver is down).
-- Approved: 2026-11-01, the user chose "Known limitation". The wait behind other captures: chief's decision C1351, 2026-12-25, not the user's
-  words. To undo it, the user says: "hold a firewatcher release until an alert can never wait behind other captures".
+- Approved: 2026-11-01, the user chose "Known limitation". (In 1.83 an alert also waited behind other captures, by chief's decision
+  C1351, 2026-12-25, not the user's words, whose undo is in docs/progress/questions-decided.md; from 1.84 a line of `always_notify`
+  waits behind none.) The sentence on a finished capture that is not
+  posted again: chief's decision C1373, 2026-12-25, not the user's words.
 
 ### A URL whose password starts with digits and a `/` shows those digits as the port
 - Kind: known limitation
@@ -112,7 +102,8 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   often a boot whose hardware clock was that far behind and was corrected before firewatcher started; a clock set
   back by hand does it too (shown without a reboot on systemd 219 to 257, 2026-11-25). Started while the clock is
   still more than a minute behind the saved line, firewatcher takes the position for one from the future and reads
-  only the last `--tail-lines` lines. 1.68 did the same, and was worse (it skipped the whole second it could not find).
+  only from the boot (1.84), or the last `--tail-lines` lines where that was longer than `--resume-max` ago. 1.68 read
+  only the last lines there, and was worse (it skipped the whole second it could not find).
 - Why: where the saved line is gone, firewatcher can only go by time, and so does journalctl: a cursor from another
   boot lands by its time (tested on systemd 219, 2026-11-23). Where the saved line is still there (a persistent
   journal), a clock set back does not change where the resume starts; the age of the position (`--resume-max`) is
@@ -155,9 +146,8 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 ### A crash after a failed install over a unit with settings on its ExecStart starts the new unit
 - Kind: known limitation
 - What the operator sees: an install over a running firewatcher whose unit has the settings on its `ExecStart` (as 1.73
-  and earlier wrote it, the ntfy URL among them), where `enable --now` fails (for example on a `--requires-mounts-for`
-  mount that cannot be made), exits 1, says the service still runs and that the old unit is not put back, and leaves the
-  process running. If it dies, or the host reboots, before the operator fixes the cause and runs the same command again,
+  and earlier wrote it, the ntfy URL among them), where `enable --now` fails, exits 1, says the
+  service still runs and that the old unit is not put back, and leaves the process running. If it dies, or the host reboots, before the operator fixes the cause and runs the same command again,
   systemd starts the new unit, which fails the same way, and the service stays down. 1.74 put the old unit back, and the
   service came back. A running service whose unit has no flag but `--config` on its `ExecStart` (the program, then the
   file it runs where the program's name starts with `python`, `pypy` or `platform-python`, then `--config PATH`) is put
@@ -187,3 +177,60 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   after round.
 - Revisit when: an operator reports a service stopped after a Python was removed.
 - Approved: chief's decision C770, 2026-12-14, "(A) known limitation, with the README line 1.78 has".
+
+### What is not told yet is kept only where there is a position file
+- Kind: known limitation
+- What the operator sees: with a log or syslog file, `--position-file ''`, a journalctl that cannot resume, or a position
+  file another firewatcher holds, what no push has told is lost at a kill or power cut, and at a stop whose last push
+  fails (the journal names it). The captures stay. A log file does not say who wrote a line, so a flood of one pattern can
+  leave a real kill of it only counted.
+- Why: the position file is the only state kept between runs; 1.83 lost the open capture's alert there too.
+- Revisit when: an operator reads a log file on a host where pushes fail.
+- Approved: chief's decision C1373, 2026-12-25, not the user's words. To undo, the user says: "keep untold alerts for log
+  files too".
+
+### A line of `always_notify` can reach you six minutes late, and past a number only as a number
+- Kind: known limitation
+- What the operator sees: once the four pushes have gone, or after a push of such a line failed, the next goes 6 minutes
+  later, however brief the fault. Once 16 alerts wait, whatever they are, a further one of a kind that is among them (the
+  same pattern from the same user) is only counted; the first of another kind finds a place up to 24, or up to 32 where
+  it is a line of `always_notify` from the kernel or root. A push names 32 lines. The rest is a number; they are in the
+  capture files and the journal.
+- Why: the limit stays under ntfy.sh's 250 a day, and a flood cannot buy a way past it (the user, 2026-12-25: "A limit,
+  the rest merged").
+- Revisit when: an operator needs a late or counted line sooner.
+- Approved: chief's decision C1373, 2026-12-25, not the user's words. To undo, the user says: "a kill's push must never
+  wait".
+
+### After a restart, what was not judged is told without the model
+- Kind: known limitation
+- What the operator sees: after a kill, a power cut or a stop that could not tell them, the next start tells open and
+  waiting captures by their lines in one push, also those that the model would have held back. An events service gets one
+  merged event with the first one's path and excerpt; a capture whose lines were all told is not posted.
+- Why: asking the model again needs more saved state.
+- Revisit when: an operator gets such pushes after restarts.
+- Approved: chief's decision C1373, 2026-12-25, not the user's words. To undo, the user says: "ask the model again after a
+  restart".
+
+### A capture that ended while the clock was far behind counts as old once the clock is right
+- Kind: known limitation
+- What the operator sees: the next run archives it and, with `delete_after_months` (off by default), deletes it.
+- Why: its name and file times come from the same clock. 1.83 does the same.
+- Revisit when: an operator meets it.
+- Approved: chief's decision C1373, 2026-12-25, not the user's words. To undo, the user says: "never delete a capture by a
+  clock that jumped".
+
+### At the end of an input, the captures that wait share one model timeout
+- Kind: deferred
+- What the operator sees: with `filter_only` in the config or a typed `--filter-only`, over a log with several captures and a
+  model slower than about 13 seconds a call, the later ones are not sent to the model (they are saved all the same), and the run
+  ends with `stopping with N alerts not sent`. A higher `--llm-timeout` gives them more time. 1.83 had such a bound too.
+- Why: the end of an input waits as a stop does, whose time the service manager bounds; without a stop it need not.
+- Revisit when: the next version (1.85): the wait counts the captures.
+
+### An events service that refuses an event gets it once more without any of its text
+- Kind: deferred
+- What the operator sees: where a filter in front of the service blocks a line of the excerpt (an HTTP 4xx but 429), the second
+  try drops the lines that matched too, though they alone might have passed. The capture has all of it.
+- Why: which part of an event was refused, the answer does not say.
+- Revisit when: the next version (1.85): the excerpt goes first, the lines only after that.

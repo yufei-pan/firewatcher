@@ -12,7 +12,7 @@ import pytest
 
 import conftest
 import firewatcher as fw
-from conftest import ROOT, parse_cli, fake_exists, incident_logs, ok_systemctl
+from conftest import ROOT, parse_cli, fake_exists, filter_only_in_config, incident_logs, ok_systemctl, old_month
 
 # --- CLI / main ---
 
@@ -76,9 +76,80 @@ def test_main_filter_only_captures(tmp_path, capsys):
     assert rc == 0
     printed = capsys.readouterr().out
     assert f'Starting firewatcher v{fw.version}' in printed
-    assert 'months.' in printed
+    assert 'only captures and prints' in printed
     assert 'years' not in printed
     assert incident_logs(out)
+
+
+def told_and_asked(monkeypatch):
+    """(what went to ntfy, what to the events service, what the model was asked), none of which leaves the test."""
+    monkeypatch.setattr(fw.syslog, 'openlog', lambda *args: None)
+    monkeypatch.setattr(fw.syslog, 'syslog', lambda *args: None)
+    pushes, posts, asked = [], [], []
+    monkeypatch.setattr(fw, 'send_ntfy', lambda *args: pushes.append(args))
+    monkeypatch.setattr(fw, 'post_event', lambda *args: posts.append(args))
+    monkeypatch.setattr(fw, 'call_llm', lambda *args: asked.append(args) or {'notify': True, 'title': 't', 'summary': 's'})
+    return pushes, posts, asked
+
+
+def run_over(tmp_path, config, typed):
+    """A run over a log file with one match, ending at its end: --filter-only typed, or filter_only in the config."""
+    src, conf, out = tmp_path / 'src.log', tmp_path / 'fw.conf', tmp_path / 'out'
+    src.write_text('HIT the disk\n')
+    conf.write_text(config + ('' if typed else '[WATCH]\nfilter_only = true\n'))
+    assert fw.main(['--config', str(conf), '--log-file', str(src), '-o', str(out), '--fallback-folder', str(tmp_path / 'fallback'),
+                    conftest.P] + (['--filter-only'] if typed else [])) == 0
+    return out
+
+
+@pytest.mark.parametrize('typed', [True, False], ids=['typed', 'in the config'])
+def test_a_typed_filter_only_only_captures_and_prints(tmp_path, monkeypatch, capsys, typed):
+    # a typed one reads the whole journal to try patterns out: as a watch does, it would push old kills and clean up the folder
+    pushes, posts, asked = told_and_asked(monkeypatch)
+    out, fallback, always = tmp_path / 'out', tmp_path / 'fallback', tmp_path / 'always.txt'
+    always.write_text('HIT\n')
+    old_month(out, '2001-01')  # old enough to be deleted
+    old_month(out, '2020-01')  # old enough to be compressed
+    old_month(fallback, '2001-01')
+    partial = out / '2020-02.tar.xz.1.partial'
+    partial.write_text('cut short')
+    then = time.time() - 2 * 86400
+    os.utime(str(partial), (then, then))
+    # with an events service the model is off, and a run that does not post to it does not ask the model in its place
+    run_over(tmp_path, '[watch]\ncompress_after_months = 1\ndelete_after_months = 240\n'
+             '[llm]\nenabled = true\nbase_url = http://llm.example/v1\nmodel = m\n'
+             '[notify]\nenabled = true\nntfy_url = https://ntfy.example/t\nevents_url = http://events.example/e\n'
+             'always_notify = %s\n' % always, typed)
+    assert len(list(out.rglob('hit_*.log'))) == 1
+    printed = capsys.readouterr().out
+    assert ('only captures and prints' in printed) == typed and ('Compress logs after' in printed) != typed
+    kept = [(out / '2001-01').is_dir(), (out / '2020-01').is_dir(), partial.exists(), (fallback / '2001-01').is_dir()]
+    assert kept == [typed] * 4
+    assert (out / '2020-01.tar.xz').exists() != typed
+    assert bool(posts) != typed and pushes == [] and asked == []
+
+
+def test_a_typed_filter_only_asks_the_model_still_and_pushes_nothing(tmp_path, monkeypatch):
+    pushes, posts, asked = told_and_asked(monkeypatch)
+    out = run_over(tmp_path, '[llm]\nenabled = true\nbase_url = http://llm.example/v1\nmodel = m\n'
+                   '[notify]\nenabled = true\nntfy_url = https://ntfy.example/t\n', True)
+    (log,) = out.rglob('hit_*.log')
+    assert len(asked) == 1 and 'LLM analysis' in log.read_text() and pushes == [] and posts == []
+
+
+@pytest.mark.parametrize('typed', [True, False], ids=['typed', 'in the config'])
+def test_a_typed_filter_only_stops_at_the_free_space_floor_and_deletes_nothing_for_it(tmp_path, monkeypatch, typed):
+    told_and_asked(monkeypatch)
+    out = tmp_path / 'out'
+    old_month(out, '2001-01')
+    then = time.time() - 2 * 86400
+    (out / '2001-01' / 'big.log').write_bytes(os.urandom(1 << 20))  # more than the room that is missing
+    for path in (out / '2001-01' / 'big.log', out / '2001-01'):
+        os.utime(str(path), (then, then))
+    monkeypatch.setattr(fw, '_free_space', lambda path: (0, 10 ** 6))  # disks that stay full whatever goes
+    # without the compressor, which may have the month in hand just when the capture asks for room
+    assert not list(run_over(tmp_path, '[watch]\ncompress_after_months = 0\n', typed).rglob('hit_*.log'))
+    assert (out / '2001-01').is_dir() == typed
 
 
 @pytest.mark.parametrize('umask, folders, files', [(0o022, 0o750, 0o640), (0o002, 0o770, 0o660), (0o077, 0o700, 0o600)])
@@ -102,13 +173,13 @@ def test_a_group_given_the_output_folder_reads_what_is_made_in_it(tmp_path):
     src = tmp_path / 'src.log'
     src.write_text('HIT now\n')
     out = tmp_path / 'out'
-    (out / '2020-01').mkdir(parents=True)
+    old_month(out, '2020-01')
     group = 4321 if os.geteuid() == 0 else os.getegid()
     os.chown(str(out), -1, group)
     os.chmod(str(out), 0o2750)
     kept = os.umask(0o022)
     try:
-        assert fw.main(['--filter_only', '--log-file', str(src), '-o', str(out), conftest.P]) == 0
+        assert fw.main(filter_only_in_config(tmp_path) + ['--log-file', str(src), '-o', str(out), conftest.P]) == 0
     finally:
         os.umask(kept)
     (log,) = incident_logs(out)
@@ -134,7 +205,7 @@ def test_a_folder_whose_captures_other_users_can_read_is_named_with_what_closes_
     def said():
         found = []
         # a start looks from the compressor's thread, which a share that hangs may hold up; an install has the folder in hand
-        assert fw.main(['--filter_only', '--log-file', str(src), '-o', str(out), conftest.P]) == 0
+        assert fw.main(filter_only_in_config(tmp_path) + ['--log-file', str(src), '-o', str(out), conftest.P]) == 0
         found.append([row for row in capsys.readouterr().out.splitlines() if 'every local user' in row])
         args = parse_cli(['--install-service', '-o', str(out), conftest.P])
         assert fw.install_service(args, systemd_available=True, unit_dir=str(tmp_path / 'units'), systemctl=ok_systemctl, command=['/bin/sh']) == 0
@@ -210,7 +281,7 @@ def test_parser_rejects_conflicting_service_flags():
 def test_module_has_no_nebula_product_name():
     src = open(fw.__file__, encoding='utf-8').read().lower()
     assert 'nebula' not in src
-    assert fw.version == '1.83'
+    assert fw.version == '1.84'
     assert fw.__version__ == fw.version
 
 

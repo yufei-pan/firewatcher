@@ -4,7 +4,7 @@ import re
 import pytest
 
 import firewatcher as fw
-from conftest import P, exec_start_words, install_over, ok_systemctl, parse_cli, service_settings
+from conftest import P, REAL_OUTPUT_FOLDER, exec_start_words, filter_only_in_config, install_over, ok_systemctl, parse_cli, service_settings
 
 
 def test_missing_default_config_uses_builtins():
@@ -166,12 +166,78 @@ def test_invalid_config_values(tmp_path):
 
 
 def test_llm_and_notify_require_their_endpoints():
-    with pytest.raises(SystemExit):
-        fw.main(['--llm', 'p.txt'])
-    with pytest.raises(SystemExit):
-        fw.main(['--notify', 'p.txt'])
-    with pytest.raises(fw.ConfigError):
-        fw.resolve_settings(parse_cli(['--llm', '--llm-base-url', 'http://127.0.0.1:9/v1', 'p.txt']), environ={})
+    for flags in (['--llm'], ['--notify'], ['--llm', '--llm-base-url', 'http://127.0.0.1:9/v1']):
+        with pytest.raises(fw.ConfigError):
+            fw.resolve_settings(parse_cli(flags + ['p.txt']), environ={})
+
+
+@pytest.mark.parametrize('text, lines', [
+    ('[notify]\nenabled = true\nntfy_url = https://ntfy.example/secret-topic-123\npriority = 7\n',
+     ['notify.priority must be 1 to 5: 7; using the default 4']),
+    ('[notify]\nenabled = true\nntfy_url = ntfy.example/secret-topic-123\n', ['notify.ntfy_url must be .*; going on without ntfy pushes']),
+    ('[notify]\nenabled = true\npriority = https://ntfy.example/secret-topic-123\n',
+     ['invalid integer for notify.priority; using the default 4', 'notifications require an ntfy topic URL .*; going on without ntfy pushes']),
+    ('[notify]\nenabled = yes, please\n', ['invalid boolean for notify.enabled: not true or false; going on without ntfy pushes']),
+    ('[notify]\nevents_url = http://ho st/secret-topic-123\n', ['notify.events_url must be .*; going on without the events service']),
+    ('[notify]\nevents_url = http://host/\ntimeout = 0\n', ['notify.timeout must be positive: 0; using the default 10']),
+    ('[llm]\nenabled = true\n', ['LLM analysis requires base_url and model .*; going on without LLM analysis']),
+    ('[llm]\ntimeout = 1m\nmax_bytes = -1\n[notify]\npriority = 0\n',
+     ['invalid integer for llm.timeout; using the default 60', 'llm.max_bytes must not be negative: -1; using the default 48000',
+      'notify.priority must be 1 to 5: 0; using the default 4']),
+    # with an events service the model is off, and a mistake in that URL does not turn it on
+    ('[llm]\nenabled = true\nbase_url = http://llm.example/v1\nmodel = m\n[notify]\nevents_url = htps://ho.st/secret-topic-123\n',
+     ['notify.events_url must be .*; going on without LLM analysis and the events service']),
+    # what 1.83 read past, for its section or its key, does not stop a service that ran
+    ('[watch]\ncapture-time = 5m\ndelete-after-months = -1\n', ['invalid integer for watch.capture_time; using the default 300',
+                                                                'watch.delete_after_months must not be negative: -1; using the default 0']),
+    ('[Watch]\nbuffer_max_mb = lots\nmin_free_percent = 90\n', ['invalid integer for watch.buffer_max_mb; using the default 16',
+                                                                   'watch.min_free_percent must be 0 to 50: 90.0; using the default 1']),
+])
+def test_a_value_that_cannot_be_used_does_not_stop_the_capturing(tmp_path, monkeypatch, capsys, text, lines):
+    # 1.83 ended with exit 2, and under a unit was started again every 5 s: nothing was captured for a wrong ntfy priority
+    records = []
+    monkeypatch.setattr(fw.syslog, 'openlog', lambda *args: None)
+    monkeypatch.setattr(fw.syslog, 'syslog', lambda *args: records.append(args))
+    pushes, posts = [], []
+    monkeypatch.setattr(fw, 'send_ntfy', lambda url, title, body, priority, token, timeout: pushes.append((priority, timeout)))
+    monkeypatch.setattr(fw, 'post_event', lambda url, token, payload, timeout: posts.append(timeout))
+    monkeypatch.setattr(fw, 'call_llm', lambda *args: pytest.fail('the model was asked'))
+    conf, src, pat = tmp_path / 'fw.conf', tmp_path / 'src.log', tmp_path / 'p.txt'
+    # filter_only in the config, under a spelling of [watch] that no case here uses: the run ends with its input and tells as a watch does
+    conf.write_text(text + '[WATCH]\nfilter_only = true\n')
+    src.write_text('HIT the disk\n')
+    pat.write_text('HIT\n')
+    assert fw.main(['--config', str(conf), '--log-file', str(src), '-o', str(tmp_path / 'out'), str(pat)]) == 0
+    assert len(list((tmp_path / 'out').rglob('hit*.log'))) == 1
+    errors = [line for priority, line in records if priority == fw.syslog.LOG_ERR]
+    assert len(errors) == len(lines) and all(re.match('firewatcher-self %s$' % line, error) for line, error in zip(lines, errors))
+    printed = capsys.readouterr()
+    assert 'secret-topic' not in printed.out + printed.err + str(records)
+    # a wrong number has a default that does; a switch, a URL or a model has none
+    assert pushes == ([(4, 10)] if 'ntfy_url = https' in text else []) and posts == ([10] if 'events_url = http://host/' in text else [])
+    # what writes a unit for it still refuses, before anything is written
+    for route in (['--print-unit'], ['--install-service', '--no-enable']):
+        with pytest.raises(SystemExit) as refused:
+            fw.main(['--config', str(conf), str(pat)] + route)
+        assert refused.value.code == 2 and lines[0].split(' ')[0] in capsys.readouterr().err
+
+
+def test_a_mistake_under_watch_still_stops_the_start(tmp_path):
+    conf = tmp_path / 'fw.conf'
+    for text in ('capture_time = 5m', 'capture_time = -1'):
+        conf.write_text('[watch]\n%s\n[notify]\npriority = 7\n' % text)
+        with pytest.raises(SystemExit) as refused:
+            fw.main(['--config', str(conf), 'p.txt'])
+        assert refused.value.code == 2
+
+
+def test_a_flag_counts_where_the_value_in_the_config_cannot_be_used(tmp_path):
+    conf = tmp_path / 'fw.conf'
+    conf.write_text('[watch]\ncapture-time = 5m\n[notify]\nenabled = ture\nntfy_url = https://ntfy.example/t\npriority = high\ntimeout = 0\n')
+    settings = fw.resolve_settings(parse_cli(['--config', str(conf), '--notify', '--ntfy-priority', '5', '--ntfy-timeout', '3', '-t', '60', 'p.txt']),
+                                   environ={}, watching=True)
+    assert settings.wrong == []
+    assert (settings.notify_enabled, settings.ntfy_priority, settings.ntfy_timeout, settings.capture_time) == (True, 5, 3, 60)
 
 
 @pytest.mark.parametrize('llm', [
@@ -263,7 +329,7 @@ def test_print_unit_without_patterns_names_only_the_config():
 
 def test_unreadable_and_duplicate_config(tmp_path):
     with pytest.raises(fw.ConfigError, match='cannot read'):
-        fw._read_config_file(str(tmp_path / 'missing.conf'))
+        fw._read_config(str(tmp_path / 'missing.conf'))
     conf = tmp_path / 'dup.conf'
     conf.write_text('[watch]\na = 1\n[watch]\nb = 2\n')
     with pytest.raises(fw.ConfigError, match='cannot read'):
@@ -282,6 +348,53 @@ def test_a_section_header_is_read_the_same_on_every_python(tmp_path):
     conf = tmp_path / 'fw.conf'
     conf.write_text(text)
     assert fw.resolve_settings(parse_cli(['--config', str(conf), 'p.txt']), environ={}).notify_enabled is True
+
+
+@pytest.mark.parametrize('text, read', [
+    ('[LLM]\nModel = m\n[ Watch ]\ncapture-time = 7\n', {'llm_model': 'm', 'capture_time': 7}),
+    # of two spellings the one that 1.83 read, so an upgrade changes nothing that was set; else the last
+    ('[watch]\ncapture_time = 5\ncapture-time = 6\n[WATCH]\ncapture_time = 7\n', {'capture_time': 5}),
+    ('[watch]\ncapture-time = 6\n[WATCH]\ncapture_time = 7\n', {'capture_time': 7}),
+    ('[watch]\noutput_folder = "/mnt/x"\nfallback_folder = \'\'\npatterns = "/a", /b\n\t\'/c\'\n',
+     {'output_folder': '/mnt/x', 'fallback_folder': '', 'pattern_file': ['/a', '/b', '/c']}),
+    ('[watch]\noutput_folder = "/mnt/x\nlog_file = "\npatterns = \'\'\n', {'output_folder': '"/mnt/x', 'log_file': '"', 'pattern_file': []}),
+    ('[notify]\ntoken = "secret"\n[llm]\nnotes = "quiet" at night\n', {'ntfy_token': '"secret"', 'llm_notes': '"quiet" at night'}),
+])
+def test_a_config_is_read_as_it_is_meant(text, read):
+    # 1.83 read [LLM] and capture-time as nothing, and "/mnt/x" as a folder of that name under /
+    assert fw._config_values(text, 'fw.conf') == read and fw._config_oddities(text, 'fw.conf') == []
+
+
+@pytest.mark.parametrize('spelled', ['[LLM]\nBase-URL = http://old/v1\n', '[llm]\nbase_url = http://old/v1\n'])
+def test_an_install_writes_a_setting_over_its_own_line_however_that_is_spelled(tmp_path, spelled):
+    conf = tmp_path / 'fw.conf'
+    conf.write_text('[watch]\npatterns = %s\n%smodel = m\n' % (P, spelled))
+    rc, _unit = install_over(conf, ['--llm-base-url', 'http://new/v1'], tmp_path / 'units')
+    assert rc == 0 and 'http://old/v1' not in conf.read_text() and conf.read_text().count('http://new/v1') == 1
+    assert fw._config_values(conf.read_text(), 'fw.conf')['llm_base_url'] == 'http://new/v1'
+
+
+def test_what_a_config_does_not_do_is_named_at_start_and_at_an_install_without_its_value(tmp_path, monkeypatch, capsys):
+    text = ('[watch]\npatterns = %s\noutput_folder = /private  # mine\nalways_notify = /private\n[notify]\nalways_notify = /private  # mine\nevents_token =\n always_notify = /private\n'
+            '[llm]\nnotes = one # of\n two\nnote = three\n[mail]\nto = private@example\n' % P)
+    conf = tmp_path / 'fw.conf'
+    conf.write_text(text)
+    monkeypatch.setattr(fw, '_watch', lambda resolved: 0)
+    for route in ([], ['--print-unit']):
+        assert fw.main(['--config', str(conf)] + route) == 0
+        assert capsys.readouterr().err.splitlines()[:5] == [
+            'Warning: %s: %s' % (conf, line) for line in (
+                'watch.output_folder took in the comment behind it, which needs a line of its own',
+                'watch.always_notify is not a setting of firewatcher, so it does nothing',
+                'notify.always_notify took in the comment behind it, which needs a line of its own',
+                'notify.events_token took in the line after it, which is indented',
+                'mail.to is not a setting of firewatcher, so it does nothing')]
+
+
+def test_a_config_an_install_writes_has_nothing_odd_in_it():
+    settings = fw.Settings()
+    settings.pattern_file, settings.always_notify = ['/a', '/b'], ['/c', '/d']
+    assert fw._config_oddities(fw.render_config_text(settings), 'fw.conf') == []
 
 
 def test_install_fills_empty_patterns_and_reports_config_write_errors(tmp_path, monkeypatch, capsys):
@@ -322,7 +435,7 @@ def test_main_announces_enabled_llm_and_notify(tmp_path, monkeypatch, capsys):
     pat = tmp_path / 'p.txt'
     pat.write_text('HIT\n')
     rc = fw.main([
-        '--filter_only', '--log-file', str(src), '-o', str(tmp_path / 'out'),
+        *filter_only_in_config(tmp_path), '--log-file', str(src), '-o', str(tmp_path / 'out'),
         '--llm', '--llm-base-url', 'http://127.0.0.1:9/v1', '--llm-model', 'm',
         '--notify', '--ntfy-url', 'https://ntfy.example/t',
         str(pat),
@@ -418,7 +531,7 @@ def test_main_does_not_print_the_ntfy_topic(tmp_path, monkeypatch, capsys):
     pat = tmp_path / 'p.txt'
     pat.write_text('HIT\n')
     rc = fw.main([
-        '--filter_only', '--log-file', str(src), '-o', str(tmp_path / 'out'),
+        *filter_only_in_config(tmp_path), '--log-file', str(src), '-o', str(tmp_path / 'out'),
         '--llm', '--llm-base-url', 'http://user:hunter2@127.0.0.1:9/v1', '--llm-model', 'm',
         '--notify', '--ntfy-url', 'https://ntfy.example/secret-topic-123',
         str(pat),
@@ -481,7 +594,7 @@ def test_main_passes_the_disk_and_memory_limits(tmp_path, monkeypatch, capsys):
     pat.write_text('HIT\n')
     src = tmp_path / 'log'
     src.write_text('x\n')
-    assert fw.main(['--filter_only', '--log-file', str(src), '--min-free-percent', '3', '--buffer-max-mb', '2', str(pat)]) == 0
+    assert fw.main(filter_only_in_config(tmp_path) + ['--log-file', str(src), '--min-free-percent', '3', '--buffer-max-mb', '2', str(pat)]) == 0
     assert (seen['min_free_percent'], seen['buffer_max_mb']) == (3, 2)
     assert 'Keeping at least 3% free' in capsys.readouterr().out
 
@@ -604,7 +717,15 @@ def test_notes_survive_a_generated_config_round_trip(tmp_path):
     assert notes_of(empty) == ''
 
 
-def test_example_config_has_an_empty_notes_setting():
-    import os
+def test_the_example_config_is_what_an_install_writes():
+    # written by hand, it had lost events_url and events_token; below its own opening lines it is the text for these settings
+    settings = fw.Settings()
+    settings.pattern_file = ['/etc/firewatcher/patterns.d']
+    settings.output_folder, settings.fallback_folder = REAL_OUTPUT_FOLDER, '/var/lib/firewatcher/captured_messages/'
+    settings.position_file = '/var/lib/firewatcher/journal.position'
+    settings.llm_base_url, settings.llm_model = 'http://127.0.0.1:11434/v1', 'llama3.1'
+    settings.ntfy_url = 'https://ntfy.sh/firewatcher-myhost-REPLACE_ME'
     example = os.path.join(os.path.dirname(fw.__file__), 'examples', 'firewatcher.conf')
-    assert notes_of(example) == ''
+    with open(example, encoding='utf-8') as handle:
+        written = [line.rstrip() for line in fw.render_config_text(settings).splitlines()]  # `key = ` where it has no value
+        assert handle.read().partition('\n\n')[2].splitlines() == written

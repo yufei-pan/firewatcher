@@ -67,4 +67,6 @@ No network; mock `urlopen`. Cover the toggle matrix, fail-open on HTTP errors an
 
 Version `1.58`.
 
-Out of scope: rate limits, a second notification backend, a model-chosen severity, and changing capture-file format.
+Out of scope: a second notification backend, a model-chosen severity, and changing capture-file format.
+
+Since 1.84 (2026-12-25) pushes have a limit, which this design left out: four at once, then one each 6 minutes, and each tells all that waits. A line of `always_notify` is pushed as it is read, not at its capture's end (README, "When you are told").

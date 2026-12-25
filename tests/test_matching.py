@@ -226,6 +226,19 @@ def test_pattern_matcher_agrees_with_fnmatch_for_wildcards_and_literals():
             assert matcher.first_match(line) == expected, (pat, line)
 
 
+@pytest.mark.parametrize('copied', ['mce: [Hardware Error]: Machine check events logged', 'systemd[1]: app.service: Failed', 'sd 2:0:0:0: [sdb]'])
+def test_a_plain_pattern_copied_from_a_line_with_brackets_matches_that_line(tmp_path, copied):
+    # [...] is a class of characters in a plain pattern, so 1.83 never matched such a line, and said nothing
+    path = tmp_path / 'p.txt'
+    path.write_text(copied + '\n[#]PF: err[0-9]\n')
+    patterns = fw.load_patterns([str(path)])
+    matcher = fw.PatternMatcher(patterns)
+    assert matcher.first_match('host kernel: ' + copied + ' and more\n') == '*%s*' % copied
+    # what the brackets mean still counts
+    assert matcher.first_match('BUG: #PF: err7\n') == '*[#]PF: err[0-9]*' and matcher.first_match('BUG: #PF: errx\n') is None
+    assert fw._pattern_counts(patterns) == '0 regex, 2 plain'
+
+
 def test_matched_pattern_label_does_not_depend_on_pattern_order():
     for order in (['*error*', '*disk*'], ['*disk*', '*error*']):
         assert fw.get_matched_pattern('disk error', {'fnmatch': order}) == '*disk*'
@@ -279,6 +292,7 @@ def loaded_as(tmp_path, monkeypatch, argv, script='firewatcher.py'):
     loader = importlib.machinery.SourceFileLoader('firewatcher_copy', path)
     module = importlib.util.module_from_spec(importlib.util.spec_from_file_location('firewatcher_copy', path, loader=loader))
     loader.exec_module(module)
+    module._uptime = fw._uptime  # conftest's, not the machine's, which may have been booted a minute ago, as every hosted CI runner is
     return module
 
 
