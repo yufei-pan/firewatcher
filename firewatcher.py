@@ -31,7 +31,7 @@ import syslog
 import threading
 import zlib
 
-version = '1.82'
+version = '1.83'
 __version__ = version
 
 DEFAULT_OUTPUT_FOLDER = '/var/log/captured_messages/'
@@ -761,6 +761,11 @@ def print(*args, **kwargs):
 		encoding = getattr(kwargs.get('file') or sys.stdout, 'encoding', None) or 'ascii'
 		args = [_as_utf8(arg).encode(encoding, 'backslashreplace').decode(encoding) for arg in args]
 		return builtins.print(*args, **kwargs)
+	except OSError as exc:
+		# A disk behind the output that is full or went read-only, which may be the incident, costs this line, not the capture or the
+		# run. Where nobody reads the output any more (a closed pipe) the run ends.
+		if exc.errno not in (errno.ENOSPC, errno.EDQUOT, errno.EFBIG, errno.EROFS):
+			raise
 
 class bcolors:
 		warning = '\033[93m'
@@ -803,7 +808,7 @@ def load_patterns(pattern_files):
 			# UTF-8 whatever the locale, as the log lines are read, a byte-order mark at the start read past. Bytes that are not UTF-8 refuse the file.
 			with open(pattern_file, 'r', encoding='utf-8-sig') as f:
 				# Lines starting with # are comments.
-				patterns = [line.strip() for line in f if line.strip() and not line.strip().startswith('#')]
+				patterns = [(number, line.strip()) for number, line in enumerate(f, 1) if line.strip() and not line.strip().startswith('#')]
 		except Exception as e:
 			print(f"Error reading pattern file: {pattern_file}")
 			print(e)
@@ -811,16 +816,17 @@ def load_patterns(pattern_files):
 		# process regex patterns if file ends with .regex
 		if pattern_file.endswith('.regex'):
 			# ignore invalid regex patterns
-			for pattern in patterns:
+			for number, pattern in patterns:
 				try:
 					compiled = re.compile(_SUPERSEDED_PATTERNS.get(pattern, pattern))
-				except Exception:
-					print(f"Invalid regex pattern: {pattern}")
+				except Exception as e:
+					# not its text, which another pattern may look for where firewatcher reads this line back
+					print(f"Invalid regex pattern in {pattern_file}, line {number}: {e}")
 					continue
 				rtn_patterns.setdefault('regex', set()).add(compiled)
 		# process fnmatch patterns if file ends with .fnmatch
 		else:
-			patterns = [f'*{pattern}*' for pattern in patterns]
+			patterns = [f'*{pattern}*' for _number, pattern in patterns]
 			rtn_patterns.setdefault('fnmatch', set()).update(patterns)
 	return rtn_patterns
 

@@ -36,7 +36,8 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Revisit when: an operator hits it.
 - Approved: chief's decisions, not the user's words (each undo is in docs/progress/questions-decided.md): C763,
   2026-12-14, text told by name; C806 and C808, 2026-12-15, lines written by another process, and a first start among the
-  starts that read an earlier run's lines back; C830 and C842, 2026-12-15, a unit in a PID namespace of its own. Until 1.82
+  starts that read an earlier run's lines back; C830 and C842, 2026-12-15, a unit in a PID namespace of its own; C1351, 2026-12-25, that such
+  a line opens a capture at once, in a normal run too, and that it is pushed like any other. Until 1.82
   these were three entries, as the startup line held the patterns' text and was read back as an incident at every start;
   1.83 prints how many patterns there are instead, which also ends the case of C817 (systemd's own child before the exec).
 
@@ -74,7 +75,8 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   after a failure, would shorten the wait at the cost of a second setting or of state; a few seconds' delay while
   the receiver is down was judged acceptable.
 - Revisit when: the delay matters in practice (a burst of alerts while the receiver is down).
-- Approved: 2026-11-01, the user chose "Known limitation".
+- Approved: 2026-11-01, the user chose "Known limitation". The wait behind other captures: chief's decision C1351, 2026-12-25, not the user's
+  words. To undo it, the user says: "hold a firewatcher release until an alert can never wait behind other captures".
 
 ### A URL whose password starts with digits and a `/` shows those digits as the port
 - Kind: known limitation
