@@ -274,6 +274,25 @@ def test_a_stop_ends_in_the_time_the_unit_gives_it(tmp_path, monkeypatch, server
     assert '\nTimeoutStopSec=%d\n' % (100 + 40 + fw.CLOSE_SPARE + 10) in fw.render_unit_file(given, command=['/bin/sh'])
 
 
+def test_a_stop_ends_the_wait_for_a_place_among_the_captures_that_wait(tmp_path, monkeypatch, server):
+    gate = threading.Event()
+    monkeypatch.setattr(fw, 'CAPTURES_WAITING_MAX', 1)
+    monkeypatch.setattr(fw, 'call_llm', lambda settings, incident: gate.wait(20))
+    monkeypatch.setattr(fw, '_append_note', lambda path, text: None)
+    worker = fw.IncidentDispatcher(settings(tmp_path, LLM + NOTIFY))
+    worker.submit(finished(pattern='P0'))
+    worker.submit(finished(pattern='P1'))
+    monkeypatch.setattr(fw, '_stop_requested', False)
+    stop = threading.Timer(0.3, setattr, (fw, '_stop_requested', True))
+    stop.start()
+    started = time.monotonic()
+    worker.submit(finished(pattern='P2'))
+    assert 0.2 < time.monotonic() - started < 5
+    gate.set()
+    worker.close()
+    assert told(server.pushes) == 3
+
+
 # --- kept in the position file ---
 
 def test_a_stop_that_cannot_tell_names_it_and_leaves_it_in_the_file(tmp_path, monkeypatch, server):
@@ -287,13 +306,14 @@ def test_a_stop_that_cannot_tell_names_it_and_leaves_it_in_the_file(tmp_path, mo
     assert [line for line in server.records if 'stopping' in line] == ['firewatcher-self stopping with 2 alerts not sent']
 
 
-def start_again(tmp_path, monkeypatch, path, quiet=0.0, **kw):
-    """A start on that position file, whose journal holds nothing new and is quiet for so long."""
+SAVED = entry(0, 'HIT saved')
+
+
+def start_again(tmp_path, monkeypatch, path, quiet=0.0, runs=None, **kw):
+    """A start on that position file, whose journal holds nothing new and is quiet for so long, or whose journalctl does as runs say."""
     position = fw.JournalPosition(str(path), context_time=60, now=T + 10)
-    last = json.loads(path.read_text())['cursor']
-    saved = entry(0, 'HIT saved')
-    assert last == cursor(0, 'HIT saved')
-    FakeJournalctl(monkeypatch, cursor=([saved], 0), reverse=([saved], 0), follow=([quiet], 0))
+    assert json.loads(path.read_text())['cursor'] == cursor(0, 'HIT saved')
+    FakeJournalctl(monkeypatch, **(runs or dict(cursor=([SAVED], 0), reverse=([SAVED], 0), follow=([quiet], 0))))
     opts = dict(output_folder=str(tmp_path / 'out'), compress_after_months=0, notify_settings=settings(tmp_path), always_notify_patterns=KILLS)
     opts.update(kw)
     fw.capture_messages(FOLLOW, {'fnmatch': {'*HIT*'}}, journal_position=position, **opts)
@@ -317,6 +337,25 @@ def test_a_start_tells_what_the_file_holds_and_takes_it_out_while_the_journal_is
     assert (True, False) in seen[:-2]  # taken out by the wait's own look, not only by the saves at the end
     record = json.loads(path.read_text())
     assert 'owed' not in record and record['cursor'] == cursor(0, 'HIT saved')
+
+
+@pytest.mark.parametrize('runs', [dict(cursor=([], 1)), dict(cursor=([SAVED], 0), reverse=([SAVED], 0), follow=([], 1))],
+                         ids=['before the saved entry', 'after the saved entry'])
+def test_starts_whose_journalctl_fails_tell_it_once(tmp_path, monkeypatch, server, runs):
+    # systemd starts the service again every few seconds meanwhile
+    path = tmp_path / 'journal.position'
+    at = {'cursor': cursor(0, 'HIT saved'), 'time': T, 'exe': '/usr/bin/old'}
+    left = dict(at, owed=[kill_alert()], unlisted=0)
+    path.write_text(json.dumps(left))
+    server.down = True
+    start_again(tmp_path, monkeypatch, path, runs=runs)
+    assert server.tries and json.loads(path.read_text()) == left
+    server.down = False
+    for _ in range(3):
+        start_again(tmp_path, monkeypatch, path, runs=runs)
+        assert len(server.pushes) == 1 and json.loads(path.read_text()) == at  # the position stays the one that was saved
+    start_again(tmp_path, monkeypatch, path)
+    assert len(server.pushes) == 1
 
 
 def test_what_a_kill_leaves_at_any_moment_is_told_by_the_next_start(tmp_path, monkeypatch, server):

@@ -102,8 +102,9 @@ BACKLOG_LAG = 2
 JOURNAL_WAIT_NOTE = 30
 # A process's output is read this much at a time: what a Linux pipe holds, so one read can empty it.
 PIPE_READ_SIZE = 1 << 16
-# The last wait of a run that read its input to the end (--filter-only, for the compressor) looks at the stop flag this
-# often; a stop in the loop reaches "Exiting." within about 0.15 s (measured on a busy capture, 2026-11-25).
+# The waits of the main thread that a stop does not end by itself (for the compressor after --filter-only, for a place among
+# the captures that wait) look at the stop flag this often; a stop in the loop reaches "Exiting." within about 0.15 s (measured
+# on a busy capture, 2026-11-25).
 STOP_LOOK = 0.1
 # A journal cursor as journalctl writes it (systemd 219 and 257 alike); a saved cursor must match it before it is used.
 _CURSOR_RE = re.compile(r's=[0-9a-f]{32};i=[0-9a-f]{1,16};b=[0-9a-f]{32};m=[0-9a-f]{1,16};t=[0-9a-f]{1,16};x=[0-9a-f]{1,16}\Z')
@@ -1879,13 +1880,26 @@ def _post_and_read(url, data, headers, timeout):
 	import urllib.request
 	url = _strip_userinfo(url)
 	request = urllib.request.Request(url, data=data, headers=headers, method='POST')
+	until = time.monotonic() + timeout + 1  # a second after _within gave up, so only that says so
+
+	def body(response):
+		# As it comes, not in one read, which goes on for as long as a byte comes now and then: each such request would keep its thread
+		# and its connection.
+		read = bytearray()
+		while len(read) < ANSWER_MAX and time.monotonic() < until:
+			piece = response.read1(ANSWER_MAX - len(read))
+			if not piece:
+				break
+			read += piece
+		return bytes(read)
+
 	try:
 		with _open_url(request, timeout) as response:
-			return response.read(ANSWER_MAX)
+			return body(response)
 	except urllib.error.HTTPError as exc:
 		detail = ''
 		try:
-			detail = exc.read(ANSWER_MAX).decode('utf-8', 'replace')
+			detail = body(exc).decode('utf-8', 'replace')
 		except Exception:
 			detail = ''
 		raise RuntimeError(_http_error_reason(exc, url, detail))
@@ -2158,10 +2172,10 @@ class IncidentDispatcher(object):
 			thread.start()
 
 	def submit(self, incident):
-		"""A finished capture, for the judge."""
+		"""A finished capture, for the judge. A stop ends the wait for a place: close() then has those that wait go without the model."""
 		with self.wake:
-			while len(self.captures) > CAPTURES_WAITING_MAX:
-				self.wake.wait()
+			while len(self.captures) > CAPTURES_WAITING_MAX and not _stop_requested:
+				self.wake.wait(STOP_LOOK)
 			self.captures.append(incident)
 			self.wake.notify_all()
 
@@ -4263,8 +4277,6 @@ class _JournalSource(object):
 				first = self.reader.entry()
 			if first is not None and first[0] == position.cursor:
 				self.last = first[0]
-				# where this run stands until it reads a line, so that what the file holds as not told can go from it when it is told
-				position.last_cursor, position.stamp_time = position.cursor, position.saved_time
 				lines = _journal_before(self.command[0], position.cursor, position.context_since, time.time(), own=self.judge)
 				try:
 					count = context.refill(lines)
@@ -4368,6 +4380,9 @@ class JournalPosition(object):
 		# sets where alerts are sent.
 		self.kept = {}
 		self.untold = dict
+		# The position as the file holds it. It is written again for a change in what is not told that comes before this run has read
+		# an entry (journalctl may fail at each start), so that what was told then is not told by the next start too.
+		self.record = {}
 		try:
 			with open(path, 'r', encoding='utf-8') as f:
 				record = json.load(f)
@@ -4379,6 +4394,7 @@ class JournalPosition(object):
 				except UnicodeEncodeError:
 					pass
 			self.kept = _alerts_in(record)
+			self.record = dict((name, record[name]) for name in ('cursor', 'time', 'exe') if name in record)
 			saved_time = int(record['time'])
 			shown = datetime.datetime.fromtimestamp(saved_time).isoformat()
 		except (OSError, ValueError, TypeError, KeyError, OverflowError) as exc:
@@ -4441,15 +4457,16 @@ class JournalPosition(object):
 		now = time.monotonic() if now is None else now
 		self.next_save = now + POSITION_SAVE_INTERVAL
 		untold = self.untold()
-		if self.last_cursor is None or not self.changed and untold == self.kept:
+		if not self.changed and untold == self.kept:
 			return
 		if self.before_save is not None:
 			self.before_save()
 		self.changed = False
 		import tempfile
-		record = {'cursor': self.last_cursor, 'time': self.stamp_time,
-				  'exe': None if self.exe is None else self.exe.decode('utf-8', 'surrogateescape')}
-		record.update(untold)
+		if self.last_cursor is not None:
+			self.record = {'cursor': self.last_cursor, 'time': self.stamp_time,
+						   'exe': None if self.exe is None else self.exe.decode('utf-8', 'surrogateescape')}
+		record = dict(self.record, **untold)
 		folder = os.path.dirname(self.path) or '.'
 		unfinished = None
 		try:

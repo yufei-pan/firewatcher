@@ -15,18 +15,9 @@ import firewatcher as fw
 from conftest import capture, finished, kill_alert, tell
 
 
-class Body:
+class Body(io.BytesIO):
     def __init__(self, payload):
-        self.payload = payload if isinstance(payload, bytes) else payload.encode('utf-8')
-
-    def read(self, size=-1):
-        return self.payload
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *exc):
-        return False
+        super().__init__(payload if isinstance(payload, bytes) else payload.encode('utf-8'))
 
 
 def chat(content):
@@ -539,6 +530,18 @@ def test_a_request_ends_within_its_timeout_however_the_answer_comes(raw_server, 
     assert time.monotonic() - started < 4
 
 
+@pytest.mark.parametrize('status', [b'200 OK', b'500 no'])
+def test_an_answer_that_never_ends_does_not_keep_its_thread_and_connection(raw_server, monkeypatch, status):
+    monkeypatch.setenv('no_proxy', '127.0.0.1')
+    before, started = set(threading.enumerate()), time.monotonic()
+    url = raw_server(HEADERS.replace(b'200 OK', status) + b'\r\n', b' ')  # for 5 s
+    with pytest.raises(RuntimeError, match='no whole answer within 0.5 seconds'):
+        fw._urlopen_bytes(url, b'{}', {}, 0.5)
+    (request,) = [thread for thread in set(threading.enumerate()) - before if thread.name == 'firewatcher-request']
+    request.join(5)
+    assert time.monotonic() - started < 4
+
+
 def test_no_more_than_its_limit_is_read_of_an_answer(raw_server, monkeypatch):
     monkeypatch.setenv('no_proxy', '127.0.0.1')
     monkeypatch.setattr(fw, 'ANSWER_MAX', 100000)
@@ -579,7 +582,7 @@ def test_helper_edges(tmp_path, monkeypatch, capsys):
     assert fw._parse_llm_object('{"title": "T", "notify": true}')['summary'] == ''
 
     class Boom:
-        def read(self, size=-1):
+        def read1(self, size=-1):
             raise OSError('unreadable')
 
         def close(self):

@@ -123,17 +123,8 @@ def test_text_firewatcher_logs_or_sends_spells_escaped_bytes_as_utf8(tmp_path, m
     # so does the model
     requests = []
 
-    class Reply(object):
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *exc):
-            return False
-
-        def read(self, size=-1):
-            return json.dumps({'choices': [{'message': {'content': '{"title": "t", "summary": "s", "notify": false}'}}]}).encode()
-
-    monkeypatch.setattr(fw, '_open_url', lambda request, timeout: requests.append(request.data) or Reply())
+    reply = json.dumps({'choices': [{'message': {'content': '{"title": "t", "summary": "s", "notify": false}'}}]}).encode()
+    monkeypatch.setattr(fw, '_open_url', lambda request, timeout: requests.append(request.data) or io.BytesIO(reply))
     settings.llm_base_url, settings.llm_model = 'http://llm.example/v1', 'm'
     fw.call_llm(settings, incident)
     assert 'Capture path: %s\n' % (tmp_path / 'café.log') in json.loads(requests[0])['messages'][1]['content']
