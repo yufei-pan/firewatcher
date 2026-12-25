@@ -82,6 +82,7 @@ def test_log_compressor_skips_rerun_within_48h(tmp_path):
     later = logs / '2019-06'
     later.mkdir()
     (later / 'x.log').write_text('x')
+    aged_all(logs)
     c.compressLogs()
     assert later.is_dir()
 
@@ -136,6 +137,7 @@ def test_log_compressor_leaves_a_month_that_is_a_link_to_a_folder_and_compresses
     elsewhere.mkdir(parents=True)
     (elsewhere / 'x.log').write_text('x')
     (logs / '2020-01').symlink_to(elsewhere)
+    aged(logs / '2020-01', 2 * DAY)
     real_listdir = os.listdir
     monkeypatch.setattr(fw.os, 'listdir', lambda path: sorted(real_listdir(path)))  # the link first, as a folder may list it
     fw.Log_Compressor(str(logs), compressAfterMonths=1, deleteLogAfterMonths=0)
@@ -366,8 +368,8 @@ def test_a_month_is_kept_for_whole_months_after_its_end(tmp_path, monkeypatch, c
 
 @pytest.mark.parametrize('compress, delete, doing', [(1, 0, 'compressing'), (0, 1, 'deleting')])
 def test_a_month_that_changed_within_the_last_day_is_left_alone_whatever_its_name_says(tmp_path, capsys, compress, delete, doing):
-    # a capture taken while the clock was years behind goes into a month of that time; once the clock is right, the next run
-    # archived or deleted it, minutes old, while it was still being judged
+    # a capture that is still written when a clock that was years behind is put right is in a month of that time, which the next run
+    # archived or deleted while it was still being judged (what was closed before that carries the wrong time itself)
     logs = month_dirs(tmp_path, '2020-01', '2020-02')
     aged(logs / '2020-01' / 'x.log', DAY - 60)
     fw.Log_Compressor(str(logs), compressAfterMonths=compress, deleteLogAfterMonths=delete)

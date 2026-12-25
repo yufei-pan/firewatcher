@@ -173,24 +173,35 @@ def test_llm_and_notify_require_their_endpoints():
 
 @pytest.mark.parametrize('text, lines', [
     ('[notify]\nenabled = true\nntfy_url = https://ntfy.example/secret-topic-123\npriority = 7\n',
-     ['notify.priority must be 1 to 5: 7; going on without ntfy pushes']),
+     ['notify.priority must be 1 to 5: 7; using the default 4']),
     ('[notify]\nenabled = true\nntfy_url = ntfy.example/secret-topic-123\n', ['notify.ntfy_url must be .*; going on without ntfy pushes']),
-    ('[notify]\nenabled = true\npriority = https://ntfy.example/secret-topic-123\n', ['invalid integer for notify.priority; going on without ntfy pushes']),
+    ('[notify]\nenabled = true\npriority = https://ntfy.example/secret-topic-123\n',
+     ['invalid integer for notify.priority; using the default 4', 'notifications require an ntfy topic URL .*; going on without ntfy pushes']),
     ('[notify]\nenabled = yes, please\n', ['invalid boolean for notify.enabled: not true or false; going on without ntfy pushes']),
     ('[notify]\nevents_url = http://ho st/secret-topic-123\n', ['notify.events_url must be .*; going on without the events service']),
-    ('[notify]\nevents_url = http://host/\ntimeout = 0\n', ['notify.timeout must be positive: 0; going on without ntfy pushes and the events service']),
+    ('[notify]\nevents_url = http://host/\ntimeout = 0\n', ['notify.timeout must be positive: 0; using the default 10']),
     ('[llm]\nenabled = true\n', ['LLM analysis requires base_url and model .*; going on without LLM analysis']),
     ('[llm]\ntimeout = 1m\nmax_bytes = -1\n[notify]\npriority = 0\n',
-     ['invalid integer for llm.timeout; going on without LLM analysis', 'llm.max_bytes must not be negative: -1; going on without LLM analysis',
-      'notify.priority must be 1 to 5: 0; going on without ntfy pushes']),
+     ['invalid integer for llm.timeout; using the default 60', 'llm.max_bytes must not be negative: -1; using the default 48000',
+      'notify.priority must be 1 to 5: 0; using the default 4']),
+    # with an events service the model is off, and a mistake in that URL does not turn it on
+    ('[llm]\nenabled = true\nbase_url = http://llm.example/v1\nmodel = m\n[notify]\nevents_url = htps://ho.st/secret-topic-123\n',
+     ['notify.events_url must be .*; going on without LLM analysis and the events service']),
+    # what 1.83 read past, for its section or its key, does not stop a service that ran
+    ('[watch]\ncapture-time = 5m\ndelete-after-months = -1\n', ['invalid integer for watch.capture_time; using the default 300',
+                                                                'watch.delete_after_months must not be negative: -1; using the default 0']),
+    ('[Watch]\nbuffer_max_mb = lots\nmin_free_percent = 90\n', ['invalid integer for watch.buffer_max_mb; using the default 16',
+                                                                   'watch.min_free_percent must be 0 to 50: 90.0; using the default 1']),
 ])
-def test_a_mistake_under_llm_or_notify_does_not_stop_the_capturing(tmp_path, monkeypatch, capsys, text, lines):
+def test_a_value_that_cannot_be_used_does_not_stop_the_capturing(tmp_path, monkeypatch, capsys, text, lines):
     # 1.83 ended with exit 2, and under a unit was started again every 5 s: nothing was captured for a wrong ntfy priority
     records = []
     monkeypatch.setattr(fw.syslog, 'openlog', lambda *args: None)
     monkeypatch.setattr(fw.syslog, 'syslog', lambda *args: records.append(args))
-    monkeypatch.setattr(fw, 'send_ntfy', lambda *args: pytest.fail('pushed'))
-    monkeypatch.setattr(fw, 'post_event', lambda *args: pytest.fail('posted'))
+    pushes, posts = [], []
+    monkeypatch.setattr(fw, 'send_ntfy', lambda url, title, body, priority, token, timeout: pushes.append((priority, timeout)))
+    monkeypatch.setattr(fw, 'post_event', lambda url, token, payload, timeout: posts.append(timeout))
+    monkeypatch.setattr(fw, 'call_llm', lambda *args: pytest.fail('the model was asked'))
     conf, src, pat = tmp_path / 'fw.conf', tmp_path / 'src.log', tmp_path / 'p.txt'
     conf.write_text(text)
     src.write_text('HIT the disk\n')
@@ -201,7 +212,8 @@ def test_a_mistake_under_llm_or_notify_does_not_stop_the_capturing(tmp_path, mon
     assert len(errors) == len(lines) and all(re.match('firewatcher-self %s$' % line, error) for line, error in zip(lines, errors))
     printed = capsys.readouterr()
     assert 'secret-topic' not in printed.out + printed.err + str(records)
-    assert 'Notifications enabled' not in printed.out and 'LLM analysis enabled' not in printed.out and 'Sending captures' not in printed.out
+    # a wrong number has a default that does; a switch, a URL or a model has none
+    assert pushes == ([(4, 10)] if 'ntfy_url = https' in text else []) and posts == ([10] if 'events_url = http://host/' in text else [])
     # what writes a unit for it still refuses, before anything is written
     for route in (['--print-unit'], ['--install-service', '--no-enable']):
         with pytest.raises(SystemExit) as refused:
@@ -216,6 +228,15 @@ def test_a_mistake_under_watch_still_stops_the_start(tmp_path):
         with pytest.raises(SystemExit) as refused:
             fw.main(['--config', str(conf), 'p.txt'])
         assert refused.value.code == 2
+
+
+def test_a_flag_counts_where_the_value_in_the_config_cannot_be_used(tmp_path):
+    conf = tmp_path / 'fw.conf'
+    conf.write_text('[watch]\ncapture-time = 5m\n[notify]\nenabled = ture\nntfy_url = https://ntfy.example/t\npriority = high\ntimeout = 0\n')
+    settings = fw.resolve_settings(parse_cli(['--config', str(conf), '--notify', '--ntfy-priority', '5', '--ntfy-timeout', '3', '-t', '60', 'p.txt']),
+                                   environ={}, watching=True)
+    assert settings.wrong == []
+    assert (settings.notify_enabled, settings.ntfy_priority, settings.ntfy_timeout, settings.capture_time) == (True, 5, 3, 60)
 
 
 @pytest.mark.parametrize('llm', [
@@ -330,7 +351,9 @@ def test_a_section_header_is_read_the_same_on_every_python(tmp_path):
 
 @pytest.mark.parametrize('text, read', [
     ('[LLM]\nModel = m\n[ Watch ]\ncapture-time = 7\n', {'llm_model': 'm', 'capture_time': 7}),
-    ('[watch]\ncapture_time = 5\ncapture-time = 6\n[WATCH]\ncapture_time = 7\n', {'capture_time': 7}),  # the last counts
+    # of two spellings the one that 1.83 read, so an upgrade changes nothing that was set; else the last
+    ('[watch]\ncapture_time = 5\ncapture-time = 6\n[WATCH]\ncapture_time = 7\n', {'capture_time': 5}),
+    ('[watch]\ncapture-time = 6\n[WATCH]\ncapture_time = 7\n', {'capture_time': 7}),
     ('[watch]\noutput_folder = "/mnt/x"\nfallback_folder = \'\'\npatterns = "/a", /b\n\t\'/c\'\n',
      {'output_folder': '/mnt/x', 'fallback_folder': '', 'pattern_file': ['/a', '/b', '/c']}),
     ('[watch]\noutput_folder = "/mnt/x\nlog_file = "\npatterns = \'\'\n', {'output_folder': '"/mnt/x', 'log_file': '"', 'pattern_file': []}),
@@ -346,7 +369,7 @@ def test_an_install_writes_a_setting_over_its_own_line_however_that_is_spelled(t
     conf = tmp_path / 'fw.conf'
     conf.write_text('[watch]\npatterns = %s\n%smodel = m\n' % (P, spelled))
     rc, _unit = install_over(conf, ['--llm-base-url', 'http://new/v1'], tmp_path / 'units')
-    assert rc == 0 and 'old' not in conf.read_text() and conf.read_text().count('http://new/v1') == 1
+    assert rc == 0 and 'http://old/v1' not in conf.read_text() and conf.read_text().count('http://new/v1') == 1
     assert fw._config_values(conf.read_text(), 'fw.conf')['llm_base_url'] == 'http://new/v1'
 
 

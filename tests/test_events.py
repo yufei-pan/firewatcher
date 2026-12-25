@@ -259,7 +259,7 @@ DISK = 'kernel: blk_update_request: I/O error, dev sdb'
 def captured(tmp_path, monkeypatch, lines, always=KILLS, **kw):
     """(the captures of these lines, the alerts of their always_notify lines) as the capture loop hands them over."""
     jobs, alerts = [], []
-    double = types.SimpleNamespace(submit=jobs.append, owe=alerts.extend, close=lambda: None)
+    double = types.SimpleNamespace(tells=True, submit=jobs.append, owe=alerts.extend, close=lambda: None)
     with monkeypatch.context() as patch:
         patch.setattr(fw, '_start_dispatcher', lambda settings: double)
         patch.setattr(fw, '_hostname', lambda: 'box')

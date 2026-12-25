@@ -325,6 +325,8 @@ def test_capture_survives_filesystems_without_fsync(tmp_path, monkeypatch):
 
 
 class RecordingDispatcher:
+    tells = True
+
     def __init__(self):
         self.jobs = []
         self.alerts = []
@@ -679,7 +681,7 @@ def test_an_always_notify_regex_is_one_pattern_shown_by_the_text_it_matched(tmp_
             always_notify_patterns={'regex': {re.compile(r'Killed process \d+')}})
     assert [alert['title'].split(': ')[1] for alert in dispatcher.alerts] == ['Killed process 1', 'Killed process 2']
     # one is a repeat of the other, whatever the text
-    assert dispatcher.alerts[0]['always'] == dispatcher.alerts[1]['always'] == [r'Killed process \d+', None]
+    assert dispatcher.alerts[0]['kinds'] == dispatcher.alerts[1]['kinds'] == [[r'Killed process \d+', None]]
 
 
 def test_the_record_of_a_capture_holds_its_kill_for_the_model_and_the_events_service(tmp_path, monkeypatch):

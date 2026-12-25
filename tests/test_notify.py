@@ -92,9 +92,9 @@ def test_lines_are_cut_only_to_their_share_of_the_body(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize('count', [2, 28, fw.FIRST_LINES_MAX])
-def test_the_body_of_a_push_holds_the_start_of_every_line_it_names(count):
+def test_the_body_of_a_push_holds_the_start_of_every_line_it_names(tmp_path, monkeypatch, count):
     lines = ['2027-01-15T08:00:00+00:00 host app[1]: line %02d %s' % (n, 'x' * 5000) for n in range(count)]
-    body = fw._notify_body('\n'.join(fw._shared(lines)), '/var/log/captured_messages/2026-12/%s.log' % ('n' * 110))
+    body = push_of(tmp_path, monkeypatch, *lines)[1]
     assert len(body.encode('utf-8')) <= fw.NTFY_BODY_MAX and all(line[:50] in body for line in lines)
 
 
@@ -360,7 +360,8 @@ def test_a_judge_that_is_behind_skips_the_model(tmp_path, monkeypatch):
     assert ['line %s' % index in told for index in range(7)] == [index in (1, 2) for index in range(7)]
 
 
-def test_a_stop_lets_the_model_end_the_capture_it_has_and_no_other(tmp_path, monkeypatch):
+@pytest.mark.parametrize('stop', [True, False], ids=['a stop', 'the end of the input'])
+def test_a_stop_lets_the_model_end_the_capture_it_has_and_no_other(tmp_path, monkeypatch, stop):
     records = silence_syslog(monkeypatch)
     pushes = []
     monkeypatch.setattr(fw, 'send_ntfy', lambda url, title, body, *args: pushes.append((title, body)))
@@ -369,8 +370,12 @@ def test_a_stop_lets_the_model_end_the_capture_it_has_and_no_other(tmp_path, mon
     for index in range(3):
         worker.submit(incident(pattern='P%s' % index, line='line %s' % index))
     until(lambda: asked == ['P0'])
-    threading.Timer(0.3, gate.set).start()
+    monkeypatch.setattr(fw, '_stop_requested', stop)
+    threading.Thread(target=lambda: (until(lambda: worker.closing), gate.set()), daemon=True).start()
     worker.close()
+    if not stop:  # --filter-only over a file: nobody waits for the end, and the analysis is what was asked for
+        assert asked == ['P0', 'P1', 'P2'] and not any('skipped' in item[1] for item in records) and not pushes
+        return
     assert asked == ['P0'] and sum('analysis skipped, firewatcher stops' in item[1] for item in records) == 2
     ((title, body),) = pushes
     assert title == 'box: P1 and 1 more' and body.startswith('line 1 / box: P2: line 2\n')
@@ -390,43 +395,53 @@ def test_a_capture_handed_over_right_before_the_stop_has_the_model_still(tmp_pat
 def test_submitting_a_capture_never_waits_for_a_server(tmp_path, monkeypatch):
     # the capture loop submits: while a server does not answer, the log is read on, and every capture is told in the end
     silence_syslog(monkeypatch)
-    gate, told = threading.Event(), []
+    gate, entered, told = threading.Event(), threading.Event(), []
 
     def send(url, title, body, priority, token, timeout):
-        gate.wait(3)
+        entered.set()
+        gate.wait(10)
         told.append((title, body))
 
     monkeypatch.setattr(fw, 'send_ntfy', send)
     dispatcher = fw.IncidentDispatcher(settings_from(tmp_path, NOTIFY))
+    dispatcher.submit(incident(tmp_path / 'cap.log', pattern='P0', line='line 0.'))
+    assert entered.wait(5)  # the push is under way
     started = time.monotonic()
-    for index in range(16):
+    for index in range(1, 16):
         dispatcher.submit(incident(tmp_path / 'cap.log', pattern='P%s' % index, line='line %s.' % index))
+    dispatcher.owe([kill_alert('the kill')])
     took = time.monotonic() - started
     gate.set()
     dispatcher.close()
-    assert took < 2 and all('line %s.' % index in ''.join(body for _title, body in told) for index in range(16))
+    bodies = ''.join(body for _title, body in told)
+    assert took < 2 and 'the kill' in bodies and all('line %s.' % index in bodies for index in range(16))
 
 
-def test_behind_a_full_queue_the_next_capture_waits_and_none_is_lost(tmp_path, monkeypatch):
-    silence_syslog(monkeypatch)
+@pytest.mark.parametrize('events', [False, True], ids=['the model hangs', 'the events service hangs'])
+def test_a_capture_that_ends_behind_a_full_queue_holds_up_no_reading(tmp_path, monkeypatch, events):
+    # up to 1.83 reading waited for a place, and with it the next kill
+    records = silence_syslog(monkeypatch)
     monkeypatch.setattr(fw, 'CAPTURES_WAITING_MAX', 2)
-    monkeypatch.setattr(fw, 'ANALYSIS_QUEUE_MAX', 9)
-    asked, most = [], []
-
-    def call_llm(settings, incident):
-        time.sleep(0.02)
-        most.append(len(dispatcher.captures))
-        asked.append(incident['pattern'])
-        return {'title': 't', 'summary': 's', 'notify': False}
-
-    monkeypatch.setattr(fw, 'call_llm', call_llm)
-    monkeypatch.setattr(fw, '_append_note', lambda path, text: None)
-    dispatcher = fw.IncidentDispatcher(settings_from(tmp_path, LLM))
-    for index in range(10):
-        dispatcher.submit(incident(pattern='P%s' % index))
-    until(lambda: not dispatcher.captures)
-    dispatcher.close()
-    assert asked == ['P%s' % index for index in range(10)] and max(most) == 3
+    monkeypatch.setattr(fw, 'ANALYSIS_QUEUE_MAX', 2)
+    pushes, posts, asks = [], [], []
+    monkeypatch.setattr(fw, 'send_ntfy', lambda url, title, body, *args: pushes.append((title, body)))
+    gate, asked = gated_model(monkeypatch)
+    monkeypatch.setattr(fw, 'post_event', lambda url, token, payload, timeout: asks.append(1) or gate.wait(5) and posts.append(payload['title']))
+    worker = fw.IncidentDispatcher(settings_from(tmp_path, LLM + NOTIFY + ('events_url = http://127.0.0.1:1/e\n' if events else '')))
+    started = time.monotonic()
+    for index in range(5):
+        worker.submit(incident('/c/%s.log' % index, pattern='P%s' % index, line='line %s' % index))
+        until(lambda: asked or asks)  # the judge has the first
+    assert time.monotonic() - started < 2 and len(worker.captures) == 3
+    if not events:
+        until(lambda: 'line 3' in str(pushes) and 'line 4' in str(pushes))  # by their lines, while the model still has the first
+    assert not gate.is_set()
+    gate.set()
+    worker.close()
+    if events:
+        assert posts == ['box: P0', 'box: P1', 'box: P2'] and not pushes
+        assert [item[1].split('event ')[1] for item in records if 'not sent' in item[1]] == [
+            'post failed: 3 captures are waiting; not sent: /c/%s.log' % index for index in (3, 4)]
 
 
 def test_an_unwritable_failure_note_does_not_end_the_judge(tmp_path, monkeypatch):
@@ -533,13 +548,13 @@ def test_a_request_ends_within_its_timeout_however_the_answer_comes(raw_server, 
 @pytest.mark.parametrize('status', [b'200 OK', b'500 no'])
 def test_an_answer_that_never_ends_does_not_keep_its_thread_and_connection(raw_server, monkeypatch, status):
     monkeypatch.setenv('no_proxy', '127.0.0.1')
-    before, started = set(threading.enumerate()), time.monotonic()
+    requests, real, started = [], fw._post_and_read, time.monotonic()
+    monkeypatch.setattr(fw, '_post_and_read', lambda *args: requests.append(threading.current_thread()) or real(*args))
     url = raw_server(HEADERS.replace(b'200 OK', status) + b'\r\n', b' ')  # for 5 s
     with pytest.raises(RuntimeError, match='no whole answer within 0.5 seconds'):
         fw._urlopen_bytes(url, b'{}', {}, 0.5)
-    (request,) = [thread for thread in set(threading.enumerate()) - before if thread.name == 'firewatcher-request']
-    request.join(5)
-    assert time.monotonic() - started < 4
+    requests[0].join(5)
+    assert not requests[0].is_alive() and time.monotonic() - started < 4
 
 
 def test_no_more_than_its_limit_is_read_of_an_answer(raw_server, monkeypatch):

@@ -309,6 +309,10 @@ def test_the_unit_the_real_command_prints_runs_what_the_install_ran(tmp_path, ve
                              universal_newlines=True, timeout=120)
     assert printed.returncode == 0, printed.stderr
     words = exec_start_words(printed.stdout)
+    if how == 'venv -m':
+        # the module by the path this Python found it by: Rocky 8's 3.6 has a venv's lib64, a link to lib, first on sys.path
+        assert os.path.realpath(words[1]) == os.path.realpath(module)
+        expected = [python, words[1]]
     assert words == expected + ['--config', str(conf)]
     # the unit's command, as systemd runs it: no PATH lookup, its own folder no part of it
     env.pop('PYTHONPATH', None)
@@ -635,8 +639,8 @@ OLD_UNIT = '[Service]\nExecStart=/bin/sh -t 60 --ntfy-url https://ntfy.example/o
 
 @pytest.mark.parametrize('running', [True, False])
 def test_a_failed_enable_over_a_unit_leaves_the_new_files_and_says_whether_the_old_service_runs(tmp_path, capsys, running):
-    # enable --now starts a unit that is stopped and leaves a running one alone, so a failure there (a mount the new unit
-    # needs that cannot be made) leaves its process running with the settings it started with. 1.74 put the old unit and
+    # enable --now starts a unit that is stopped and leaves a running one alone, so a failure there (a start that systemd
+    # refuses) leaves its process running with the settings it started with. 1.74 put the old unit and
     # config back; 1.75 puts back only the unit of a service that was running, and only where it names nothing but the
     # config. This one, as 1.73 and earlier wrote it over a config, has the settings on its ExecStart, where any local
     # user reads them; a service that is not running has nothing to put back for, so its line says nothing of it.
@@ -849,7 +853,7 @@ def test_a_failed_enable_over_a_stopped_service_leaves_the_new_unit_and_puts_not
         'systemctl enable --now failed (exit 3): %s and %s are written, and firewatcher.service is not started. When what '
         'stopped it is fixed, run the same command again, or: systemctl enable --now -- firewatcher.service\n'
         % (fw.DEFAULT_CONFIG_PATH, unit))
-    # the same command, run again once the mount works, starts it
+    # the same command, run again once what stopped it is gone, starts it
     systemctl = Systemctl(str(unit), lambda cmd: 3 if 'is-active' in cmd else 0)
     assert fw.install_service(args, systemd_available=True, unit_dir=str(unit.parent), command=['/bin/sh'],
                               systemctl=systemctl) == 0
@@ -937,11 +941,12 @@ def test_a_service_whose_unit_is_not_in_the_folder_of_the_install_is_restarted_t
 def test_an_install_names_what_the_unit_it_replaces_had_and_the_new_one_has_not(tmp_path, capsys):
     unit, _old, _args = over_a_174_unit(tmp_path)
     unit.write_text(unit_174('/etc/site.conf') + '# a note\nUMask=0027\nUser=nobody\nRequiresMountsFor=/mnt/logs\n'
-                    'Environment=FIREWATCHER_NTFY_TOKEN=private-token\nExecStartPre=/bin/sh -c private\n')
+                    'Environment=FIREWATCHER_NTFY_TOKEN=private-token\nExecStartPre=/bin/sh -c private\nTimeoutStopSec=30\n'
+                    'Environment = A=1 \\\n  TOKEN=private\nSetCredential=token:private\n')
     argv = ['--install-service', '--no-enable', P]
     assert fw.install_service(parse_cli(argv), systemd_available=True, unit_dir=str(unit.parent), command=['/bin/sh'], systemctl=ok_systemctl) == 0
-    # (not the RequiresMountsFor=, which 1.83 wrote and 1.84 means to be gone)
-    had = ['--config /etc/site.conf', 'UMask=0027', 'User=nobody', 'Environment=...', 'ExecStartPre=...']
+    # (not the RequiresMountsFor=, which 1.83 wrote and 1.84 means to be gone, nor the TimeoutStopSec=, which follows the settings)
+    had = ['--config /etc/site.conf', 'UMask=0027', 'User=nobody', 'Environment=...', 'ExecStartPre=...', 'Environment=...', 'SetCredential=...']
     assert capsys.readouterr().err == ''.join('The unit it replaces had %s, and this one has not\n' % line for line in had) + (
         'To keep a line of your own across installs, put it into a drop-in: systemctl edit -- firewatcher.service\n')
     # the settings on the ExecStart of a 1.73 unit are not said, as the ntfy topic can be among them; the same unit says nothing

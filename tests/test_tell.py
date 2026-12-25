@@ -9,7 +9,7 @@ import pytest
 
 import firewatcher as fw
 from conftest import finished, kill_alert, tell
-from test_position import FOLLOW, FakeJournalctl, T, cursor, entry, jline, of_lines, run
+from test_position import FOLLOW, FakeJournalctl, T, cursor, entry, export_popen, jline, of_lines, run
 
 NOTIFY = '[notify]\nenabled = true\nntfy_url = https://ntfy.example/alerts\ntimeout = 2\n'
 EVENTS = 'events_url = http://127.0.0.1:1/e\n'
@@ -22,10 +22,10 @@ def kill(pid, name='bash'):
     return 'kernel: Out of memory: Killed process %d (%s)' % (pid, name)
 
 
-def settings(tmp_path, text=NOTIFY):
+def settings(tmp_path, text=NOTIFY, **kw):
     path = tmp_path / 'tell.conf'
     path.write_text(text)
-    return fw.resolve_settings(fw.build_parser().parse_args(['--config', str(path), 'p.txt']), environ={})
+    return fw.resolve_settings(fw.build_parser().parse_args(['--config', str(path), 'p.txt']), environ={}, **kw)
 
 
 class Server(object):
@@ -129,14 +129,15 @@ def test_the_events_service_gets_the_kill_at_once_and_the_capture_at_its_end(tmp
 
 def test_a_model_that_hangs_holds_no_kill(tmp_path, monkeypatch, server):
     gate, asked = threading.Event(), []
-    monkeypatch.setattr(fw, 'call_llm', lambda settings, incident: asked.append(1) or gate.wait(5) and {'title': 't', 'summary': 's', 'notify': False})
+    monkeypatch.setattr(fw, 'call_llm', lambda settings, incident: asked.append(1) or gate.wait(15) and {'title': 't', 'summary': 's', 'notify': False})
     monkeypatch.setattr(fw, '_append_note', lambda path, text: None)
     worker = fw.IncidentDispatcher(settings(tmp_path, LLM + NOTIFY))
     worker.submit(finished())
     until(lambda: asked)
+    started = time.monotonic()
     worker.owe([kill_alert()])
     until(lambda: server.pushes)
-    assert not gate.is_set()
+    assert time.monotonic() - started < 4
     gate.set()
     worker.close()
     assert len(server.pushes) == 1
@@ -145,13 +146,56 @@ def test_a_model_that_hangs_holds_no_kill(tmp_path, monkeypatch, server):
 @pytest.mark.parametrize('verdict, titles', [(True, ['box: *Killed process*', 'Model title']), (False, ['box: *Killed process*'])])
 def test_after_a_kills_own_push_the_model_decides_on_another(tmp_path, monkeypatch, server, verdict, titles):
     monkeypatch.setattr(fw, 'call_llm', lambda settings, incident: {'title': 'Model title', 'summary': 'why', 'notify': verdict})
-    live(tmp_path, "echo '%s'; told; echo 'kernel: I/O error, dev sda'" % kill(1), LLM + NOTIFY)
+    live(tmp_path, "echo '%s'; told" % kill(1), LLM + NOTIFY)
     assert [title for _at, title, _body in server.pushes] == titles
     if verdict:
         assert server.pushes[1][2].startswith('why\n')
 
 
+@pytest.mark.parametrize('verdict', [True, False])
+def test_what_comes_beside_a_kill_is_named_whatever_the_model_says(tmp_path, monkeypatch, server, verdict):
+    # it may be the next kill, by a pattern that always_notify does not hold: any user can write lines that lead the model to a no
+    monkeypatch.setattr(fw, 'call_llm', lambda settings, incident: {'title': 'Model title', 'summary': 'why', 'notify': verdict})
+    live(tmp_path, "echo '%s'; told; echo 'kernel: I/O error, dev sda'" % kill(1), LLM + NOTIFY)
+    assert [title for _at, title, _body in server.pushes] == ['box: *Killed process*', 'box: *I/O error*']
+
+
 # --- the limit ---
+
+def by(uid, offset, text):
+    """The entry stored at T + offset that journald recorded as that user's; the kernel's has none."""
+    return entry(offset, text)[:-1] + (b'' if uid is None else b'_UID=%d\n' % uid) + b'\n'
+
+
+def followed(tmp_path, monkeypatch, lines, **kw):
+    """firewatcher on a journal that holds these entries, all there at once."""
+    export_popen(monkeypatch, lines)
+    opts = dict(capture_time=60, output_folder=str(tmp_path / 'out'), compress_after_months=0, notify_settings=settings(tmp_path),
+                always_notify_patterns=KILLS, journal_position=fw.JournalPosition(str(tmp_path / 'journal.position'), now=T))
+    opts.update(kw)
+    fw.capture_messages(['unused'], {'fnmatch': {'*%s*' % text for text in WATCH.splitlines()}}, **opts)
+
+
+@pytest.mark.parametrize('uid, cap', [(None, 10000), (1000, 10000), (None, 99)], ids=['in it', 'in what a user writes', 'after it'])
+def test_a_storm_of_kills_hides_no_incident_of_another_kind(tmp_path, monkeypatch, server, uid, cap):
+    # a push is under way, and more kills wait than it names, when the disk fails: its line is told by the next push, whether another
+    # kill takes it along or its own capture ends
+    server.takes = 0.3
+    storm = [by(uid, n, kill(n)) for n in range(100)]
+    then = [by(uid, 200 + n, kill(500 + n) if cap > 99 else 'quiet') for n in range(100)]
+    followed(tmp_path, monkeypatch, storm + [by(None, 150, 'I/O error, dev sda')] + then, capture_line_count_max=cap)
+    assert 'I/O error, dev sda' in ''.join(body for _at, _title, body in server.pushes)
+    assert told(server.pushes) == len([line for line in storm + then if b'Killed' in line]) + (cap == 99)
+
+
+def test_a_kill_is_named_beside_what_many_users_write_and_a_capture_keeps_a_bounded_part_of_that(tmp_path, monkeypatch, server):
+    # one user can have thousands of ids (a user namespace), each of which is a writer of its own to journald
+    server.takes = 0.3
+    kept, real_end = [], fw._end_capture
+    monkeypatch.setattr(fw, '_end_capture', lambda *args, **kw: kept.append(len(kw['incident']['first_lines'])) or real_end(*args, **kw))
+    followed(tmp_path, monkeypatch, [by(100000 + n, n, kill(n, 'fake')) for n in range(300)] + [by(None, 400, kill(9, 'real'))])
+    assert '(real)' in ''.join(body for _at, _title, body in server.pushes) and told(server.pushes) == 301
+    assert kept[0] <= fw.FIRST_LINES_MAX
 
 def test_a_storm_of_kills_is_told_whole_within_the_limit(tmp_path, monkeypatch, server):
     monkeypatch.setattr(fw, 'PUSH_GAP', 0.5)
@@ -167,28 +211,25 @@ def test_a_real_kill_is_named_beside_a_users_flood(tmp_path, monkeypatch, server
     monkeypatch.setattr(fw, 'PUSH_BURST', 2)
     server.takes = 0.3
 
-    def by(uid, offset, text):
-        return entry(offset, text)[:-1] + (b'' if uid is None else b'_UID=%d\n' % uid) + b'\n'
-
     lines = [by(1000, n, 'HIT Killed process %d (fake)' % n) for n in range(200)] + [by(None, 200, 'HIT Killed process 9 (real)')]
     run(tmp_path, monkeypatch, lines, fw.JournalPosition(str(tmp_path / 'journal.position'), now=T),
         notify_settings=settings(tmp_path), always_notify_patterns=KILLS)
     assert told(server.pushes) == 201 and '(real)' in ''.join(body for _at, _title, body in server.pushes)
 
 
-def test_captures_leave_half_of_the_pushes_and_of_the_places_to_kills(tmp_path, server):
+def test_captures_leave_half_of_the_pushes_and_some_places_to_kills(tmp_path, server):
     worker = fw.IncidentDispatcher(settings(tmp_path))
     for n in range(2):
         worker.owe([fw._untold_alert(finished(pattern='A%d' % n))])
         until(lambda: len(server.pushes) == n + 1)
-    for n in range(20):
+    for n in range(30):
         worker.owe([fw._untold_alert(finished(pattern='P%d' % n, line='line %d' % n))])
     time.sleep(0.2)
-    assert len(server.pushes) == 2 and len(worker.owed) == fw.ALERTS_LISTED // 2 and worker.unlisted == 4
+    assert len(server.pushes) == 2 and len(worker.owed) == fw.ALERTS_LISTED * 3 // 4 and worker.unlisted == 6
     worker.owe([kill_alert(kill(9), '*Killed process*')])
     until(lambda: len(server.pushes) == 3)
-    # the kill goes at once, and leads the push that tells the twenty captures held back
-    assert server.pushes[-1][1] == 'box: *Killed process* and 20 more'
+    # the kill goes at once, and leads the push that tells the thirty captures held back
+    assert server.pushes[-1][1] == 'box: *Killed process* and 30 more'
     assert server.pushes[-1][2].startswith(kill(9) + ' / box: P0: line 0 / box: P1: line 1 / ')
     worker.close()
     assert len(server.pushes) == 3
@@ -208,7 +249,7 @@ def test_other_kinds_find_a_place_beside_a_flood_of_one(tmp_path, server):
 def test_a_push_names_as_many_lines_as_it_has_room_for(tmp_path, server):
     tell(settings(tmp_path), alerts=[kill_alert('kill %d.' % n + 'x' * 4000, 'P%d' % n) for n in range(32)])
     ((_at, title, body),) = server.pushes
-    assert title == 'box: P0 and 31 more' and all('kill %d.' % n in body for n in range(31))
+    assert title == 'box: P0 and 31 more' and all('kill %d.' % n in body for n in range(32))
     assert len(body.encode('utf-8')) <= fw.NTFY_BODY_MAX
     # and a title that is as long as it may be keeps the count
     del server.pushes[:]
@@ -256,6 +297,7 @@ def test_a_stop_ends_in_the_time_the_unit_gives_it(tmp_path, monkeypatch, server
         time.sleep(seconds)
         raise RuntimeError('no answer')
 
+    monkeypatch.setattr(fw, '_stop_requested', True)
     monkeypatch.setattr(fw, 'call_llm', lambda settings, incident: slow(settings.llm_timeout))
     monkeypatch.setattr(fw, 'send_ntfy', lambda *args: slow(args[-1]))
     monkeypatch.setattr(fw, 'post_event', lambda *args: slow(args[-1]))
@@ -265,7 +307,7 @@ def test_a_stop_ends_in_the_time_the_unit_gives_it(tmp_path, monkeypatch, server
         worker = fw.IncidentDispatcher(given)
         worker.owe([kill_alert()])
         for _ in range(3):
-            worker.submit(finished())
+            worker.submit(finished(tmp_path / 'cap.log'))
         time.sleep(0.1)
         started = time.monotonic()
         worker.close()
@@ -274,28 +316,52 @@ def test_a_stop_ends_in_the_time_the_unit_gives_it(tmp_path, monkeypatch, server
     assert '\nTimeoutStopSec=%d\n' % (100 + 40 + fw.CLOSE_SPARE + 10) in fw.render_unit_file(given, command=['/bin/sh'])
 
 
-def test_a_stop_ends_the_wait_for_a_place_among_the_captures_that_wait(tmp_path, monkeypatch, server):
-    gate = threading.Event()
-    monkeypatch.setattr(fw, 'CAPTURES_WAITING_MAX', 1)
-    monkeypatch.setattr(fw, 'call_llm', lambda settings, incident: gate.wait(20))
+@pytest.mark.parametrize('hangs, left', [('call_llm', ['P0', 'P1']), ('send_ntfy', ['P0'])], ids=['the model', 'ntfy'])
+def test_a_stop_goes_on_without_a_call_that_hangs_and_names_what_it_leaves(tmp_path, monkeypatch, server, hangs, left):
+    # past every timeout, as a read of a capture on a share that does not answer
+    gate, calls = threading.Event(), []
+    monkeypatch.setattr(fw, 'CLOSE_SPARE', 0.3)
+    monkeypatch.setattr(fw, '_stop_requested', True)
     monkeypatch.setattr(fw, '_append_note', lambda path, text: None)
-    worker = fw.IncidentDispatcher(settings(tmp_path, LLM + NOTIFY))
-    worker.submit(finished(pattern='P0'))
-    worker.submit(finished(pattern='P1'))
-    monkeypatch.setattr(fw, '_stop_requested', False)
-    stop = threading.Timer(0.3, setattr, (fw, '_stop_requested', True))
-    stop.start()
+    monkeypatch.setattr(fw, hangs, lambda *args: calls.append(1) or gate.wait(20) and {'title': 't', 'summary': 's', 'notify': False})
+    text = (LLM if hangs == 'call_llm' else '[llm]\n') + 'timeout = 1\n' + NOTIFY.replace('timeout = 2', 'timeout = 1')
+    worker = fw.IncidentDispatcher(settings(tmp_path, text))
+    for pattern in left:
+        worker.submit(finished(pattern=pattern))
+    until(lambda: calls)
     started = time.monotonic()
-    worker.submit(finished(pattern='P2'))
-    assert 0.2 < time.monotonic() - started < 5
-    gate.set()
     worker.close()
-    assert told(server.pushes) == 3
+    took = time.monotonic() - started
+    named = [line.split('firewatcher-self ')[1] for line in server.records if 'stopping' in line or 'before the end' in line]
+    gate.set()
+    for thread in worker.threads:
+        thread.join(5)
+    assert took < 5 and len(calls) == 1
+    assert named == ['stopping with %d alerts not sent' % len(left)] + ['not told before the end: box: %s, /tmp/cap.log' % pattern for pattern in left]
+
+
+def test_a_push_that_the_server_refuses_for_its_text_does_not_hold_up_the_later_ones(tmp_path, monkeypatch, server):
+    # a filter in front of the server: with the line in it no push would ever go, and any user can write one
+    def refuse(url, title, body, *args):
+        if '${jndi' in title + body:
+            raise RuntimeError('HTTP 403 from https://ntfy.example: blocked')
+        server.pushes.append((time.monotonic(), title, body))
+
+    monkeypatch.setattr(fw, 'send_ntfy', refuse)
+    worker = fw.IncidentDispatcher(settings(tmp_path))
+    worker.owe([kill_alert(kill(1, '${jndi:x}'), 'P'), kill_alert(kill(2), 'P')])
+    until(lambda: server.pushes)
+    worker.owe([kill_alert(kill(3), 'P')])
+    until(lambda: len(server.pushes) == 2)
+    worker.close()
+    assert [push[1:] for push in server.pushes] == [
+        ('box: 2 alert(s)', 'The server refused their text (HTTP 403); the journal and the captures hold it.\n/tmp/cap.log'),
+        ('box: P', kill(3) + '\n/tmp/cap.log')]
 
 
 # --- kept in the position file ---
 
-def test_a_stop_that_cannot_tell_names_it_and_leaves_it_in_the_file(tmp_path, monkeypatch, server):
+def test_a_stop_that_cannot_tell_names_it_and_leaves_it_in_the_file(tmp_path, monkeypatch, server, capsys):
     server.down = True
     path = tmp_path / 'journal.position'
     lines = [entry(0, 'HIT ' + kill(1)), entry(1, 'HIT ' + kill(2))]
@@ -304,6 +370,9 @@ def test_a_stop_that_cannot_tell_names_it_and_leaves_it_in_the_file(tmp_path, mo
     assert [alert['lines'] for alert in record['owed']] == [[jline(n, 'HIT ' + kill(n + 1)).strip()] for n in (0, 1)]
     assert sum('not told before the end: box: *Killed process*, ' in line for line in server.records) == 2
     assert [line for line in server.records if 'stopping' in line] == ['firewatcher-self stopping with 2 alerts not sent']
+    # printed without what matched, which would open a capture where firewatcher reads that line back
+    printed = [line for line in capsys.readouterr().out.splitlines() if 'not told' in line]
+    assert len(printed) == 2 and all('.log' in line and 'Killed' not in line for line in printed)
 
 
 SAVED = entry(0, 'HIT saved')
@@ -383,8 +452,11 @@ def test_what_a_kill_leaves_at_any_moment_is_told_by_the_next_start(tmp_path, mo
         assert 'owed' not in json.loads(path.read_text())
 
 
-def test_the_file_holds_a_match_on_a_later_line_of_an_entry(tmp_path, monkeypatch, server):
-    # the entry's first line had its position saved, so the later ones call for no save by themselves
+def test_the_file_holds_a_kill_on_a_later_line_of_an_entry(tmp_path, monkeypatch, server):
+    # the entry's first line had its position saved, the capture that is open was synced with the line (else its next sync brings a save
+    # too), and the journal goes quiet: nothing else calls for one
+    monkeypatch.setattr(fw, 'POSITION_SAVE_INTERVAL', 0.1)
+    monkeypatch.setattr(fw, 'CAPTURE_SYNC_INTERVAL', 0)
     path = tmp_path / 'journal.position'
     files, real_save = [], fw.JournalPosition.save
 
@@ -392,10 +464,15 @@ def test_the_file_holds_a_match_on_a_later_line_of_an_entry(tmp_path, monkeypatc
         real_save(self, now)
         files.append(json.loads(path.read_text()))
 
+    def ntfy(*args):
+        server.down = bool(server.pushes)
+        server.ntfy(*args)
+
     monkeypatch.setattr(fw.JournalPosition, 'save', save)
-    run(tmp_path, monkeypatch, [of_lines(0, 'the first line\nHIT on the second\n')], fw.JournalPosition(str(path), now=T),
-        notify_settings=settings(tmp_path))
-    assert [alert['lines'] for record in files for alert in record.get('owed', [])][:1] == [['HIT on the second']]
+    monkeypatch.setattr(fw, 'send_ntfy', ntfy)
+    run(tmp_path, monkeypatch, [entry(0, 'HIT ' + kill(1)), 0.5, of_lines(2, 'a line\nHIT %s\n' % kill(2)), 1.0],
+        fw.JournalPosition(str(path), now=T), notify_settings=settings(tmp_path), always_notify_patterns=KILLS)
+    assert len(server.pushes) == 1 and any(kill(2) in str(record.get('owed')) for record in files[:-2])  # not only by the saves at the end
 
 
 def test_captures_that_wait_for_the_model_are_in_the_file(tmp_path, monkeypatch, server):
@@ -412,11 +489,33 @@ def test_captures_that_wait_for_the_model_are_in_the_file(tmp_path, monkeypatch,
     worker.close()
 
 
-def test_with_notifications_turned_off_the_file_loses_what_it_held(tmp_path, monkeypatch, server):
+@pytest.mark.parametrize('config', ['', LLM, NOTIFY.replace('https', 'htps')], ids=['turned off', 'the model alone', 'a mistake'])
+def test_a_start_that_cannot_tell_leaves_what_the_file_holds_for_one_that_can(tmp_path, monkeypatch, server, config):
     path = tmp_path / 'journal.position'
-    path.write_text(json.dumps({'cursor': cursor(0, 'HIT saved'), 'time': T, 'exe': None, 'owed': [kill_alert()], 'unlisted': 0}))
-    start_again(tmp_path, monkeypatch, path, notify_settings=None)
-    assert not server.pushes and 'owed' not in json.loads(path.read_text())
+    path.write_text(json.dumps({'cursor': cursor(0, 'HIT saved'), 'time': T, 'exe': None, 'owed': [kill_alert()], 'unlisted': 2}))
+    given = settings(tmp_path, config, watching=True)
+    start_again(tmp_path, monkeypatch, path, notify_settings=given, runs=dict(cursor=([SAVED, entry(1, 'more')], 0), reverse=([SAVED], 0)))
+    record = json.loads(path.read_text())
+    assert not server.pushes and record['owed'] == [kill_alert()] and record['cursor'] == cursor(1, 'more')
+    path.write_text(json.dumps(dict(record, cursor=cursor(0, 'HIT saved'), time=T)))
+    start_again(tmp_path, monkeypatch, path)
+    assert [title for _at, title, _body in server.pushes] == ['box: HIT and 2 more']
+
+
+def test_a_capture_that_a_killed_run_left_goes_to_the_events_service_alone(tmp_path, monkeypatch, server):
+    # as when it ends in the run that took it: the service judges it, and the phone gets only the lines of always_notify
+    path = tmp_path / 'journal.position'
+    at = {'cursor': cursor(0, 'HIT saved'), 'time': T, 'exe': None}
+    left = dict(at, owed=[fw._untold_alert(finished())], unlisted=0)
+    path.write_text(json.dumps(left))
+    server.events_down = True
+    start_again(tmp_path, monkeypatch, path, notify_settings=settings(tmp_path, NOTIFY + EVENTS))
+    assert not server.pushes and json.loads(path.read_text()) == left
+    server.events_down = False
+    start_again(tmp_path, monkeypatch, path, notify_settings=settings(tmp_path, NOTIFY + EVENTS))
+    ((_at, event),) = server.events
+    assert not server.pushes and event['title'] == 'box: HIT' and event['push'] is False
+    assert json.loads(path.read_text()) == at
 
 
 def test_a_file_of_183_is_told(tmp_path, monkeypatch, server):

@@ -16,7 +16,8 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
     lines hold no pattern's text (but for a regex that does not compile, which is named), so what is left is the echo of a
     match (`Matched pattern:`, `Matched line:`, the capture's file name), the title a model gives a capture
     (`analysis title=`), and an error line, its own or of a program it starts (`journalctl`, `tar`), that names a capture or
-    a pattern file. Such a line that arrives while a capture is open only goes into it, marked `->`. One that arrives while
+    a pattern file. Such a line that arrives while a capture is open only goes into it, marked `->`; from 1.84 one that also
+    matches `always_notify` is pushed at once as well. One that arrives while
     none is open opens a capture at once, and so does one that a start reads again (a first start, which reads the last
     `--tail-lines` lines, or from a recent boot on (1.84), or one after a hard kill, after a stop before journald had
     delivered the last lines, or after the journal lost the saved entry). That capture is pushed like any other.
@@ -96,8 +97,8 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   often a boot whose hardware clock was that far behind and was corrected before firewatcher started; a clock set
   back by hand does it too (shown without a reboot on systemd 219 to 257, 2026-11-25). Started while the clock is
   still more than a minute behind the saved line, firewatcher takes the position for one from the future and reads
-  only from the boot (1.84), or the last `--tail-lines` lines where that was longer than `--resume-max` ago. 1.68 did the
-  same, and was worse (it skipped the whole second it could not find).
+  only from the boot (1.84), or the last `--tail-lines` lines where that was longer than `--resume-max` ago. 1.68 read
+  only the last lines there, and was worse (it skipped the whole second it could not find).
 - Why: where the saved line is gone, firewatcher can only go by time, and so does journalctl: a cursor from another
   boot lands by its time (tested on systemd 219, 2026-11-23). Where the saved line is still there (a persistent
   journal), a clock set back does not change where the resume starts; the age of the position (`--resume-max`) is
