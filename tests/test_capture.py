@@ -7,6 +7,7 @@ import time
 
 import pytest
 
+import conftest
 import firewatcher as fw
 from conftest import Clock, capture, incident_logs, ScriptedPopen, ScriptedStdout, patch_popen, REAL_OUTPUT_FOLDER
 
@@ -549,6 +550,71 @@ def test_fallback_folder_is_compressed_too(tmp_path, monkeypatch):
     fallback = tmp_path / 'fallback'
     capture(tmp_path, 'noise\n', fallback_folder=str(fallback))
     assert roots == [str(tmp_path / 'out'), str(fallback)]
+
+
+# --- what is written into an output folder stays in it ---
+
+def test_a_link_in_the_place_of_journal_log_is_not_written_through(tmp_path, monkeypatch):
+    records = journal_records(monkeypatch)
+    target = tmp_path / 'elsewhere'
+    target.write_text('as it was')
+    (tmp_path / 'out').mkdir()
+    (tmp_path / 'out' / 'journal.log').symlink_to(target)
+    out = capture(tmp_path, 'HIT now\n')
+    assert target.read_text() == 'as it was' and len(incident_logs(out)) == 1
+    assert any('cannot write %s' % (out / 'journal.log') in record[1] for record in records)
+
+
+def test_a_month_folder_that_is_a_link_is_not_written_into(tmp_path, monkeypatch):
+    journal_records(monkeypatch)
+    elsewhere = tmp_path / 'elsewhere'
+    elsewhere.mkdir()
+    (tmp_path / 'out').mkdir()
+    (tmp_path / 'out' / datetime.datetime.now().strftime('%Y-%m')).symlink_to(elsewhere)
+    capture(tmp_path, 'HIT now\n', fallback_folder=str(tmp_path / 'fallback'))
+    assert os.listdir(str(elsewhere)) == []
+    (cap,) = incident_logs(tmp_path / 'fallback')
+    assert 'HIT now' in cap.read_text()
+
+
+def test_an_output_folder_that_is_a_link_is_written_into(tmp_path):
+    # the operator's own link, to a larger disk
+    disk = tmp_path / 'disk'
+    disk.mkdir()
+    (tmp_path / 'out').symlink_to(disk)
+    out = capture(tmp_path, 'HIT now\n')
+    (cap,) = incident_logs(disk)
+    assert str(out / cap.relative_to(disk)) in (disk / 'journal.log').read_text()
+
+
+def test_a_pipe_in_the_place_of_journal_log_is_not_waited_for(tmp_path):
+    out = tmp_path / 'out'
+    out.mkdir()
+    os.mkfifo(str(out / 'journal.log'))
+    src = tmp_path / 'src.log'
+    src.write_text('HIT now\n')
+    assert fw.main(['--filter_only', '--log-file', str(src), '-o', str(out), conftest.P]) == 0
+    assert len([path for path in out.rglob('hit_*.log')]) == 1
+
+
+def test_a_capture_name_taken_since_it_was_looked_for_is_not_written(tmp_path):
+    # two hosts that share the output folder open a capture of one pattern in one second
+    for name in ('c.log', 'c-1.log'):
+        (tmp_path / name).write_text('another host writes this')
+    cap = fw.CaptureFile([str(tmp_path / 'c.log')], 1.0)
+    cap.write('mine\n')
+    cap.close()
+    assert [(tmp_path / name).read_text() for name in ('c.log', 'c-1.log')] == ['another host writes this'] * 2
+    assert cap.path == str(tmp_path / 'c-1-1.log') and (tmp_path / 'c-1-1.log').read_text() == 'mine\n'
+
+
+def test_a_capture_that_became_a_link_is_neither_read_nor_added_to(tmp_path):
+    target, path = tmp_path / 'elsewhere', tmp_path / 'cap.log'
+    target.write_text('as it was')
+    path.symlink_to(target)
+    with pytest.raises(OSError):
+        fw._append_note(str(path), 'the analysis')
+    assert target.read_text() == 'as it was' and fw._event_excerpt({'path': str(path)}) == ''
 
 
 # --- always_notify ---

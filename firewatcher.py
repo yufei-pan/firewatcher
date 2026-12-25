@@ -204,6 +204,16 @@ def _fsync_path(path):
 	finally:
 		os.close(fd)
 
+def _open_own(path, flags):
+	"""open()'s opener for a file firewatcher keeps in an output folder, which may be a share that others write to: neither the
+	file nor the folder it is in may be a link, and a pipe is not waited for (each an OSError), so what is written stays in that
+	folder."""
+	folder = os.open(os.path.dirname(path) or '.', os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+	try:
+		return os.open(os.path.basename(path), flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o666, dir_fd=folder)
+	finally:
+		os.close(folder)
+
 def _syncfs(path):
 	"""Write the filesystem path is on, and no other: syncfs(2), through ctypes (Python has no os.syncfs). os.sync
 	writes every filesystem on the host, and waits for a hung NFS share. Without libc, without syncfs in it (macOS),
@@ -509,13 +519,14 @@ class Log_Compressor:
 		while True:
 			partial = f"{archive}.{number}.partial"
 			try:
-				os.close(os.open(partial, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666))
+				partial_file = open(partial, 'xb')
 				break
 			except FileExistsError:
 				number += 1
 		print(f"Compressing {dirName}")
 		try:
-			result = subprocess.run(['tar', '-cJf', partial, '-C', self.logsDir, dirName])
+			with partial_file:  # tar writes to the file that was made, whatever its name leads to by then
+				result = subprocess.run(['tar', '-cJf', '-', '-C', self.logsDir, dirName], stdout=partial_file)
 		except BaseException:
 			# tar could not be started (not on PATH, a refused fork): the empty file the create left would stay.
 			try:
@@ -1822,7 +1833,7 @@ def _capture_excerpt(path, max_bytes, marks=None):
 	max_bytes = int(max_bytes)
 	if max_bytes < 1:
 		return ''
-	with open(path, 'rb') as handle:
+	with open(path, 'rb', opener=_open_own) as handle:
 		size = os.fstat(handle.fileno()).st_size
 		if size <= max_bytes:
 			data = handle.read(max_bytes)
@@ -2000,7 +2011,7 @@ def post_event(url, token, payload, timeout):
 
 def _append_note(path, text):
 	rows = _as_utf8(text).splitlines() or ['']
-	with open(path, 'a', encoding='utf-8') as handle:
+	with open(path, 'a', encoding='utf-8', opener=_open_own) as handle:
 		handle.write('\n')
 		for row in rows:
 			handle.write('%s %s\n' % (SELF_MARKER, row))
@@ -2426,8 +2437,13 @@ class CaptureFile(object):
 				directory = os.path.dirname(path)
 				if directory:
 					os.makedirs(directory, exist_ok=True)
-				# A path written into the capture (where it moved from, where earlier lines are) keeps its own bytes.
-				handle = open(path, 'a', encoding='utf-8', errors='surrogateescape')
+				try:
+					# A path written into the capture (where it moved from, where earlier lines are) keeps its own bytes.
+					handle = open(path, 'x', encoding='utf-8', errors='surrogateescape', opener=_open_own)
+				except FileExistsError:
+					# another firewatcher that shares the folder took the name since _open_capture looked: the next one
+					self.remaining.insert(0, path[:-len('.log')] + '-1.log')
+					continue
 				if error is not None:
 					why = error if isinstance(error, str) else 'after a write error: %s' % error
 					handle.write(f"{SELF_MARKER} capture moved here from {failed} {why}\n")
@@ -2578,10 +2594,11 @@ def _open_capture(output_folder, fallback_folder, read_time, matched_pattern, he
 		name = f"{base}-{n}.log"
 	capture = CaptureFile([os.path.abspath(os.path.join(root, month, name)) for root in roots], CAPTURE_SYNC_INTERVAL, headroom=headroom)
 	if capture.saved:
-		# also record a journal of all logs captured in {folder}/journal.log, next to the month folders
-		journal_file_name = os.path.join(os.path.dirname(os.path.dirname(capture.path)), 'journal.log')
+		# also record a journal of all logs captured in {folder}/journal.log, next to the month folders; the output folder itself
+		# may be a link that the operator made
+		journal_file_name = os.path.join(os.path.realpath(os.path.dirname(os.path.dirname(capture.path))), 'journal.log')
 		try:
-			with open(journal_file_name, "a", encoding='utf-8', errors='surrogateescape') as journal_file:
+			with open(journal_file_name, "a", encoding='utf-8', errors='surrogateescape', opener=_open_own) as journal_file:
 				journal_file.write(f"{stamp.isoformat()} Captured logs for {matched_pattern} to {capture.path}\n")
 		except OSError as exc:
 			_journal(syslog.LOG_ERR, 'cannot write %s: %s' % (journal_file_name, exc))
@@ -3277,10 +3294,12 @@ def _seed_example_patterns(pattern_paths):
 			continue
 		for name, content in EXAMPLE_PATTERNS.items():
 			dest = os.path.join(path, name)
-			if not os.path.exists(dest):
-				with open(dest, 'w', encoding='utf-8') as fh:
+			try:
+				with open(dest, 'x', encoding='utf-8') as fh:
 					fh.write(content)
-				print(f"Wrote example pattern {dest}")
+			except FileExistsError:
+				continue
+			print(f"Wrote example pattern {dest}")
 
 
 
