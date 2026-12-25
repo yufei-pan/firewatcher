@@ -877,6 +877,7 @@ class Settings(object):
 		self.config_path = DEFAULT_CONFIG_PATH
 		self.config_has_patterns = False
 		self.config_open = False  # whether it holds a secret and every local user can read it
+		self.wrong = []  # a line for each mistake under [llm] and [notify] that a watch goes on without (validate_settings)
 		self.pattern_file = []
 		self.log_file = None
 		self.capture_time = 300
@@ -1028,12 +1029,13 @@ def _read_config(path):
 	return data, text.replace('\r\n', '\n').replace('\r', '\n')
 
 
-def _read_config_file(path):
-	return _config_values(_read_config(path)[1], path)
+def _read_config_file(path, wrong=None):
+	return _config_values(_read_config(path)[1], path, wrong)
 
 
-def _config_values(text, path):
-	"""{Settings attribute: value} for each setting a config file's text sets, by ConfigParser's rules."""
+def _config_values(text, path, wrong=None):
+	"""{Settings attribute: value} for each setting a config file's text sets, by ConfigParser's rules. A value of another kind than its
+	setting's under [llm] or [notify] goes into wrong, a list, as (Settings attribute, message), where one is given."""
 	parser = _ConfigParser(interpolation=None)
 	broken = None
 	try:
@@ -1064,7 +1066,12 @@ def _config_values(text, path):
 			values[dest] = str(raw).strip()
 
 	for section, key, dest, kind in _CONFIG_KEYS:
-		take(section, key, dest, kind)
+		try:
+			take(section, key, dest, kind)
+		except ConfigError as exc:
+			if wrong is None or section == 'watch':
+				raise
+			wrong.append((dest, str(exc)))
 	# Every generated config has an empty `notes =`, which must not hide `note =`.
 	if not values.get('llm_notes'):
 		take('llm', 'note', 'llm_notes', 'str')
@@ -1109,8 +1116,10 @@ def _setting_flags(args):
 			yield {'llm': 'llm_enabled', 'notify': 'notify_enabled'}.get(dest, dest), flag, value
 
 
-def resolve_settings(args, environ=None):
-	"""Merge built-in defaults, the config file, explicit CLI flags, then secret env vars."""
+def resolve_settings(args, environ=None, watching=False):
+	"""Merge built-in defaults, the config file, explicit CLI flags, then secret env vars. A setting that is not usable is a ConfigError;
+	watching, one under [llm] or [notify] only turns off what it is for (validate_settings)."""
+	wrong = [] if watching else None
 	if environ is None:
 		environ = os.environ
 	if getattr(args, 'config', None):
@@ -1129,7 +1138,7 @@ def resolve_settings(args, environ=None):
 			raise ConfigError('config file not found: %s' % config_path)
 		file_values = {}
 	else:
-		file_values = _read_config_file(config_path)
+		file_values = _read_config_file(config_path, wrong)
 	settings = Settings()
 	settings.raw = args
 	settings.config_path = config_path
@@ -1158,49 +1167,75 @@ def resolve_settings(args, environ=None):
 	settings.events_url = (settings.events_url or '').strip()
 	settings.unit_name = getattr(args, 'unit_name', None) or DEFAULT_UNIT_NAME
 	settings.no_enable = bool(getattr(args, 'no_enable', False))
-	validate_settings(settings)
+	validate_settings(settings, wrong)
 	return settings
 
 
-def validate_settings(settings):
+def _setting_errors(settings):
+	"""(Settings attribute, message) for each setting that is not usable."""
 	# With events_url the LLM never runs (the events service judges), so its settings cannot stop firewatcher.
 	llm_runs = settings.llm_enabled and not settings.events_url
 	if llm_runs and (not settings.llm_base_url or not settings.llm_model):
-		raise ConfigError('LLM analysis requires base_url and model (--llm-base-url and --llm-model, or llm.base_url and llm.model in the config)')
+		yield 'llm_enabled', 'LLM analysis requires base_url and model (--llm-base-url and --llm-model, or llm.base_url and llm.model in the config)'
 	if settings.notify_enabled and not settings.ntfy_url:
-		raise ConfigError('notifications require an ntfy topic URL (--ntfy-url, or notify.ntfy_url in the config)')
+		yield 'notify_enabled', 'notifications require an ntfy topic URL (--ntfy-url, or notify.ntfy_url in the config)'
 	# The URLs stay out of these messages: an ntfy topic works like a password.
 	if llm_runs and not _is_http_url(settings.llm_base_url):
-		raise ConfigError('llm.base_url must be an http:// or https:// URL without spaces, with a valid host and port (user:password in a URL is not supported; use api_key)')
+		yield 'llm_base_url', 'llm.base_url must be an http:// or https:// URL without spaces, with a valid host and port (user:password in a URL is not supported; use api_key)'
 	if settings.notify_enabled and not _is_http_url(settings.ntfy_url):
-		raise ConfigError('notify.ntfy_url must be an http:// or https:// URL without spaces, with a valid host and port (user:password in a URL is not supported; use token)')
+		yield 'ntfy_url', 'notify.ntfy_url must be an http:// or https:// URL without spaces, with a valid host and port (user:password in a URL is not supported; use token)'
 	if settings.events_url and not _is_http_url(settings.events_url):
-		raise ConfigError('notify.events_url must be an http:// or https:// URL without spaces, with a valid host and port (user:password in a URL is not supported; use events_token)')
+		yield 'events_url', 'notify.events_url must be an http:// or https:// URL without spaces, with a valid host and port (user:password in a URL is not supported; use events_token)'
 	for key, label in (('capture_time', 'watch.capture_time'), ('capture_time_max', 'watch.capture_time_max'),
 					   ('capture_line_count_max', 'watch.capture_line_count_max'),
 					   ('compress_after_months', 'watch.compress_after_months'),
 					   ('delete_after_months', 'watch.delete_after_months'), ('llm_max_bytes', 'llm.max_bytes')):
 		if getattr(settings, key) < 0:
-			raise ConfigError('%s must not be negative: %s' % (label, getattr(settings, key)))
+			yield key, '%s must not be negative: %s' % (label, getattr(settings, key))
 	for key, label in (('llm_timeout', 'llm.timeout'), ('ntfy_timeout', 'notify.timeout')):
 		if getattr(settings, key) <= 0:
-			raise ConfigError('%s must be positive: %s' % (label, getattr(settings, key)))
+			yield key, '%s must be positive: %s' % (label, getattr(settings, key))
 	# Far beyond any sensible value, and below where datetime and thread timeouts overflow.
 	for key, label, most in (('capture_time', 'watch.capture_time', 7 * 86400), ('capture_time_max', 'watch.capture_time_max', 30 * 86400),
 							 ('llm_timeout', 'llm.timeout', 86400), ('ntfy_timeout', 'notify.timeout', 86400)):
 		if getattr(settings, key) > most:
-			raise ConfigError('%s must be at most %d: %s' % (label, most, getattr(settings, key)))
+			yield key, '%s must be at most %d: %s' % (label, most, getattr(settings, key))
 	if not 1 <= settings.ntfy_priority <= 5:
-		raise ConfigError('notify.priority must be 1 to 5: %s' % settings.ntfy_priority)
+		yield 'ntfy_priority', 'notify.priority must be 1 to 5: %s' % settings.ntfy_priority
 	if not 1 <= settings.buffer_max_mb <= 65536:
-		raise ConfigError('watch.buffer_max_mb must be 1 to 65536: %s' % settings.buffer_max_mb)
+		yield 'buffer_max_mb', 'watch.buffer_max_mb must be 1 to 65536: %s' % settings.buffer_max_mb
 	# Above about half the disk, a floor would mostly mean deleting history and writing nothing.
 	if not 0 <= settings.min_free_percent <= 50:
-		raise ConfigError('watch.min_free_percent must be 0 to 50: %s' % settings.min_free_percent)
+		yield 'min_free_percent', 'watch.min_free_percent must be 0 to 50: %s' % settings.min_free_percent
 	if not 0 <= settings.purge_interval <= 30 * 86400:
-		raise ConfigError('watch.purge_interval must be 0 to %d seconds: %s' % (30 * 86400, settings.purge_interval))
+		yield 'purge_interval', 'watch.purge_interval must be 0 to %d seconds: %s' % (30 * 86400, settings.purge_interval)
 	if not 0 <= settings.resume_max <= 30 * 86400:
-		raise ConfigError('watch.resume_max must be 0 to %d seconds: %s' % (30 * 86400, settings.resume_max))
+		yield 'resume_max', 'watch.resume_max must be 0 to %d seconds: %s' % (30 * 86400, settings.resume_max)
+
+
+def validate_settings(settings, wrong=None):
+	"""ConfigError for a setting that is not usable. With wrong, what the config's reader found so far ([(Settings attribute, message)]),
+	a mistake under [llm] or [notify] turns off what that setting is for instead, as capturing matters more, and settings.wrong names
+	it for the log."""
+	found = iter(wrong or ())
+	while True:
+		attr, message = next(found, None) or next(_setting_errors(settings), (None, None))
+		if attr is None:
+			return
+		parts = [(switch, name) for switch, name, attrs in _PARTS if attr in attrs]
+		if wrong is None or not parts:
+			raise ConfigError(message)
+		for name in [attr] + [switch for switch, _name in parts]:
+			setattr(settings, name, getattr(Settings(), name))
+		settings.wrong.append('%s; going on without %s' % (message, ' and '.join(name for _switch, name in parts)))
+
+
+# What the settings of [llm] and [notify] are for: (its switch, its name, the settings whose mistakes turn it off on a watch).
+_PARTS = (
+	('llm_enabled', 'LLM analysis', ('llm_enabled', 'llm_base_url', 'llm_model', 'llm_timeout', 'llm_max_bytes')),
+	('notify_enabled', 'ntfy pushes', ('notify_enabled', 'ntfy_url', 'ntfy_priority', 'ntfy_timeout')),
+	('events_url', 'the events service', ('events_url', 'ntfy_timeout')),
+)
 
 
 # The server part of an http(s) URL, after any user:password, as firewatcher accepts it: a bracketed IPv6 address
@@ -4520,7 +4555,7 @@ def main(argv=None):
 	if args.uninstall_service:
 		return uninstall_service(args)
 	try:
-		resolved = resolve_settings(args)
+		resolved = resolve_settings(args, watching=not (args.install_service or args.print_unit))
 	except ConfigError as exc:
 		parser.error(str(exc))
 	if not resolved.pattern_file and not (args.install_service or args.print_unit):
@@ -4576,6 +4611,8 @@ def _watch(resolved):
 	# Every syslog line of the watch goes out as firewatcher's, whatever name the process was started under and whether
 	# or not a dispatcher runs.
 	syslog.openlog('firewatcher', syslog.LOG_PID | syslog.LOG_NDELAY, syslog.LOG_DAEMON)
+	for line in resolved.wrong:
+		_journal(syslog.LOG_ERR, line)
 	command_to_run = log_source_command(resolved)
 	if not command_to_run:
 		print("No log file specified and no journalctl / syslog / messages found. Use --log-file. Exiting.")

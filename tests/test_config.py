@@ -166,12 +166,56 @@ def test_invalid_config_values(tmp_path):
 
 
 def test_llm_and_notify_require_their_endpoints():
-    with pytest.raises(SystemExit):
-        fw.main(['--llm', 'p.txt'])
-    with pytest.raises(SystemExit):
-        fw.main(['--notify', 'p.txt'])
-    with pytest.raises(fw.ConfigError):
-        fw.resolve_settings(parse_cli(['--llm', '--llm-base-url', 'http://127.0.0.1:9/v1', 'p.txt']), environ={})
+    for flags in (['--llm'], ['--notify'], ['--llm', '--llm-base-url', 'http://127.0.0.1:9/v1']):
+        with pytest.raises(fw.ConfigError):
+            fw.resolve_settings(parse_cli(flags + ['p.txt']), environ={})
+
+
+@pytest.mark.parametrize('text, lines', [
+    ('[notify]\nenabled = true\nntfy_url = https://ntfy.example/secret-topic-123\npriority = 7\n',
+     ['notify.priority must be 1 to 5: 7; going on without ntfy pushes']),
+    ('[notify]\nenabled = true\nntfy_url = ntfy.example/secret-topic-123\n', ['notify.ntfy_url must be .*; going on without ntfy pushes']),
+    ('[notify]\nenabled = true\npriority = https://ntfy.example/secret-topic-123\n', ['invalid integer for notify.priority; going on without ntfy pushes']),
+    ('[notify]\nenabled = yes, please\n', ['invalid boolean for notify.enabled: not true or false; going on without ntfy pushes']),
+    ('[notify]\nevents_url = http://ho st/secret-topic-123\n', ['notify.events_url must be .*; going on without the events service']),
+    ('[notify]\nevents_url = http://host/\ntimeout = 0\n', ['notify.timeout must be positive: 0; going on without ntfy pushes and the events service']),
+    ('[llm]\nenabled = true\n', ['LLM analysis requires base_url and model .*; going on without LLM analysis']),
+    ('[llm]\ntimeout = 1m\nmax_bytes = -1\n[notify]\npriority = 0\n',
+     ['invalid integer for llm.timeout; going on without LLM analysis', 'llm.max_bytes must not be negative: -1; going on without LLM analysis',
+      'notify.priority must be 1 to 5: 0; going on without ntfy pushes']),
+])
+def test_a_mistake_under_llm_or_notify_does_not_stop_the_capturing(tmp_path, monkeypatch, capsys, text, lines):
+    # 1.83 ended with exit 2, and under a unit was started again every 5 s: nothing was captured for a wrong ntfy priority
+    records = []
+    monkeypatch.setattr(fw.syslog, 'openlog', lambda *args: None)
+    monkeypatch.setattr(fw.syslog, 'syslog', lambda *args: records.append(args))
+    monkeypatch.setattr(fw, 'send_ntfy', lambda *args: pytest.fail('pushed'))
+    monkeypatch.setattr(fw, 'post_event', lambda *args: pytest.fail('posted'))
+    conf, src, pat = tmp_path / 'fw.conf', tmp_path / 'src.log', tmp_path / 'p.txt'
+    conf.write_text(text)
+    src.write_text('HIT the disk\n')
+    pat.write_text('HIT\n')
+    assert fw.main(['--config', str(conf), '--filter_only', '--log-file', str(src), '-o', str(tmp_path / 'out'), str(pat)]) == 0
+    assert len(list((tmp_path / 'out').rglob('hit*.log'))) == 1
+    errors = [line for priority, line in records if priority == fw.syslog.LOG_ERR]
+    assert len(errors) == len(lines) and all(re.match('firewatcher-self %s$' % line, error) for line, error in zip(lines, errors))
+    printed = capsys.readouterr()
+    assert 'secret-topic' not in printed.out + printed.err + str(records)
+    assert 'Notifications enabled' not in printed.out and 'LLM analysis enabled' not in printed.out and 'Sending captures' not in printed.out
+    # what writes a unit for it still refuses, before anything is written
+    for route in (['--print-unit'], ['--install-service', '--no-enable']):
+        with pytest.raises(SystemExit) as refused:
+            fw.main(['--config', str(conf), str(pat)] + route)
+        assert refused.value.code == 2 and lines[0].split(' ')[0] in capsys.readouterr().err
+
+
+def test_a_mistake_under_watch_still_stops_the_start(tmp_path):
+    conf = tmp_path / 'fw.conf'
+    for text in ('capture_time = 5m', 'capture_time = -1'):
+        conf.write_text('[watch]\n%s\n[notify]\npriority = 7\n' % text)
+        with pytest.raises(SystemExit) as refused:
+            fw.main(['--config', str(conf), 'p.txt'])
+        assert refused.value.code == 2
 
 
 @pytest.mark.parametrize('llm', [
