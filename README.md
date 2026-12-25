@@ -162,7 +162,7 @@ A log file that firewatcher's own output is written into directly (`StandardOutp
 | `-o`, `--output-folder` | Where to write captures (default: `/var/log/captured_messages/`) |
 | `--fallback-folder` | Where a capture continues when the output folder cannot be written (default: `/var/lib/firewatcher/captured_messages/`; `''` disables) |
 | `--tail-lines` | Lines to start with (default: 20; `+N` from line N, not with journalctl). Not used when the journal resumes from a saved position, or is read from a recent boot |
-| `--filter-only` | Filter existing logs only (`cat` instead of `tail -F`, or `journalctl` without `--follow`). Windows are measured in read time, not log time, and existing logs are read far faster than they were written, so `-t` and `--capture-time-max` barely limit a capture: it usually runs to `--capture-line-count-max` lines or the end of the input |
+| `--filter-only` | Filter existing logs only. A file is read whole (`cat`), and so is the journal, unless `--tail-lines` is given with it (`filter_only` in the config reads the last `tail_lines` lines of the journal). Windows are measured in read time, not log time, and existing logs are read far faster than they were written, so `-t` and `--capture-time-max` barely limit a capture: it usually runs to `--capture-line-count-max` lines or the end of the input |
 | `--compress-after-months` | Tar.xz a month's folder once N whole months have passed since it ended (default: 3) |
 | `--delete-after-months` | Delete a `YYYY-MM` folder or its archive once N whole months have passed since it ended (default: 0 = never by age; the free-space floor can still delete the oldest months) |
 | `--capture-line-count-max` | Max lines written after a match (default: 10000); a journal entry counts as one, however many lines its message has. The lines before it are bounded by `-t` and `--buffer-max-mb` |
@@ -301,6 +301,8 @@ Upgrade if you count on a push for a kill: it now comes within a second of the l
 - **Lines in the config that 1.83 read past now count:** `[LLM]` is `[llm]`, `capture-time` is `capture_time`, and `output_folder = "/mnt/x"` is that folder, not one with quotes in its name. Look for such lines before you restart, as they take effect then. A key that is no setting is named at start (`... is not a setting of firewatcher, so it does nothing`).
 - A plain pattern copied from a log line with `[...]` in it matches that line ([Quick start](#quick-start)); 1.83 read the brackets as a class of characters only.
 - **`--compress-after-months` and `--delete-after-months` count whole months from the end of a month,** so captures stay up to a month longer: with 1, those of November go on 1 January. 1.83 counted from the month's first day, and a capture of 30 November was gone on 2 December.
+- `firewatcher --filter-only` reads the whole journal, as it reads the whole of a file; 1.83 read its last 20 entries. Add `--tail-lines 20` for those.
+- A clock that is set back while firewatcher runs no longer holds up the end of a capture, its push, or the saves of the capture and the position.
 - After a kill or a power cut, the capture that was open is told by its lines, without the model.
 - The position file holds what is not told under the keys `owed` and `unlisted`, no longer under `alert`; 1.84 reads 1.83's, and 1.83 reads past the new ones.
 

@@ -675,7 +675,7 @@ class DiskGuard(object):
 		"""Remove the stale partial archives there, then delete the fewest oldest months that free what is still needed,
 		if they can; whether any was freed."""
 		compressor = self.compressors.get(folder)
-		now = time.time()
+		now = time.monotonic()
 		if compressor is None or now < self.next_purge.get(folder, 0):
 			return False
 		# What a stop left counts as part of its month and would go with it. It goes first, and the room it frees
@@ -2692,7 +2692,7 @@ class CaptureFile(object):
 	def commit(self):
 		self._flush()
 		self.dirty = True
-		now = time.time()
+		now = time.monotonic()
 		if self.last_sync is None or now - self.last_sync >= self.sync_interval:
 			self.sync(now)
 
@@ -2732,7 +2732,7 @@ class CaptureFile(object):
 	def sync(self, now=None):
 		self._fsync()
 		self.dirty = False
-		self.last_sync = time.time() if now is None else now
+		self.last_sync = time.monotonic() if now is None else now
 		# Other programs fill disks too, so check at least as often as the fsync.
 		if self.handle is not None and self.headroom is not None and not self.closed:
 			self._check_room(synced=True)
@@ -2893,11 +2893,11 @@ def capture_messages(command_to_run, patterns, capture_time=300, output_folder=D
 			# The save syncs the capture first (before_save), so a quiet journal leaves no line unsaved for long.
 			journal_position.save()
 		if capture is not None:
-			if time.time() < capture_until:
+			if time.monotonic() < capture_until:
 				if capture.dirty:
 					capture.sync()
 			else:
-				end_capture(time.time())
+				end_capture(time.monotonic())
 
 	reached_eof = False
 	try:
@@ -2943,6 +2943,7 @@ def capture_messages(command_to_run, patterns, capture_time=300, output_folder=D
 						line += '\n'  # the last line of a file that ends in none: only a piece goes on without one
 					line = _visible(line)  # before anything uses it: matched, kept, written and sent, it is one text
 					read_time = time.time()
+					now = time.monotonic()  # for the intervals, which a step of the clock does not move
 					processed_line_counter += 1
 					if _reload_requested:
 						_reload_requested = False
@@ -2968,7 +2969,7 @@ def capture_messages(command_to_run, patterns, capture_time=300, output_folder=D
 						own = stream.own
 						counted = stream.cursor != journal_position.last_cursor
 						# Before matching, so a line that crashes firewatcher is not read again after the restart.
-						journal_position.saw(stream.cursor, stream.stored, read_time)
+						journal_position.saw(stream.cursor, stream.stored, now)
 						# Logged while firewatcher was stopped: its own time, so a match in that backlog has the
 						# capture_time before it as context, not the whole backlog read in the same instant.
 						if journal_position.stamp_time is not None and journal_position.stamp_time < read_time - BACKLOG_LAG:
@@ -2980,8 +2981,8 @@ def capture_messages(command_to_run, patterns, capture_time=300, output_folder=D
 
 					# A capture whose window (or capture_time_max) ran out before this line ends first,
 					# so a matching line starts a new capture instead of extending a finished one.
-					if capture and read_time > capture_until:
-						end_capture(read_time)
+					if capture and now > capture_until:
+						end_capture(now)
 
 					# if the current line matches the pattern, capture the logs for the next capture_time seconds
 					if journal_position is not None:
@@ -3008,7 +3009,7 @@ def capture_messages(command_to_run, patterns, capture_time=300, output_folder=D
 													headroom=disk_guard.headroom if min_free_percent > 0 else None)
 							print(f"Capturing logs to {capture.path}" if capture.saved else "Capture not saved: no output folder could be written")
 							if capture_time_max > 0:
-								capture_ends_by = read_time + capture_time_max
+								capture_ends_by = now + capture_time_max
 							capture.write(bcolors.warning + '-'*80 +bcolors.ENDC + '\n')
 							# Write the matched pattern and the line that matched
 							capture.write(f"{bcolors.warning}Matched pattern: {bcolors.critical}{matched_pattern}{bcolors.ENDC}\n")
@@ -3084,14 +3085,14 @@ def capture_messages(command_to_run, patterns, capture_time=300, output_folder=D
 							incident['untold'] = {}
 						if opened and journal_position is not None:
 							# Now that the capture holds the match, a crash repeats this capture after the restart rather than losing it.
-							journal_position.save(read_time)
+							journal_position.save(now)
 						# If a match is found, set to capture the next capture_time seconds; 1 where it is 0, so that the echo of the match,
 						# where it comes back in what is read, falls into this capture and opens none
-						capture_until = read_time + (capture_time or 1)
+						capture_until = now + (capture_time or 1)
 						if capture_ends_by is not None:
 							capture_until = min(capture_until, capture_ends_by)
 						if captured_line_counter > capture_line_count_max:
-							end_capture(read_time)
+							end_capture(now)
 					# if the current line doesn't match the pattern, continue to write the logs to the current log file
 					elif capture:
 						capture.write(line)
@@ -3101,7 +3102,7 @@ def capture_messages(command_to_run, patterns, capture_time=300, output_folder=D
 							_add_to_ranges(written['ranges'], processed_line_counter)
 							written['last_time'] = read_time
 						if captured_line_counter > capture_line_count_max:
-							end_capture(read_time)
+							end_capture(now)
 					# if no capture is open, check for log compression
 					else:
 						for log_compressor in log_compressors:
@@ -3119,11 +3120,11 @@ def capture_messages(command_to_run, patterns, capture_time=300, output_folder=D
 						pass
 				# Finish the capture now: leaving the with block waits for the log reader, which a stuck one could hold up.
 				if capture:
-					end_capture(time.time())
+					end_capture(time.monotonic())
 	finally:
 		try:
 			if capture:
-				end_capture(time.time())
+				end_capture(time.monotonic())
 		finally:
 			try:
 				if journal_position is not None:
@@ -3864,7 +3865,7 @@ def build_parser():
 	parser.add_argument('--tail_lines', '--tail-lines', type=str, default=None, help='Number of lines to tail from the log file. Default: 20 lines. ( Note: Use +N to tail from the Nth line.) ( Note: +N does not work with journalctl.)')
 
 	filt = parser.add_mutually_exclusive_group()
-	filt.add_argument('--filter_only', '--filter-only', dest='filter_only', action='store_true', help='Only filter logs and do not wait for new lines. Uses cat instead of tail -F, or journalctl without --follow. '
+	filt.add_argument('--filter_only', '--filter-only', dest='filter_only', action='store_true', help='Only filter logs and do not wait for new lines. A file is read whole (cat), and so is the journal, unless --tail-lines is given with it; filter_only in the config reads the last tail_lines lines of the journal. '
 					  'Lines arrive faster than real time, so -t and --capture-time-max do not bound a capture: it runs to --capture_line_count_max lines or the end of the input.')
 	filt.add_argument('--no-filter_only', '--no-filter-only', dest='filter_only', action='store_false', help='Follow new log lines. Overrides filter_only from the config file.')
 	parser.add_argument('--compress-after-months', type=int, default=None, help='Compress a month of captures once this many whole months have passed since it ended. Default: 3.')
@@ -4114,7 +4115,7 @@ class _WaitingPipe(io.RawIOBase):
 				raise KeyboardInterrupt
 			when = None if self.deadline is None else self.deadline()
 			waits = [self.fd] if _wakeup_fd is None else [self.fd, _wakeup_fd]
-			ready = select.select(waits, [], [], None if when is None else max(0, when - time.time()))[0]
+			ready = select.select(waits, [], [], None if when is None else max(0, when - time.monotonic()))[0]
 			if _wakeup_fd is not None and _wakeup_fd in ready:
 				if _stop_signalled():
 					raise KeyboardInterrupt
@@ -4148,7 +4149,7 @@ def _noted_wait(stream, what):
 	"""One log line when a read inside waits JOURNAL_WAIT_NOTE seconds for stream (from _stoppable), a deadline of that
 	wait. It decides nothing: the wait goes on, and a stop ends it as it ends any other."""
 	pipe = stream.raw
-	note_at = time.time() + JOURNAL_WAIT_NOTE
+	note_at = time.monotonic() + JOURNAL_WAIT_NOTE
 
 	def note():
 		nonlocal note_at
@@ -4439,7 +4440,7 @@ class JournalPosition(object):
 	def save(self, now=None):
 		"""Write the position atomically; a failure is logged once and retried at the next save."""
 		import json
-		now = time.time() if now is None else now
+		now = time.monotonic() if now is None else now
 		self.next_save = now + POSITION_SAVE_INTERVAL
 		untold = self.untold()
 		if self.last_cursor is None or not self.changed and untold == self.kept:
@@ -4528,7 +4529,11 @@ def log_source_command(args):
 		file_pre = ['tail', '-n', str(args.tail_lines), '-F']
 	if args.log_file:
 		return file_pre + [args.log_file]
-	journal = ['journalctl', '--all', '--no-pager', '--lines=%s' % args.tail_lines]
+	journal = ['journalctl', '--all', '--no-pager']
+	# A --filter-only that is typed reads the whole journal, as it reads the whole of a file; one in the config may be a service's, which
+	# is started again and again and would read it all each time.
+	if not getattr(args.raw, 'filter_only', None) or getattr(args.raw, 'tail_lines', None):
+		journal.append('--lines=%s' % args.tail_lines)
 	if not args.filter_only:
 		journal.append('--follow')
 	has_journalctl = shutil.which('journalctl') is not None

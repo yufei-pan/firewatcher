@@ -240,3 +240,9 @@ entries go last, in the same commit as the change:
 - Why we had to change: the age was counted in units of 30 days from the month's first day, so with 1 a capture of the month's last day was deleted a day later. A capture taken while the clock was years behind went into a month of that time, and the first run after the clock was set right archived or deleted it, minutes old.
 - Original design was wrong because: it took the name of a folder for the age of what is in it, at the end where that keeps the least.
 - Lesson: when a group of records expires by one date, count from its newest record, and let the time of its last change overrule its name. Two rules that remove the same thing (by age, for space) ask the same questions first.
+
+## 2026-12-25 firewatcher 1.84: a typed --filter-only reads the whole journal
+- Changed: `--filter-only` on the command line reads the journal from its first entry, unless `--tail-lines` is typed with it. `filter_only` in the config reads the last `tail_lines` entries, as before.
+- Why we had to change: the flag read a file whole and the last 20 entries of the journal, and `Processed 20 lines.` was the only sign of it.
+- Original design was wrong because: the number of lines a follow starts with was passed on to a read that does not follow, where it means how much of the answer is given.
+- Lesson: when an option chooses another job, go through the settings it inherits from the first job, and ask of each what it means there. A flag that a person types and the same key in a service's config can deserve different defaults: the person runs it once and waits for the answer, the service is started again each time it ends.

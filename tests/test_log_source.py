@@ -16,6 +16,19 @@ def test_log_source_command_filter_only_journalctl(monkeypatch):
     assert '--lines=20' in cmd2
 
 
+def test_a_typed_filter_only_reads_the_whole_journal_as_it_reads_a_whole_file(tmp_path, monkeypatch):
+    # 1.83 read its last 20 entries, where a file was read whole
+    use_journal(monkeypatch)
+    conf = tmp_path / 'fw.conf'
+    conf.write_text('[watch]\ntail_lines = 20\n')  # as every config an install writes has it
+    whole = ['journalctl', '--all', '--no-pager']
+    assert fw.log_source_command(parse_cli(['--config', str(conf), '--filter-only', 'p.txt'])) == whole
+    assert fw.log_source_command(parse_cli(['--config', str(conf), '--filter-only', '--tail-lines', '5', 'p.txt'])) == whole + ['--lines=5']
+    # in the config it may be a service's, which systemd starts again each time it ends
+    conf.write_text('[watch]\nfilter_only = true\n')
+    assert fw.log_source_command(parse_cli(['--config', str(conf), 'p.txt'])) == whole + ['--lines=20']
+
+
 def test_log_source_command_log_file_cat_vs_tail(monkeypatch):
     monkeypatch.setattr(fw.shutil, 'which', lambda name: None)
     parsed = parse_cli(['--filter_only', '--log-file', '/tmp/x.log', 'p.txt'])

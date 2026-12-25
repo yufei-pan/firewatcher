@@ -301,6 +301,11 @@ class Clock:
     def time(self):
         return self.t
 
+    def install(self, monkeypatch):
+        """Both clocks firewatcher reads go by this one: the time of day, and the one it measures intervals by."""
+        monkeypatch.setattr(fw.time, 'time', self.time)
+        monkeypatch.setattr(fw.time, 'monotonic', self.time)
+
 
 _FEEDS = {}  # the descriptor firewatcher reads: its Feed
 _real_select = select.select

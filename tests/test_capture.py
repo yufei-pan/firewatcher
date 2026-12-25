@@ -191,7 +191,7 @@ def test_capture_compresses_on_unmatched_traffic(tmp_path, monkeypatch):
 
 def test_capture_drops_buffer_older_than_window(tmp_path, monkeypatch):
     clock = Clock(1_000_000.0)
-    monkeypatch.setattr(fw.time, 'time', clock.time)
+    clock.install(monkeypatch)
     pat = tmp_path / 'p.txt'
     pat.write_text('HIT\n')
     patterns = fw.load_patterns([str(pat)])
@@ -210,7 +210,7 @@ def test_capture_drops_buffer_older_than_window(tmp_path, monkeypatch):
 
 def test_capture_rematch_extends_window(tmp_path, monkeypatch):
     clock = Clock(1_000_000.0)
-    monkeypatch.setattr(fw.time, 'time', clock.time)
+    clock.install(monkeypatch)
     pat = tmp_path / 'p.txt'
     pat.write_text('HIT\n')
     patterns = fw.load_patterns([str(pat)])
@@ -251,7 +251,7 @@ def test_full_window_of_context_is_kept_past_ten_thousand_lines(tmp_path):
 
 def test_capture_does_not_report_dropped_lines_that_aged_out(tmp_path, monkeypatch):
     clock = Clock(1_000_000.0)
-    monkeypatch.setattr(fw.time, 'time', clock.time)
+    clock.install(monkeypatch)
     popen = ScriptedPopen([
         ('old-1\n', 0), ('old-2\n', 0), ('old-3\n', 0),
         ('mid\n', 70), ('HIT now\n', 0),
@@ -280,7 +280,7 @@ def test_capture_opens_the_capture_file_once(tmp_path, monkeypatch):
 
 def test_capture_fsyncs_at_most_once_per_interval(tmp_path, monkeypatch):
     clock = Clock(1_000_000.0)
-    monkeypatch.setattr(fw.time, 'time', clock.time)
+    clock.install(monkeypatch)
     synced_at = []
     monkeypatch.setattr(fw.os, 'fsync', lambda fd: synced_at.append(clock.t))
     popen = ScriptedPopen([
@@ -360,7 +360,7 @@ def repeating_hits(clock):
 
 def test_capture_time_max_ends_a_capture_its_pattern_keeps_extending(tmp_path, monkeypatch):
     clock = Clock(1_000_000.0)
-    monkeypatch.setattr(fw.time, 'time', clock.time)
+    clock.install(monkeypatch)
     out = run_scripted(tmp_path, monkeypatch, repeating_hits(clock), capture_time_max=120)
     first, second = (p.read_text() for p in incident_logs(out))
     assert '-> HIT 3' in first
@@ -373,7 +373,7 @@ def test_capture_time_max_ends_a_capture_its_pattern_keeps_extending(tmp_path, m
 
 def test_capture_time_max_zero_disables_the_bound(tmp_path, monkeypatch):
     clock = Clock(1_000_000.0)
-    monkeypatch.setattr(fw.time, 'time', clock.time)
+    clock.install(monkeypatch)
     out = run_scripted(tmp_path, monkeypatch, repeating_hits(clock), capture_time_max=0)
     (only,) = incident_logs(out)
     assert '-> HIT 4' in only.read_text()
@@ -381,7 +381,7 @@ def test_capture_time_max_zero_disables_the_bound(tmp_path, monkeypatch):
 
 def test_match_after_the_window_ran_out_starts_a_new_capture(tmp_path, monkeypatch):
     clock = Clock(1_000_000.0)
-    monkeypatch.setattr(fw.time, 'time', clock.time)
+    clock.install(monkeypatch)
     out = run_scripted(tmp_path, monkeypatch, ScriptedPopen([('HIT 1\n', 0), ('HIT 2\n', 70)], clock=clock))
     first, second = (p.read_text() for p in incident_logs(out))
     assert 'HIT 2' not in first
@@ -397,7 +397,7 @@ def test_capture_time_max_default_matches_cli():
 def test_with_a_window_of_0_the_echo_of_a_match_stays_in_its_capture(tmp_path, monkeypatch):
     # its own output comes back in the log it reads, with nothing that tells it, 0.1 s after it was printed
     clock = Clock(1_000_000.0)
-    monkeypatch.setattr(fw.time, 'time', clock.time)
+    clock.install(monkeypatch)
     lines = [('HIT 1\n', 0), ('  Matched pattern: *HIT*\n', 0.1), ('  Matched line:    HIT 1\n', 0), ('HIT 2\n', 5)]
     first, second = incident_logs(run_scripted(tmp_path, monkeypatch, ScriptedPopen(lines, clock=clock), capture_time=0))
     assert '-> Matched line:    HIT 1' in first.read_text() and 'Matched line:    HIT 2' in second.read_text()
@@ -539,7 +539,7 @@ def test_interrupted_end_of_capture_still_hands_over_the_incident(tmp_path, monk
 
 def test_captures_opened_in_the_same_second_get_their_own_files(tmp_path, monkeypatch):
     clock = Clock(1_000_000.0)
-    monkeypatch.setattr(fw.time, 'time', clock.time)
+    clock.install(monkeypatch)
     # the line cap ends the first capture, and the next match opens another in the same second
     popen = ScriptedPopen([('HIT 1\n', 0), ('HIT 2\n', 0), ('HIT 3\n', 0)], clock=clock)
     out = run_scripted(tmp_path, monkeypatch, popen, capture_line_count_max=0)
@@ -702,7 +702,7 @@ def test_interrupt_while_handling_a_line_still_finishes_the_capture(tmp_path, mo
 def test_interrupt_while_opening_a_capture_does_not_resend_the_previous_incident(tmp_path, monkeypatch):
     dispatcher = recording_dispatcher(monkeypatch)
     clock = Clock(1_000_000.0)
-    monkeypatch.setattr(fw.time, 'time', clock.time)
+    clock.install(monkeypatch)
     calls = []
 
     def hostname():
@@ -875,7 +875,7 @@ def test_purge_keeps_history_when_it_cannot_make_room(tmp_path, monkeypatch):
 def test_purge_runs_at_most_once_an_hour_per_folder(tmp_path, monkeypatch):
     journal_records(monkeypatch)
     clock = Clock(time.time())
-    monkeypatch.setattr(fw.time, 'time', clock.time)
+    clock.install(monkeypatch)
     out = tmp_path / 'out'
     months(out, **{'2020-01': 200_000, '2020-02': 200_000})
     disk = FakeDisk(monkeypatch, out, 10_000_000)
@@ -978,7 +978,7 @@ def test_a_purge_that_the_stale_partial_archive_alone_covers_waits_the_full_inte
     disk = FakeDisk(monkeypatch, out, 10_000_000)
     disk.set_headroom(-100_000, 0.10)
     assert guard.headroom(str(out / '2026-10' / 'hit.log')) >= fw.MIN_HEADROOM
-    assert guard.next_purge[str(out)] > time.time() + guard.purge_retry
+    assert guard.next_purge[str(out)] > time.monotonic() + guard.purge_retry
 
 
 def test_a_purge_that_the_months_cannot_cover_still_removes_the_stale_partial_archive(tmp_path, monkeypatch):
@@ -1115,7 +1115,7 @@ def test_capture_skips_a_full_output_folder_for_the_fallback(tmp_path, monkeypat
 def test_capture_moves_when_its_folder_fills_up(tmp_path, monkeypatch):
     journal_records(monkeypatch)
     clock = Clock(1_000_000.0)
-    monkeypatch.setattr(fw.time, 'time', clock.time)
+    clock.install(monkeypatch)
     out = tmp_path / 'out'
     fallback = tmp_path / 'fallback'
     full = {'out': False}
@@ -1141,7 +1141,7 @@ def test_fast_capture_never_runs_past_the_floor(tmp_path, monkeypatch):
     # A 1 MB filesystem with a 10% floor and 300 KB free, written far faster than the once-a-second fsync.
     journal_records(monkeypatch)
     clock = Clock(1_000_000.0)
-    monkeypatch.setattr(fw.time, 'time', clock.time)
+    clock.install(monkeypatch)
     out = tmp_path / 'out'
     fallback = tmp_path / 'fallback'
     size, already_used = 1_000_000, 700_000
@@ -1165,7 +1165,7 @@ def fast_capture(tmp_path, monkeypatch, lines, out_room, fallback_room=None, **k
     above a 10% floor, and a fallback disk with fallback_room (None: plenty). Returns both disks."""
     journal_records(monkeypatch)
     clock = Clock(1_000_000.0)
-    monkeypatch.setattr(fw.time, 'time', clock.time)
+    clock.install(monkeypatch)
     out = tmp_path / 'out'
     fallback = tmp_path / 'fallback'
     out.mkdir()
@@ -1378,7 +1378,7 @@ def test_purge_is_sized_for_what_the_caller_needs(tmp_path, monkeypatch):
 def test_a_purge_that_cannot_help_is_not_retried_for_every_capture(tmp_path, monkeypatch):
     journal_records(monkeypatch)
     clock = Clock(time.time())
-    monkeypatch.setattr(fw.time, 'time', clock.time)
+    clock.install(monkeypatch)
     out = tmp_path / 'out'
     months(out, **{'2020-01': 10_000})
     disk = FakeDisk(monkeypatch, out, 10_000_000)
@@ -1488,7 +1488,7 @@ def test_purge_interval_is_a_setting(tmp_path, monkeypatch):
     journal_records(monkeypatch)
     monkeypatch.setattr(fw, '_syncfs', lambda path: None)
     clock = Clock(time.time())
-    monkeypatch.setattr(fw.time, 'time', clock.time)
+    clock.install(monkeypatch)
     out = tmp_path / 'out'
     months(out, **{'2020-01': 200_000, '2020-02': 200_000})
     disk = FakeDisk(monkeypatch, out, 10_000_000)
@@ -1527,7 +1527,7 @@ def test_storm_capture_leaves_out_what_the_previous_one_holds(tmp_path):
 
 def test_lines_between_captures_are_kept(tmp_path, monkeypatch):
     clock = Clock(1_000_000.0)
-    monkeypatch.setattr(fw.time, 'time', clock.time)
+    clock.install(monkeypatch)
     popen = ScriptedPopen([('HIT 1\n', 0), ('in-first\n', 1), ('gap-1\n', 70), ('gap-2\n', 1), ('HIT 2\n', 1)], clock=clock)
     out = run_scripted(tmp_path, monkeypatch, popen, capture_time=60)
     first, second = (p.read_text() for p in incident_logs(out))
@@ -1650,7 +1650,7 @@ def test_lines_of_a_capture_that_moved_are_written_again(tmp_path, monkeypatch):
     # Its lines are split between two files, so the next capture writes them again rather than point at one.
     journal_records(monkeypatch)
     clock = Clock(1_000_000.0)
-    monkeypatch.setattr(fw.time, 'time', clock.time)
+    clock.install(monkeypatch)
     out = tmp_path / 'out'
     fallback = tmp_path / 'fallback'
     full = {'out': False}

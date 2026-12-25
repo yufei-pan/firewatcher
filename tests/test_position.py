@@ -561,7 +561,7 @@ def test_a_stop_while_the_start_up_check_waits_exits_cleanly(tmp_path, monkeypat
 
 @pytest.mark.parametrize('argv, can_resume, note', [
     (['--position-file', ''], True, None),
-    (['--filter-only'], True, None),
+    (['--filter-only', '--tail-lines', '20'], True, None),
     ([], False, 'cannot resume from a saved position'),
 ])
 def test_main_reads_the_last_lines_without_resuming(tmp_path, monkeypatch, capsys, argv, can_resume, note):
@@ -1170,6 +1170,28 @@ def test_an_alert_names_the_first_line_of_each_user_that_a_pattern_matched(tmp_p
     assert len(job['first_lines']) == fw.ALERTS_LISTED
 
 
+def test_a_clock_that_is_set_back_holds_up_neither_the_end_of_a_capture_nor_the_saves(tmp_path, monkeypatch):
+    # NTP corrects a clock that was an hour ahead while a capture is open: up to 1.83 the capture then ended an hour late, and
+    # its lines and the position were saved only as the next capture opened
+    monkeypatch.setattr(fw, 'POSITION_SAVE_INTERVAL', 0.1)
+    clock, started, ends, saves = Clock(T), time.monotonic(), [], []
+    monkeypatch.setattr(fw.time, 'time', clock.time)  # the time of day alone
+    real_end = fw._end_capture
+    monkeypatch.setattr(fw, '_end_capture', lambda *args, **kw: ends.append(time.monotonic() - started) or real_end(*args, **kw))
+
+    class Recording(fw.JournalPosition):
+        def save(self, now=None):
+            if self.changed:
+                saves.append((time.monotonic() - started, self.last_cursor))
+            super().save(now)
+
+    export_popen(monkeypatch, [entry(0, 'HIT one'), (entry(0, 'after'), -3600), 3.0], clock=clock)
+    fw.capture_messages(['unused'], {'fnmatch': {'*HIT*'}}, capture_time=0.3, output_folder=str(tmp_path / 'out'), compress_after_months=0,
+                        journal_position=Recording(str(tmp_path / 'journal.position'), now=T))
+    # both while the journal was quiet, long before its end
+    assert ends[0] < 2.5 and [at for at, last in saves if last == cursor(0, 'after')][0] < 2.5
+
+
 def test_the_position_of_a_line_that_matches_nothing_is_saved_while_the_journal_is_quiet(tmp_path, monkeypatch):
     # No capture is open, and no later line or stop comes to save it: the wait's own deadline does. 1.71 saved it only at
     # the next line or the stop.
@@ -1346,7 +1368,7 @@ def test_a_line_synced_on_commit_has_its_position_saved_while_the_journal_is_qui
 
 def test_a_position_save_never_covers_capture_lines_that_are_not_synced(tmp_path, monkeypatch):
     clock = Clock(1_000_000.0)
-    monkeypatch.setattr(fw.time, 'time', clock.time)
+    clock.install(monkeypatch)
     monkeypatch.setattr(fw.os, 'fsync', lambda fd: None)
     events = []
     real_write, real_sync = fw.CaptureFile.write, fw.CaptureFile.sync
