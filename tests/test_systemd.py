@@ -500,6 +500,7 @@ def test_an_install_names_a_place_that_others_than_root_can_change_and_goes_on(t
     assert 'can change %s:' % checkout in said(checkout / 'python3', program)
     monkeypatch.setattr(fw, '__file__', str(checkout / 'firewatcher.py'))
     (checkout / 'firewatcher.py').write_text('')
+    os.chmod(str(checkout / 'firewatcher.py'), 0o644)  # under umask 0002 its group could write to it, and it would be the place named
     assert 'can change %s:' % checkout in said(program)
     monkeypatch.setattr(fw, '__file__', str(module))
     os.chmod(str(program), 0o757)

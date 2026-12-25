@@ -265,14 +265,14 @@ Captures are posted whatever `push` says, so the service sees them all. Any 2xx 
 
 ## Upgrading to 1.83 from 1.82
 
-Upgrade if others have accounts on the host, if its logs carry text from outside, or if the output folder is a share: 1.83 keeps what it writes from now on from other users, names a config or a folder that they can still read, and bounds what a log line costs and what it can do to whoever reads it. Upgrade what the unit runs (the `ExecStart` that `systemctl cat firewatcher` shows): `pip install -U firewatcher` with the `pip` of that Python, or, where it runs a `firewatcher.py` of its own, the new file in its place. Then restart the service, and close the output folder (yours, where `-o` or the config names another), unless everybody is meant to read it:
+Upgrade if others have accounts on the host, if its logs carry text from outside, or if the output folder is a share: 1.83 keeps what it writes from now on from other users, names a config or a folder that they can still read, and bounds what a log line costs and what it can do to whoever reads it. Upgrade what the unit runs, which `systemctl cat firewatcher` shows as `ExecStart`: `sudo PYTHON -m pip install -U firewatcher` with the Python it starts with, or, where it starts with the `firewatcher` command, the one in that file's first line (`head -1 /usr/local/bin/firewatcher`); for a `firewatcher.py` that pip did not install, put the new file in its place. Then restart the service (the journal then says `Starting firewatcher v1.83`), and close the output folder (yours, where `-o` or the config names another), unless everybody is meant to read it:
 
 ```bash
 sudo systemctl restart firewatcher
 sudo chmod o-rwx /var/log/captured_messages
 ```
 
-Close `/var/lib/firewatcher/captured_messages` too if it is there: it is made only once a capture has to move to it. Where others than root can change the program or its Python, install as [systemd service](#systemd-service) says and, instead of the restart, run the new copy's `--install-service` with the `--unit-name`, `--config` and `--requires-mounts-for` that the first install was given.
+Close `/var/lib/firewatcher/captured_messages` too if it is there: it is made only once a capture has to move to it. Where others than root can change the program or its Python ([systemd service](#systemd-service)), make a copy that they cannot (`sudo python3 -m venv /opt/firewatcher`, then `sudo /opt/firewatcher/bin/pip install firewatcher`) and, instead of the restart, run `sudo /opt/firewatcher/bin/firewatcher --install-service` with the `--unit-name`, `--config` and `--requires-mounts-for` that the first install was given.
 
 What is different:
 
