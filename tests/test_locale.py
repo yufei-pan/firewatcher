@@ -8,7 +8,7 @@ import sys
 import pytest
 
 import firewatcher as fw
-from conftest import ROOT, incident_logs
+from conftest import ROOT, finished, incident_logs, tell
 
 # --- Python 3.6 under a C locale, where file names, stdout and open() are ASCII ---
 # Python 3.7 and later behave the same with PYTHONCOERCECLOCALE=0 and PYTHONUTF8=0, so these run on every Python.
@@ -118,8 +118,8 @@ def test_text_firewatcher_logs_or_sends_spells_escaped_bytes_as_utf8(tmp_path, m
     monkeypatch.setattr(fw, 'post_event', lambda url, token, payload, timeout: posted.append(json.dumps(payload)))
     settings = fw.resolve_settings(fw.build_parser().parse_args(['p.txt']), environ={})
     settings.events_url = 'http://events.example/api'
-    incident = {'path': path, 'pattern': 'HIT', 'matched_line': 'HIT now', 'hostname': 'box'}
-    fw.IncidentDispatcher(settings, start_thread=False)._post_event(incident, False, 'box: HIT', 'HIT now', 3)
+    incident = finished(path)
+    tell(settings, incident)
     assert json.loads(posted[0])['path'] == str(tmp_path / 'café.log')
     # so does the model
     requests = []

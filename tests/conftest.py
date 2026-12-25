@@ -239,6 +239,27 @@ def capture(tmp_path, lines, pattern='HIT', regex=False, **kw):
     return out
 
 
+def finished(path='/tmp/cap.log', pattern='HIT', line='HIT now', **extra):
+    """A finished capture as the capture loop hands it to the notifier, on a host named box: line opened it."""
+    return dict({'path': None if path is None else str(path), 'pattern': pattern, 'matched_line': line, 'hostname': 'box',
+                 'first_lines': {(pattern, None): line}, 'untold': {line: pattern}}, **extra)
+
+
+def kill_alert(line='HIT now', label='HIT', others=(), incident=None):
+    """The alert of a line that matched always_notify in a capture."""
+    return fw._alert(incident or finished(), label, [line] + list(others), [label, None])
+
+
+def tell(settings, *incidents, **kw):
+    """A notifier that was handed these captures and owes these alerts, and was closed: each capture is judged, the alerts told."""
+    worker = fw.IncidentDispatcher(settings)
+    worker.owe(list(kw.get('alerts', ())))
+    for incident in incidents:
+        worker.submit(incident)
+    worker.close()
+    return worker
+
+
 def incident_logs(out):
     # in the order they were opened: name_SECOND.log, then name_SECOND-1.log, name_SECOND-2.log, ...
     def opened(path):

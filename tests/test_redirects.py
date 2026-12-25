@@ -5,6 +5,7 @@ import threading
 import pytest
 
 import firewatcher as fw
+from conftest import finished, tell
 
 TOKEN = 'tok-redirect-0123456789'
 
@@ -85,8 +86,8 @@ def journal(records):
 def test_ntfy_redirect_is_a_failure_and_sends_nothing_on(tmp_path, pair, records, status):
     first, second = pair(status)
     settings = settings_from(tmp_path, '[notify]\nenabled = true\ntimeout = 3\nntfy_url = %s\ntoken = %s\n' % (first.url('/topic-secret'), TOKEN))
-    fw.IncidentDispatcher(settings, start_thread=False)._process({'path': None, 'pattern': 'HIT', 'matched_line': 'HIT now', 'hostname': 'box'})
-    assert len(first.requests) == 1 and first.requests[0]['method'] == 'POST'
+    tell(settings, finished(None))
+    assert first.requests and all(request['method'] == 'POST' for request in first.requests)
     assert second.requests == []
     text = journal(records)
     assert 'notification sent' not in text
@@ -100,7 +101,7 @@ def test_llm_redirect_is_a_failure_and_sends_nothing_on(tmp_path, pair, records,
     capture = tmp_path / 'cap.log'
     capture.write_text('HIT now\n', encoding='utf-8')
     settings = settings_from(tmp_path, '[llm]\nenabled = true\nbase_url = %s\nmodel = m\napi_key = %s\ntimeout = 3\n' % (first.url('/v1'), TOKEN))
-    fw.IncidentDispatcher(settings, start_thread=False)._process({'path': str(capture), 'pattern': 'HIT', 'matched_line': 'HIT now', 'hostname': 'box'})
+    tell(settings, finished(capture))
     assert len(first.requests) == 1 and first.requests[0]['path'] == '/v1/chat/completions'
     assert second.requests == []
     text = journal(records)
@@ -114,7 +115,7 @@ def test_llm_redirect_is_a_failure_and_sends_nothing_on(tmp_path, pair, records,
 def test_events_redirect_is_a_failure_and_sends_nothing_on(tmp_path, pair, records, status):
     first, second = pair(status)
     settings = settings_from(tmp_path, '[notify]\nenabled = false\ntimeout = 3\nevents_url = %s\nevents_token = %s\n' % (first.url('/api/events'), TOKEN))
-    fw.IncidentDispatcher(settings, start_thread=False)._process({'path': None, 'pattern': 'HIT', 'matched_line': 'HIT now', 'hostname': 'box'})
+    tell(settings, finished(None))
     assert len(first.requests) == 1 and second.requests == []
     text = journal(records)
     assert 'event post failed: HTTP %d from http://127.0.0.1:%d (redirect, not followed)' % (status, first.port) in text
@@ -138,7 +139,7 @@ def test_an_api_key_with_a_line_end_in_it_is_sent_and_never_logged(tmp_path, rec
     settings = settings_from(tmp_path, '[llm]\nenabled = true\nbase_url = %s\nmodel = m\ntimeout = 3\n' % server.url('/v1'))
     settings.llm_api_key = 'KEYSECRET\nmore'
     try:
-        fw.IncidentDispatcher(settings, start_thread=False)._process({'path': str(capture), 'pattern': 'HIT', 'matched_line': 'HIT now', 'hostname': 'box'})
+        tell(settings, finished(capture))
     finally:
         server.close()
     assert [request['headers']['Authorization'] for request in server.requests] == ['Bearer KEYSECRET / more']

@@ -122,7 +122,7 @@ def stopped(proc, seen, signum):
 
 @pytest.mark.parametrize('capture_open', [False, True], ids=['no capture', 'capture open'])
 @pytest.mark.parametrize('signum', [signal.SIGTERM, signal.SIGINT], ids=['SIGTERM', 'SIGINT'])
-@pytest.mark.parametrize('who', ['MainThread', 'firewatcher-notify', 'firewatcher-compress', 'a line being handled'])
+@pytest.mark.parametrize('who', ['MainThread', 'firewatcher-judge', 'firewatcher-notify', 'firewatcher-compress', 'a line being handled'])
 def test_a_stop_ends_the_run_at_once_whichever_thread_takes_it(tmp_path, who, signum, capture_open):
     # A log file read through tail -F, the notifier (events_url set) and a compression run (an old month, a slow tar)
     # alive, the main thread waiting for the next line: 1.71 waited for that line when another thread took the stop.

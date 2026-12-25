@@ -136,11 +136,20 @@ _GLOB_CHARS = frozenset('*?[')
 
 DEFAULT_CONFIG_PATH = '/etc/firewatcher/firewatcher.conf'
 SELF_MARKER = 'firewatcher-self'
-# While this many captures wait for the worker, the next one goes out without the model, and with OVERFLOW_NOTIFY_TIMEOUT.
+# While this many captures wait behind the one the judge has, that one goes without the model.
 ANALYSIS_QUEUE_MAX = 4
-# The most captures that wait for the worker: each names some tens of lines of up to 4,096 characters, so they take some
+# The most captures that wait for the judge: each names some tens of lines of up to 4,096 characters, so they take some
 # megabytes. Behind them reading waits, so none is lost.
-ALERTS_WAITING_MAX = 64
+CAPTURES_WAITING_MAX = 64
+# One push tells all that is owed. PUSH_BURST of them may go at once, and one more each PUSH_GAP seconds: 244 in 24 hours at the
+# most, as ntfy.sh takes 250 a day from one address. Replayed over a measured storm of 132 captures in three hours, that is 33
+# pushes, and no line is told more than 6 minutes late.
+PUSH_GAP = 360
+PUSH_BURST = 4
+# The most lines that a push, a capture's record or the list of what is owed names: each then has 128 bytes of a push's body.
+ALERTS_LISTED = 32
+# What a stop waits beyond the servers' timeouts, out of the 15 spare seconds of the unit's TimeoutStopSec.
+CLOSE_SPARE = 5
 CAPTURE_SYNC_INTERVAL = 1.0
 COMPRESS_INTERVAL = 172800
 LOW_SPACE_REASON = 'because free space there fell below the floor'
@@ -160,21 +169,19 @@ UNSYNCED_MAX = 1024 * 1024
 # fsync errors that only mean the filesystem cannot fsync; any other error means written data may be lost.
 _FSYNC_UNSUPPORTED = frozenset((errno.EINVAL, errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS))
 _ANSI_RE = re.compile(rb'\x1b\[[0-9;]*m')
-OVERFLOW_NOTIFY_TIMEOUT = 5
 # The most of a server's answer that is read: a model's longest answer (128,000 tokens of about 4 bytes, up to 6 times that
 # JSON-escaped) stays below it.
 ANSWER_MAX = 4 * 1024 * 1024
 PROGRAMMATIC_TITLE_MAX = 120
 NTFY_TITLE_MAX = 200
 NTFY_BODY_MAX = 4096
+# What an alert says where a capture's path would stand.
+NO_CAPTURE = 'capture not saved; see the firewatcher journal'
 # The characters of a matched line that are printed when a capture opens; the capture holds it whole. At 4 bytes each they fit in
 # one journal entry on every systemd (LineMax=: 48 KiB; 2,048 bytes on 219), so journald never makes a second one of the rest.
 LINE_SHOWN_MAX = 500
-# The most first lines (one for each pattern and writer) that an alert names beside its own: the body of a push then still has
-# more than 100 bytes for each.
-FIRST_LINES_MAX = 32
 EXCERPT_HEAD_BYTES = 2048
-# The excerpt sent with an event, measured JSON-encoded, so the whole event stays under housekeepd's 64 KiB body limit.
+# The excerpt sent with an event, measured JSON-encoded, so the whole event stays under 64 KiB.
 EVENT_EXCERPT_JSON_MAX = 16384
 # Below this budget the excerpt is just the head and tail of the capture.
 EXCERPT_AROUND_MATCH_MIN = 1024
@@ -1417,13 +1424,13 @@ def render_config_text(settings):
 		'# Seconds a whole request may take.',
 		'timeout = %s' % int(settings.ntfy_timeout),
 		'# Optional: an http(s) URL that receives each capture, with an excerpt, as JSON, and judges it: while this',
-		'# is set, the LLM above is off. When the POST fails, only always_notify captures are pushed to ntfy.',
+		'# is set, the LLM above is off. When a POST fails, only what always_notify matched is pushed to ntfy.',
 		'# A user:password in the URL is not sent.',
 		'events_url = %s' % _ini_text(settings.events_url),
 		'# Optional secret sent as "Authorization: Bearer"; FIREWATCHER_EVENTS_TOKEN overrides this value.',
 		'events_token = %s' % _ini_text(settings.events_token),
-		'# Pattern files or directories. A capture whose matched lines match one of these is pushed even when',
-		'# the LLM says not to notify, and with events_url, pushed when the POST fails. Blank: no such floor.',
+		'# Pattern files or directories. A line that matched and also matches one of these is pushed as it is read,',
+		'# whatever the LLM says, and posted to events_url with "push": true. Blank: every alert waits for its capture.',
 		'always_notify = %s' % _ini_patterns(settings.always_notify),
 		'',
 	]
@@ -1732,20 +1739,41 @@ def _journal(priority, message, status=None):
 	print(_flatten('%s %s' % (SELF_MARKER, shown)))
 
 
-def _generated_push(incident):
-	"""(title, lines) of a push firewatcher words itself: '{hostname}: {pattern}' of the first always_notify pattern the
-	capture holds and the first line of each, then the line that opened it, else both of the match that opened it; then the
-	first line of every other pattern that matched in the capture, for each user that wrote one."""
-	shown = list(incident.get('alerts', {}).values()) or [(incident.get('pattern', ''), incident.get('matched_line') or '')]
-	title = _flatten('%s: %s' % (incident.get('hostname', ''), shown[0][0]))
-	if len(title) > PROGRAMMATIC_TITLE_MAX:
-		title = title[:PROGRAMMATIC_TITLE_MAX].rstrip()
-	lines = dict.fromkeys(line for _label, line in shown)  # a line that two patterns match is written once
-	if incident.get('matched_line'):
-		lines[incident['matched_line']] = None  # it may be the kill, under no always_notify pattern: last, unless already there
-	lines.update(dict.fromkeys(incident.get('first_lines', {}).values()))
-	share = NTFY_BODY_MAX // len(lines)  # in bytes, so that a long line does not push the others out of the body
-	return title, '\n'.join(_as_utf8(_flatten(line)).encode('utf-8')[:share].decode('utf-8', 'ignore') for line in lines)
+def _shared(lines):
+	"""lines, each once, the first ALERTS_LISTED of them, each cut to its share of a push's body, so that a long one does not push the
+	others out."""
+	lines = list(dict.fromkeys(lines))[:ALERTS_LISTED]
+	share = NTFY_BODY_MAX // max(1, len(lines))  # in bytes
+	return [_as_utf8(_flatten(line)).encode('utf-8')[:share].decode('utf-8', 'ignore') for line in lines]
+
+
+def _alert(incident, label, lines, always=None):
+	"""What a push tells of an incident, in the form it is owed and saved in: lines, under the title '{hostname}: {label}'. always:
+	[the always_notify pattern that matched, the writer], and alerts with the same are repeats of each other; None for a capture."""
+	alert = dict((name, incident.get(name)) for name in ('pattern', 'hostname', 'path', 'excerpt_marks'))
+	title = _flatten('%s: %s' % (incident['hostname'], label))[:PROGRAMMATIC_TITLE_MAX].rstrip()
+	return dict(alert, always=always, title=title, lines=_shared(lines))
+
+
+def _untold_alert(incident):
+	"""The alert of a capture as firewatcher words it: its lines that no alert has named yet ({line: label}), under the first one's
+	label; None without one."""
+	untold = incident['untold']
+	return _alert(incident, next(iter(untold.values())), untold) if untold else None
+
+
+def _alerts_in(record):
+	"""What a position file holds as not told, in the form it is saved in; {} for nothing, and for what has another form."""
+	try:
+		alerts = [dict(_alert(alert, '', alert['lines'], alert['always']), title=str(alert['title'])) for alert in record.get('owed', []) if alert['lines']]
+		capture = record.get('alert')
+		if capture:  # 1.83 saved the capture that was open: its lines, those of always_notify in a list of their own
+			always = capture['alerts'][0][0] if capture['alerts'] else None
+			lines = [line for _label, line in capture['alerts']] + [capture['matched_line']] + capture['first_lines']
+			alerts.append(_alert(capture, always or capture['pattern'], lines, always and [always, None]))
+		return {'owed': alerts, 'unlisted': int(record.get('unlisted', 0))} if alerts else {}
+	except (AttributeError, IndexError, KeyError, TypeError, ValueError):
+		return {}
 
 
 def _http_header(text, limit=None):
@@ -1999,7 +2027,7 @@ def call_llm(settings, incident):
 		% (incident.get('hostname', ''), 'Operator notes about this host: %s\n' % notes if notes else '', marker, marker,
 		   marker, incident.get('pattern', ''),
 		   # the lines a push names: the excerpt of a long capture shows what is around the first of them only
-		   _generated_push(incident)[1].replace('\n', '\nMatched line: '), incident.get('path', ''), excerpt, marker)
+		   '\nMatched line: '.join(_shared(incident['first_lines'].values())), incident.get('path', ''), excerpt, marker)
 	)
 	# A JSON parser may refuse escaped bytes from a path as lone surrogates.
 	user = _as_utf8(user)
@@ -2080,135 +2108,207 @@ def _format_failure(exc):
 
 
 class IncidentDispatcher(object):
-	"""One worker, which sends every alert in the order the captures ended. The capture loop only queues them, so what a server does,
-	or fails to do, never holds up the reading of the log."""
+	"""What tells the operator, on two threads: the capture loop only hands over, so what a server does, or fails to do, never holds up
+	the reading of the log.
 
-	def __init__(self, settings, start_thread=True):
+	The judge takes the finished captures in the order they ended: an events service gets each, or else the model, where it is on, says
+	whether it is told. The teller pushes what is owed: each line that matched always_notify, as it is read, and each capture that is to
+	be told. One push tells all that is owed; what the limit (PUSH_BURST, PUSH_GAP) or a server's failure holds back stays owed."""
+
+	def __init__(self, settings):
 		self.settings = settings
-		self.queue = queue.Queue(maxsize=ALERTS_WAITING_MAX)
-		self.thread = None
-		if start_thread:
-			self.thread = threading.Thread(target=self._run, name='firewatcher-notify', daemon=True)
-			self.thread.start()
+		self.wake = threading.Condition()  # over all below
+		self.captures = []  # finished and not judged yet, in the order they ended: the judge has the first
+		self.owed = []  # the alerts (_alert) that no push has told, in the order they came
+		self.unlisted = 0  # how many more there are, only counted
+		self.sending = 0  # how many of owed are in the push under way
+		self.full_at = time.monotonic()  # when PUSH_BURST pushes may go at once again
+		self.closing = False
+		self.threads = [threading.Thread(target=run, name='firewatcher-' + name, daemon=True)
+						for name, run in (('judge', self._judge), ('notify', self._teller))]
+		for thread in self.threads:
+			thread.start()
 
 	def submit(self, incident):
-		self.queue.put(incident)
+		"""A finished capture, for the judge."""
+		with self.wake:
+			while len(self.captures) > CAPTURES_WAITING_MAX:
+				self.wake.wait()
+			self.captures.append(incident)
+			self.wake.notify_all()
+
+	def owe(self, alerts, unlisted=0):
+		"""The next push tells alerts and that there are as many more as unlisted. A repeat, or a capture, is listed while half the
+		places are free, so that neither takes the place of another line of always_notify."""
+		if not self.settings.notify_enabled and not self.settings.events_url:
+			return
+		with self.wake:
+			self.unlisted += unlisted
+			for alert in alerts:
+				waiting = self.owed[self.sending:]
+				new = alert['always'] is not None and all(alert['always'] != other['always'] for other in waiting)
+				if len(waiting) < (ALERTS_LISTED if new else ALERTS_LISTED // 2):
+					self.owed.append(alert)
+					self.wake.notify_all()
+				else:
+					self.unlisted += 1
+
+	def untold(self, incident=None):
+		"""What no push has told, for the position file: the alerts that are owed, and those of the captures that are not judged yet and
+		of incident, the open one; {} for nothing."""
+		with self.wake:
+			captures = [_untold_alert(capture) for capture in self.captures + ([incident] if incident else [])]
+			alerts = self.owed + [alert for alert in captures if alert]
+			return {'owed': alerts, 'unlisted': self.unlisted} if alerts else {}
 
 	def close(self):
-		if self.thread is None:
-			return
-		self.queue.put(None)
-		timeout = float(self.settings.llm_timeout) + float(self.settings.ntfy_timeout)
-		if self.settings.events_url:
-			timeout += float(self.settings.ntfy_timeout)  # a failed POST, then the ntfy push
-		self.thread.join(timeout)
+		"""A stop, or the end of the input: the model ends the capture it has, those behind it go without it, and one last push, limit or
+		not, tells what is owed. What is not told then is named in the journal, and stays in the position file, where there is one."""
+		tell = self.settings.ntfy_timeout * (2 if self.settings.events_url else 1)  # a failed POST, then the ntfy push
+		until = time.monotonic() + max(self.settings.llm_timeout, tell) + CLOSE_SPARE
+		with self.wake:
+			self.closing = True
+			for incident in self.captures[1:]:
+				incident['hurry'] = True
+			self.wake.notify_all()
+		for thread in self.threads:
+			thread.join(max(0, until - time.monotonic()))
+		if self.owed:
+			self._tell()
+		for alert in self.untold().get('owed', []):
+			_journal(syslog.LOG_ERR, 'not told before the end: %s, %s' % (alert['title'], alert['path'] or NO_CAPTURE))
 
-	def _run(self):
+	def _judge(self):
 		while True:
-			incident = self.queue.get()
-			try:
-				if incident is None:
+			with self.wake:
+				while not self.captures and not self.closing:
+					self.wake.wait()
+				if not self.captures:
 					return
-				self._process(incident)
+				incident, behind = self.captures[0], len(self.captures) - 1
+			alert = None
+			try:
+				alert = self._judged(incident, behind)
 			except Exception as exc:
 				_journal(syslog.LOG_ERR, 'analysis worker error: %s' % exc, status='analysis worker error')
-			finally:
-				self.queue.task_done()
+			with self.wake:
+				# at once, so the position file always has it once: as a capture, or as owed
+				del self.captures[0]
+				self.owe([alert] if alert else [])
+				self.wake.notify_all()
 
-	def _deliver_unjudged(self, incident, timeout):
-		"""events_url is set: the receiver judges. Only an always_notify capture counts as worth a push here."""
-		title, line = _generated_push(incident)
-		self._deliver(incident, bool(incident.get('alerts')), title, line, timeout)
-
-	def _process(self, incident):
-		behind = self.queue.qsize() >= ANALYSIS_QUEUE_MAX
-		timeout = min(self.settings.ntfy_timeout, OVERFLOW_NOTIFY_TIMEOUT) if behind else self.settings.ntfy_timeout
+	def _judged(self, incident, behind):
+		"""The alert of a finished capture, behind which so many wait; None where it is not told, or the events service has it."""
 		if self.settings.events_url:
-			self._deliver_unjudged(incident, timeout)
-			return
-		should_push = True
-		title, body_source = _generated_push(incident)
+			alert = _alert(incident, incident['pattern'], incident['first_lines'].values())
+			failure = self._post_event(alert, alert['title'], '\n'.join(alert['lines']))
+			if failure is not None:
+				_journal(syslog.LOG_ERR, 'event post failed: %s; not sent: %s' % (failure, incident['path'] or NO_CAPTURE), status='event post failed')
+			return None
+		alert = _untold_alert(incident)
 		# No path: the capture could not be written anywhere, so there is nothing for the model to read.
-		if self.settings.llm_enabled and behind:
-			_journal(syslog.LOG_WARNING, 'analysis skipped, %d captures are waiting' % self.queue.qsize())
-		elif self.settings.llm_enabled and incident.get('path'):
-			try:
-				result = call_llm(self.settings, incident)
-				_append_note(incident['path'], _format_analysis(result))
-				decision = 'yes' if result['notify'] else 'no'
-				# The model reads untrusted log text, so it cannot silence an always_notify match.
-				forced = not result['notify'] and bool(incident.get('alerts'))
-				_journal(
-					syslog.LOG_INFO,
-					'analysis title=%s model_notify=%s%s summary=%s' % (result['title'], decision, ' always_notify=yes' if forced else '', _flatten(result['summary'])),
-					status='analysis title=%s model_notify=%s%s' % (result['title'][:80], decision, ' always_notify=yes' if forced else ''),
-				)
-				should_push = result['notify'] or forced
-				if incident.get('alerts'):
-					# Log text can steer the model's title and summary too, so the push keeps the generated title and leads
-					# with the lines that matched.
-					if result['summary']:
-						body_source += '\nModel summary: ' + result['summary']
-				else:
-					title = result['title']
-					if result['summary']:
-						body_source = result['summary']
-			except Exception as exc:
-				try:
-					_append_note(incident['path'], _format_failure(exc))
-				except Exception:
-					pass
-				# Only the request and the note can raise, before the verdict, title or body change: they go out as generated.
-				_journal(syslog.LOG_ERR, 'LLM analysis failed: %s' % exc, status='LLM analysis failed')
-		self._deliver(incident, should_push, title, body_source, timeout)
-
-	def _deliver(self, incident, should_push, title, body_source, timeout):
-		"""The verdict is known: tell the events service, and push to ntfy unless that took it."""
-		will_push = should_push and self.settings.notify_enabled
-		if self.settings.events_url:
-			failure = self._post_event(incident, should_push, title, body_source, timeout)
-			if failure is None:
-				return
-			if will_push:
-				outcome = '; pushing to ntfy'
-			elif self.settings.notify_enabled:
-				outcome = '; not pushed (not always_notify)'
-			else:
-				outcome = ''
-			_journal(syslog.LOG_ERR, 'event post failed: %s%s' % (failure, outcome), status='event post failed')
-		if will_push:
-			self._push(incident, title, body_source, timeout)
-
-	def _post_event(self, incident, should_push, title, body_source, timeout):
-		"""POST the capture and its verdict; None when accepted, else the reason it was not."""
-		payload = {
-			'source': 'firewatcher',
-			'version': version,
-			'host': incident.get('hostname', ''),
-			'pattern': incident.get('pattern', ''),
-			'title': title,
-			'body': _notify_body(body_source, incident.get('path') or 'capture not saved; see the firewatcher journal'),
-			'push': bool(should_push),
-			'always_notify': bool(incident.get('alerts')),
-			'excerpt': _event_excerpt(incident),
-			'path': _as_utf8(incident['path']) if incident.get('path') else None,
-			'time': datetime.datetime.now().astimezone().isoformat(),
-		}
+		if not self.settings.llm_enabled or not incident['path']:
+			return alert
+		if behind >= ANALYSIS_QUEUE_MAX or 'hurry' in incident:
+			_journal(syslog.LOG_WARNING, 'analysis skipped, ' + ('firewatcher stops' if 'hurry' in incident else '%d captures are waiting' % behind))
+			return alert
 		try:
-			post_event(self.settings.events_url, self.settings.events_token, payload, timeout)
+			result = call_llm(self.settings, incident)
+			_append_note(incident['path'], _format_analysis(result))
+		except Exception as exc:
+			with contextlib.suppress(Exception):
+				_append_note(incident['path'], _format_failure(exc))
+			_journal(syslog.LOG_ERR, 'LLM analysis failed: %s' % exc, status='LLM analysis failed')
+			return alert
+		verdict = 'analysis title=%s model_notify=%s' % (result['title'], 'yes' if result['notify'] else 'no')
+		_journal(syslog.LOG_INFO, '%s summary=%s' % (verdict, _flatten(result['summary'])), status=verdict)
+		if not result['notify']:
+			return None
+		return dict(_alert(incident, incident['pattern'], [result['summary'] or incident['matched_line']]), title=result['title'])
+
+	def _teller(self):
+		while True:
+			with self.wake:
+				wait = self._wait()
+				while not self.closing and (wait is None or wait > 0):
+					self.wake.wait(wait)
+					wait = self._wait()
+				if self.closing:
+					return  # close() sends the last push
+			self._tell()
+
+	def _burst(self):
+		"""How many pushes may go at once for what is owed: captures alone leave half of them to the lines of always_notify."""
+		return PUSH_BURST if any(alert['always'] for alert in self.owed) else PUSH_BURST // 2
+
+	def _wait(self):
+		"""Seconds until the next push may go; None with nothing owed."""
+		return self.full_at - (self._burst() - 1) * PUSH_GAP - time.monotonic() if self.owed else None
+
+	def _tell(self):
+		"""One push for all that is owed, which stays owed unless it was sent."""
+		with self.wake:
+			alerts, unlisted, burst = list(self.owed), self.unlisted, self._burst()
+			self.sending = len(alerts)
+		sent = False
+		try:
+			sent = self._send(sorted(alerts, key=lambda alert: alert['always'] is None), unlisted)
+		except Exception as exc:
+			_journal(syslog.LOG_ERR, 'telling failed: %s' % exc)
+		with self.wake:
+			came, self.owed, self.sending = self.owed[len(alerts):], [] if sent else alerts, 0
+			if sent:
+				self.unlisted -= unlisted
+				self.full_at = max(self.full_at, time.monotonic()) + PUSH_GAP
+			else:
+				self.full_at = max(self.full_at, time.monotonic() + burst * PUSH_GAP)  # one more may go in PUSH_GAP seconds
+			self.owe(came)  # in the places that are left
+
+	def _send(self, alerts, unlisted):
+		"""Whether the events service took one push for all of these, or else ntfy did. Its title is the first one's and how many others
+		there are; its body the first line of each, a capture's under its title, and then their other lines."""
+		more = len(alerts) - 1 + unlisted
+		others = ' and %d more' % more if more else ''
+		title = alerts[0]['title'][:NTFY_TITLE_MAX - len(others)] + others
+		firsts = [alert['lines'][0] if alert['always'] or alert is alerts[0] else '%s: %s' % (alert['title'], alert['lines'][0]) for alert in alerts]
+		body = '\n'.join(_shared(firsts + [line for alert in alerts for line in alert['lines'][1:]]))
+		if self.settings.events_url:
+			failure = self._post_event(alerts[0], title, body)
+			if failure is None:
+				return True
+			_journal(syslog.LOG_ERR, 'event post failed: %s; %s' % (failure, 'pushing to ntfy' if self.settings.notify_enabled else 'not told yet: ' + title),
+					 status='event post failed')
+		if not self.settings.notify_enabled:
+			return False
+		try:
+			send_ntfy(self.settings.ntfy_url, title, _notify_body(body, alerts[0]['path'] or NO_CAPTURE), self.settings.ntfy_priority,
+					  self.settings.ntfy_token, self.settings.ntfy_timeout)
+		except Exception as exc:
+			_journal(syslog.LOG_ERR, 'ntfy failed: %s; not told yet: %s' % (exc, title), status='ntfy failed')
+			return False
+		_journal(syslog.LOG_WARNING, 'notification sent title=%s' % title, status='notification sent')
+		return True
+
+	def _post_event(self, alert, title, body):
+		"""POST an alert, or a finished capture; None when accepted, else the reason it was not."""
+		try:
+			post_event(self.settings.events_url, self.settings.events_token, {
+				'source': 'firewatcher',
+				'version': version,
+				'host': alert['hostname'],
+				'pattern': alert['pattern'],
+				'title': title,
+				'body': _notify_body(body, alert['path'] or NO_CAPTURE),
+				'push': alert['always'] is not None,
+				'always_notify': alert['always'] is not None,
+				'excerpt': _event_excerpt(alert),
+				'path': _as_utf8(alert['path']) if alert['path'] else None,
+				'time': datetime.datetime.now().astimezone().isoformat(),
+			}, self.settings.ntfy_timeout)
 		except Exception as exc:
 			return _flatten(exc)
 		_journal(syslog.LOG_INFO, 'event sent title=%s' % title, status='event sent')
 		return None
-
-	def _push(self, incident, title, body_source, timeout):
-		body = _notify_body(body_source, incident.get('path') or 'capture not saved; see the firewatcher journal')
-		try:
-			send_ntfy(self.settings.ntfy_url, title, body, self.settings.ntfy_priority, self.settings.ntfy_token, timeout)
-		except Exception as exc:
-			_journal(syslog.LOG_ERR, 'ntfy failed: %s' % exc, status='ntfy failed')
-			return
-		_journal(syslog.LOG_WARNING, 'notification sent title=%s' % title, status='notification sent')
 
 
 def _start_dispatcher(settings):
@@ -2667,8 +2767,8 @@ def capture_messages(command_to_run, patterns, capture_time=300, output_folder=D
 	min_free_percent is the free-space floor a capture may not take a filesystem below (0: none).
 	The capture_time seconds before a match are kept compressed in at most buffer_max_mb of memory;
 	capture_line_count_max bounds the lines written after it, a journal entry counting as one.
-	A capture with a matched line that also matches always_notify_patterns (load_patterns() output)
-	is pushed even when the LLM says not to notify. After a SIGHUP, reload_patterns() supplies new
+	A matched line that also matches always_notify_patterns (load_patterns() output) is pushed as it is
+	read, while its capture goes on. After a SIGHUP, reload_patterns() supplies new
 	(patterns, always_notify_patterns) at the next line; if it raises, the old ones stay.
 	With journal_position (a JournalPosition), command_to_run is journalctl's follow command for a first start, the
 	journal is read on from the saved position (_JournalSource), each line read is recorded there, and the lines read
@@ -2702,16 +2802,18 @@ def capture_messages(command_to_run, patterns, capture_time=300, output_folder=D
 		# would read them again only as context, so an incident would lose its lead-up.
 		if capture is not None and capture.dirty:
 			capture.sync()
-		# The alert of the open capture goes with the position: until the capture ends it is in this process alone, and a restart
-		# does not match its line again. So a run that is killed, or a host that goes down with the incident, still tells it.
-		journal_position.alert = None if capture is None or dispatcher is None else dict(
-			incident, path=capture.path if capture.saved else None, alerts=list(incident['alerts'].values()),
-			first_lines=list(incident['first_lines'].values()))
+
+	def handed():
+		return dict(incident, path=capture.path if capture.saved else None)
 
 	if journal_position is not None:
 		journal_position.before_save = sync_open_capture
-		if journal_position.saved_alert is not None and dispatcher is not None:
-			dispatcher.submit(journal_position.saved_alert)
+		if dispatcher is not None:
+			# What no push has told goes with the position: it is in this process alone, and a restart does not match its lines again.
+			# So a run that is killed, or a host that goes down with the incident, still tells it.
+			journal_position.untold = lambda: dispatcher.untold(None if capture is None else handed())
+			if journal_position.kept:
+				dispatcher.owe(journal_position.kept['owed'], journal_position.kept['unlisted'])
 
 	def end_capture(now):
 		nonlocal capture, capture_until, capture_ends_by, captured_line_counter, written
@@ -2727,8 +2829,6 @@ def capture_messages(command_to_run, patterns, capture_time=300, output_folder=D
 		capture_until = None
 		capture_ends_by = None
 		captured_line_counter = 0
-		if journal_position is not None and dispatcher is not None:
-			journal_position.changed = True  # the alert is handed over: the next save leaves it out
 
 	def read_deadline():
 		# When the read stops waiting for the log: the capture's end, its next sync, the position's next save.
@@ -2736,9 +2836,9 @@ def capture_messages(command_to_run, patterns, capture_time=300, output_folder=D
 		sync_due = capture.sync_due() if capture else None
 		if sync_due is not None and (deadline is None or sync_due < deadline):
 			deadline = sync_due
-		if journal_position is not None and journal_position.changed:
+		if journal_position is not None and (journal_position.changed or journal_position.kept or dispatcher is not None and dispatcher.captures):
 			# A line the capture synced on commit leaves nothing pending, so without this its position would wait for
-			# the next line, or the end of the capture.
+			# the next line, or the end of the capture. What was not told is looked at as often: it is told, or judged, meanwhile.
 			if deadline is None or journal_position.next_save < deadline:
 				deadline = journal_position.next_save
 		return deadline
@@ -2854,10 +2954,10 @@ def capture_messages(command_to_run, patterns, capture_time=300, output_folder=D
 								'pattern': matched_pattern,
 								'matched_line': shown,
 								'hostname': _hostname(),
-								'alerts': {},  # always_notify pattern: (label, line), its first match in this capture
-								# (watch pattern, the user id journald recorded for the writer, None in text): its first line. By the
+								# (pattern, the user id journald recorded for the writer, None in text): its first line. By the
 								# user, as anybody can log a line that a pattern matches before the one that matters is logged.
 								'first_lines': {},
+								'untold': {},  # {line: label} of those that no alert has named yet
 							}
 							# Dump the buffer to file at output_folder/{Year-Month}/{pattern}_{Year-Month-DayTHour_Minute_Second}.log
 							capture = _open_capture(output_folder, fallback_folder, read_time, matched_pattern,
@@ -2924,14 +3024,20 @@ def capture_messages(command_to_run, patterns, capture_time=300, output_folder=D
 							if capture.writing:
 								_add_to_ranges(written['ranges'], processed_line_counter)
 								written['last_time'] = read_time
-						writer = None if journal_position is None else stream.uid
-						for pattern, _label in matcher.matches(line):
-							if len(incident['first_lines']) < FIRST_LINES_MAX:
-								incident['first_lines'].setdefault((pattern, writer), shown)
-						if always_matcher is not None:
-							for pattern, label in always_matcher.matches(line):
-								incident['alerts'].setdefault(pattern, (label, shown))
+						writer = None if journal_position is None or stream.uid is None else stream.uid.decode('ascii', 'replace')
+						for pattern, label in matcher.matches(line):
+							if len(incident['first_lines']) < ALERTS_LISTED and (pattern, writer) not in incident['first_lines']:
+								incident['first_lines'][pattern, writer] = shown
+								incident['untold'].setdefault(shown, label)
 						capture.commit()
+						always = next(always_matcher.matches(line), None) if always_matcher is not None else None
+						if always is not None and dispatcher is not None:
+							# Told now, while the capture goes on, with the lines of it that no alert has named.
+							pattern, label = always
+							incident['first_lines'].setdefault((pattern, writer), shown)
+							dispatcher.owe([_alert(handed(), label, [shown] + list(incident['untold']),
+												   [getattr(pattern, 'pattern', pattern), writer])])
+							incident['untold'] = {}
 						if opened and journal_position is not None:
 							# Now that the capture holds the match, a crash repeats this capture after the restart rather than losing it.
 							journal_position.save(read_time)
@@ -2981,6 +3087,8 @@ def capture_messages(command_to_run, patterns, capture_time=300, output_folder=D
 			finally:
 				if dispatcher is not None:
 					dispatcher.close()
+					if journal_position is not None:
+						journal_position.save()  # without what the last push told
 	if reached_eof:
 		# A run that read its input to the end (--filter-only) finishes compressing before it exits; a stop ends that wait.
 		for log_compressor in log_compressors:
@@ -3280,7 +3388,8 @@ def render_unit_file(args, command=None):
 		'Wants=network-online.target',
 	]
 	lines.extend('RequiresMountsFor=' + _quote_unit_path(mount) for mount in resolved.requires_mounts_for)
-	stop_sec = max(30, int(resolved.llm_timeout) + int(resolved.ntfy_timeout) * (2 if resolved.events_url else 1) + 15)
+	tell = int(resolved.ntfy_timeout) * (2 if resolved.events_url else 1)
+	stop_sec = max(30, max(int(resolved.llm_timeout), tell) + tell + 15)  # what IncidentDispatcher.close() waits, and 10 s
 	lines.extend([
 		'',
 		'[Service]',
@@ -3716,12 +3825,12 @@ def build_parser():
 	parser.add_argument('--llm-max-bytes', type=int, default=None, help='Maximum capture bytes sent to the LLM. Default: 48000.')
 	parser.add_argument('--llm-notes', default=None, metavar='TEXT', help="Short note sent to the LLM with each capture, for example what is normal on this host. Default: none; '' clears a note set in the config. A one-word note starting with '-' needs the --llm-notes=TEXT form.")
 	notify = parser.add_mutually_exclusive_group()
-	notify.add_argument('--notify', dest='notify', action='store_true', help='Push a notification for finished captures. With --llm, only when the model asks for one.')
+	notify.add_argument('--notify', dest='notify', action='store_true', help='Push a notification for finished captures (with --llm, only when the model asks for one), and for each line of --always-notify as it is read. At most %d at once, then one each %d minutes, which tells all that came meanwhile.' % (PUSH_BURST, PUSH_GAP // 60))
 	notify.add_argument('--no-notify', dest='notify', action='store_false', help='Disable notifications, overriding the config file.')
 	parser.add_argument('--ntfy-url', default=None, help='ntfy topic URL, for example https://ntfy.sh/mytopic.')
 	parser.add_argument('--ntfy-priority', type=int, default=None, help='ntfy priority 1-5. Default: 4.')
-	parser.add_argument('--ntfy-timeout', type=int, default=None, help='Seconds a whole push may take. Default: 10; at most 5 while four or more captures wait to be sent.')
-	parser.add_argument('--always-notify', action='append', default=None, metavar='PATH', help='Pattern file or directory (repeatable). A capture with a matched line that also matches one of these is pushed even when the LLM says not to notify.')
+	parser.add_argument('--ntfy-timeout', type=int, default=None, help='Seconds a whole push may take. Default: 10.')
+	parser.add_argument('--always-notify', action='append', default=None, metavar='PATH', help='Pattern file or directory (repeatable). A line that matched and also matches one of these is pushed as it is read, while its capture goes on, whatever the LLM says.')
 	parser.add_argument('-V','--version', action='version', version=f'%(prog)s {version}')
 	parser.set_defaults(filter_only=None, llm=None, notify=None)
 	return parser
@@ -4087,6 +4196,8 @@ class _JournalSource(object):
 				first = self.reader.entry()
 			if first is not None and first[0] == position.cursor:
 				self.last = first[0]
+				# where this run stands until it reads a line, so that what the file holds as not told can go from it when it is told
+				position.last_cursor, position.stamp_time = position.cursor, position.saved_time
 				lines = _journal_before(self.command[0], position.cursor, position.context_since, time.time(), own=self.judge)
 				try:
 					count = context.refill(lines)
@@ -4152,8 +4263,8 @@ class JournalPosition(object):
 	null where it was not known), so the next start tells that run's lines as its own after the interpreter's path
 	changed (_OwnEntries, R3). A file without it (1.77 and earlier) gives none, and 1.77 reads past it.
 
-	While a capture is open it holds its alert too (what the notifier is handed: the pattern, the lines, the capture's path), which
-	the next start hands over when this run ended without doing so. At worst it is told twice.
+	It holds what no push has told too (IncidentDispatcher.untold), the open capture's alert among it, and the next start tells it. At
+	worst it is told twice.
 	"""
 
 	def __init__(self, path, resume_max=DEFAULT_RESUME_MAX, context_time=0, tail_lines='20', now=None):
@@ -4180,10 +4291,10 @@ class JournalPosition(object):
 		# to this process's)
 		self.saved_exe = None
 		self.exe = None
-		# The alert of the capture that was open when the file was saved, which this start hands over, and the one of the capture
-		# open now, which capture_messages sets before each save; None without one.
-		self.saved_alert = None
-		self.alert = None
+		# What the file holds as not told ({} for nothing), and the function that gives what is not told now, which capture_messages
+		# sets where alerts are sent.
+		self.kept = {}
+		self.untold = dict
 		try:
 			with open(path, 'r', encoding='utf-8') as f:
 				record = json.load(f)
@@ -4194,9 +4305,7 @@ class JournalPosition(object):
 					self.saved_exe = exe.encode('utf-8', 'surrogateescape')
 				except UnicodeEncodeError:
 					pass
-			alert = record.get('alert') if isinstance(record, dict) else None
-			if isinstance(alert, dict) and all(isinstance(alert.get(key), list) for key in ('alerts', 'first_lines')):
-				self.saved_alert = dict(alert, alerts=dict(enumerate(alert['alerts'])), first_lines=dict(enumerate(alert['first_lines'])))
+			self.kept = _alerts_in(record)
 			saved_time = int(record['time'])
 			shown = datetime.datetime.fromtimestamp(saved_time).isoformat()
 		except FileNotFoundError:
@@ -4250,7 +4359,8 @@ class JournalPosition(object):
 		import json
 		now = time.time() if now is None else now
 		self.next_save = now + POSITION_SAVE_INTERVAL
-		if not self.changed:
+		untold = self.untold()
+		if self.last_cursor is None or not self.changed and untold == self.kept:
 			return
 		if self.before_save is not None:
 			self.before_save()
@@ -4258,8 +4368,7 @@ class JournalPosition(object):
 		import tempfile
 		record = {'cursor': self.last_cursor, 'time': self.stamp_time,
 				  'exe': None if self.exe is None else self.exe.decode('utf-8', 'surrogateescape')}
-		if self.alert is not None:
-			record['alert'] = self.alert
+		record.update(untold)
 		folder = os.path.dirname(self.path) or '.'
 		unfinished = None
 		try:
@@ -4289,6 +4398,7 @@ class JournalPosition(object):
 					pass
 		else:
 			self.save_failed = False
+			self.kept = untold
 
 
 def _journal_can_resume(journalctl):

@@ -79,9 +79,9 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 ### While the events receiver is down, each alert waits one timeout before ntfy
 - Kind: known limitation
 - What the operator sees: with `events_url` set and its receiver not answering (the host down, its packets
-  dropped), each alert (only `always_notify` captures fall back to ntfy) is pushed one `ntfy_timeout` late (10 s by
-  default; 5 s for a capture that overflows the analysis queue), because firewatcher tries the POST first and pushes
-  to ntfy only when it fails. Other captures are not pushed then; they stay in the capture folder and the journal.
+  dropped), each alert (only lines of `always_notify` fall back to ntfy) is pushed one `ntfy_timeout` late (10 s by
+  default), because firewatcher tries the POST first and pushes to ntfy only when it fails. Finished captures are not
+  pushed then; they stay in the capture folder and the journal.
 - Why: the POST and the push run one after the other. A separate short timeout, or skipping the POST for a while
   after a failure, would shorten the wait at the cost of a second setting or of state; a few seconds' delay while
   the receiver is down was judged acceptable.
