@@ -3006,6 +3006,15 @@ EXAMPLE_PATTERNS = {
 		'iotest: 1% high is too high compared to 1% low!\n'
 		'Hardware error\n'
 		'Hardware Error\n'
+		'critical medium error, dev\n'
+		'Unrecovered Read Error (sct\n'
+		': Disk failure on\n'
+		'EXT4-fs error (device\n'
+		'Remounting filesystem read-only\n'
+		'critical temperature reached\n'
+		'Call trace:\n'
+		'unreadable (pending) sectors\n'
+		'FAILED SMART self-check\n'
 	),
 	# What stands between nvme and the word holds no second nvme of that form, so each part of a line is looked at once and the
 	# time is in proportion to the line's length.

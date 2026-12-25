@@ -15,3 +15,12 @@ timeout, disable controller
 iotest: 1% high is too high compared to 1% low!
 Hardware error
 Hardware Error
+critical medium error, dev
+Unrecovered Read Error (sct
+: Disk failure on
+EXT4-fs error (device
+Remounting filesystem read-only
+critical temperature reached
+Call trace:
+unreadable (pending) sectors
+FAILED SMART self-check

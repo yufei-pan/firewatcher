@@ -277,7 +277,21 @@ What is different:
 - **Captures are no longer readable by every local user.** What firewatcher makes from now on (captures, month folders, `journal.log`, archives) is for the user it runs as and the group of the output folder, whatever the umask. A person or a script that reads captures as an ordinary user needs that group: [systemd service](#systemd-service) has the two commands. Folders that are there keep their mode, and a line at start names one that is open.
 - A line at start also names a config that holds a secret and that every local user can read, and an install names a place that others than root can change ([systemd service](#systemd-service)).
 - In captures, alerts and the journal, a color code in a log line is left out and any other control character but a tab is written as `\xNN`; patterns are matched against that text. A pattern that looks for such a character has to look for that text.
-- `nvme_failure.regex` takes time in proportion to the line and matches the same lines. The file an install wrote stays as it is and is read as the new pattern; in a copy with words of your own, put what [`examples/nvme_failure.regex`](https://github.com/yufei-pan/firewatcher/blob/master/examples/nvme_failure.regex) has between `\W` and the words in place of `.*`.
+- **The example patterns are better, and pattern files that are there are not changed.** `sys_msg.txt` now has the lines the kernel and `smartd` log for a failing disk, a file system error, a machine that overheats and an arm64 call trace. To watch for them too, add these to a plain pattern file such as `/etc/firewatcher/patterns.d/sys_msg.txt`, then `sudo systemctl reload firewatcher`:
+
+  ```
+  critical medium error, dev
+  Unrecovered Read Error (sct
+  : Disk failure on
+  EXT4-fs error (device
+  Remounting filesystem read-only
+  critical temperature reached
+  Call trace:
+  unreadable (pending) sectors
+  FAILED SMART self-check
+  ```
+
+  `smartd` logs the last two at every check (each half hour by default) while the disk is in that state; `-C 197+` in `smartd.conf` makes it log an increase of the pending sectors alone. `nvme_failure.regex` takes time in proportion to the line and matches the same lines; there is nothing to do for the file an install wrote, which is read as the new pattern. In a copy with words of your own, put what [`examples/nvme_failure.regex`](https://github.com/yufei-pan/firewatcher/blob/master/examples/nvme_failure.regex) has between `\W` and the words in place of `.*`.
 - A line is matched in pieces of 64 KiB (1 MiB before), and the first 256 KiB of a journal message are read (4 MiB before). A journal entry counts as one line toward `--capture-line-count-max`, however many lines its message has. The lines kept before a match are written out as eight times `--buffer-max-mb` at the most.
 - The text a `.regex` pattern matched is shown as far as 200 characters: in titles, the event's `pattern`, `journal.log` and the capture's header. The echo of a match in the journal shows 500 characters of the line. The capture holds the line whole.
 - The body of a push or an event goes on, after its own lines, with the first line of every other pattern that matched in the capture, once for each user that wrote one; the model gets those lines too.
