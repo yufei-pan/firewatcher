@@ -123,7 +123,7 @@ Useful flags:
 | Flag | Description |
 |------|-------------|
 | `--unit-name NAME` | Unit name (default: `firewatcher`) |
-| `--requires-mounts-for PATH` | Taken, and without effect since 1.84: every unit starts once the mounts of `fstab` were tried ([below](#an-output-folder-on-a-network-share)) |
+| `--requires-mounts-for PATH` | Have the mount that holds PATH started and tried before the service, which starts in any case (repeat for more; [below](#an-output-folder-on-a-network-share)) |
 | `--no-enable` | Write the unit and the settings given, and reload, but do not enable, start or restart (restart a running service yourself). A pattern source with no pattern file or none usable, or no file for the unit to run, is then a warning, not a refusal |
 
 ```bash
@@ -132,7 +132,7 @@ sudo firewatcher --install-service -o /mnt/logs/captured_messages /etc/firewatch
 
 ### An output folder on a network share
 
-The unit waits until the mounts of `/etc/fstab` were tried at boot (`After=remote-fs.target`; one marked `nofail` is not waited for), then starts whether they came or not, so a file server that is down does not keep firewatcher down. One that does not answer holds the start back until its mount gives up (90 seconds by default); what the journal holds from that time is read then. While the share is not mounted, its mount point is an ordinary folder: captures written there are hidden once the share is mounted over them. Make the mount point read-only, once, while nothing is under the share, and they go to the fallback folder instead, and to the share as soon as it is there:
+The unit waits at boot until the mounts of the folders above your output folder were tried, `nofail` ones too (and of the fallback folder, the position file and a log file, where you set them), then starts whether they came or not: a file server that is down does not keep firewatcher down, and one that holds nothing of firewatcher's does not hold its start back. One that does not answer holds it back until its mount gives up (90 seconds by default); what the journal holds from that time is read then. `--requires-mounts-for PATH` starts a mount that nothing else starts (`noauto`). The unit names the mounts by the paths of the day it was written: after a change of one in the config, run the same `--install-service` command again. While the share is not mounted, its mount point is an ordinary folder: captures written there are hidden once the share is mounted over them. Make the mount point read-only, once, while nothing is under the share, and they go to the fallback folder instead, and to the share as soon as it is there:
 
 ```bash
 sudo umount /mnt/logs      # busy? stop firewatcher first; go on only once this worked

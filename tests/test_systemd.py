@@ -59,7 +59,7 @@ def test_render_unit_file_has_the_unit_settings_and_names_only_the_config():
     unit = fw.render_unit_file(parsed, command=['/usr/local/bin/firewatcher'])
     assert 'Description=firewatcher:' in unit
     assert 'nebula' not in unit.lower()
-    assert 'After=systemd-journald.socket network-online.target remote-fs.target\n' in unit
+    assert 'After=systemd-journald.socket network-online.target mnt.mount mnt-logs.mount mnt-logs-captured_messages.mount\n' in unit
     assert 'KillSignal=SIGINT' in unit
     assert 'ExecReload=/bin/kill -HUP $MAINPID' in unit
     assert 'Restart=always' in unit
@@ -802,7 +802,7 @@ def test_a_failed_enable_puts_back_the_old_unit_of_a_running_service_that_names_
                               systemctl=systemctl) == 3
     assert systemctl.verbs() == ['daemon-reload', 'is-active', 'enable', 'daemon-reload']
     # enable --now saw the new unit, the reload after it the old one, as it was, with its mode
-    assert 'remote-fs.target' in systemctl.texts[2] and systemctl.texts[3] == old
+    assert 'SyslogIdentifier=firewatcher' in systemctl.texts[2] and systemctl.texts[3] == old
     assert unit.read_text() == old and unit.stat().st_mode & 0o7777 == 0o640 and os.listdir(str(unit.parent)) == [unit.name]
     with open(fw.DEFAULT_CONFIG_PATH) as config:
         assert config.read() == '[watch]\npatterns = %s\ncapture_time = 15\n' % P
@@ -814,7 +814,7 @@ def test_a_failed_enable_puts_back_the_old_unit_of_a_running_service_that_names_
     systemctl = Systemctl(str(unit))
     assert fw.install_service(args, systemd_available=True, unit_dir=str(unit.parent), command=['/bin/sh'],
                               systemctl=systemctl) == 0
-    assert 'remote-fs.target' in unit.read_text() and systemctl.verbs()[-1] == 'restart'
+    assert 'SyslogIdentifier=firewatcher' in unit.read_text() and systemctl.verbs()[-1] == 'restart'
 
 
 def test_a_unit_put_back_runs_the_config_it_names_where_the_install_changed_the_config(tmp_path, capsys):
@@ -848,7 +848,7 @@ def test_a_failed_enable_over_a_stopped_service_leaves_the_new_unit_and_puts_not
     assert fw.install_service(args, systemd_available=True, unit_dir=str(unit.parent), command=['/bin/sh'],
                               systemctl=systemctl) == 3
     assert systemctl.verbs() == ['daemon-reload', 'is-active', 'enable']
-    assert 'remote-fs.target' in unit.read_text() and unit.read_text() != old
+    assert 'SyslogIdentifier=firewatcher' in unit.read_text() and unit.read_text() != old
     assert capsys.readouterr().err == (
         'systemctl enable --now failed (exit 3): %s and %s are written, and firewatcher.service is not started. When what '
         'stopped it is fixed, run the same command again, or: systemctl enable --now -- firewatcher.service\n'
@@ -2406,14 +2406,21 @@ def test_quote_unit_arg_keeps_a_bare_semicolon_and_newlines_inside_one_argument(
 
 # --- an output folder on a network share ---
 
-@pytest.mark.parametrize('flags', [[], ['--requires-mounts-for', '/mnt/my logs', '--requires-mounts-for', '/mnt/b'],
-                                   ['--requires-mounts-for', '/mnt/a\nb'], ['--requires-mounts-for', '']])
-def test_every_unit_starts_once_the_mounts_were_tried_and_needs_none(flags):
+@pytest.mark.parametrize('flags, after, wants', [
+    ([], '', ''),  # nothing on a share: no file server that is down holds the start back
+    (['--requires-mounts-for', ''], '', ''),
+    (['-o', '/mnt/my-logs/a b/', '--log-file', '/srv/.x/log', '--position-file', ''],
+     r' mnt.mount mnt-my\x2dlogs.mount mnt-my\x2dlogs-a\x20b.mount srv.mount srv-.x.mount srv-.x-log.mount', ''),
+    (['-o', '/mnt/logs/fw', '--requires-mounts-for', '/mnt/logs', '--requires-mounts-for', '/.m%\n'],
+     r' mnt.mount mnt-logs.mount \x2em\x25.mount mnt-logs-fw.mount', r' mnt.mount mnt-logs.mount \x2em\x25.mount'),
+    (['-o', '/mnt/' + 'n' * 300], ' mnt.mount', ''),  # longer than a unit's name may be
+])
+def test_the_unit_starts_once_the_mounts_of_its_paths_were_tried_and_needs_none(flags, after, wants):
     # RequiresMountsFor= kept the service down for good where a mount failed at boot: systemd then drops the start, which
-    # Restart=always does not cover (measured on systemd 219 and 239). The flag is taken still, and means nothing.
+    # Restart=always does not cover (measured on systemd 219 and 239). An order alone waits, for a nofail mount too.
     unit = fw.render_unit_file(parse_cli(['--print-unit'] + flags + ['p.d']), command=['/bin/sh'])
-    assert unit == fw.render_unit_file(parse_cli(['--print-unit', 'p.d']), command=['/bin/sh'])
-    assert '\nAfter=systemd-journald.socket network-online.target remote-fs.target\n' in unit and 'Requires' not in unit
+    journald = '' if '--log-file' in flags else 'systemd-journald.socket '
+    assert '\nAfter=%snetwork-online.target%s\nWants=network-online.target%s\n' % (journald, after, wants) in unit and 'Requires' not in unit
 
 
 @pytest.mark.parametrize('content', [None, '', '# only a comment\n', '(\n'], ids=['missing', 'empty', 'comments', 'invalid regex'])

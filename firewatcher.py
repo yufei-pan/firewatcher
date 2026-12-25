@@ -3488,8 +3488,8 @@ def _names_only_config(unit):
 def _lines_lost(old, new):
 	"""What a unit file's bytes set that its successor's text does not, a line each: a setting of which the successor lacks a word, and
 	the --config path where it is another one. No more of an ExecStart is said, nor the value of a variable or a credential: each can be a
-	secret. Two lines of firewatcher's own are not named, as nobody should put them back (render_unit_file): RequiresMountsFor=, which
-	installs up to 1.83 wrote, and TimeoutStopSec=, which follows the settings."""
+	secret. What firewatcher's own rules wrote is not named, as nobody should put it back (render_unit_file): RequiresMountsFor=, which
+	installs up to 1.83 wrote, TimeoutStopSec= and the mounts in After=, which follow the settings."""
 	kept = {}
 	for line in new.splitlines():
 		key, _equals, value = line.partition('=')
@@ -3502,29 +3502,47 @@ def _lines_lost(old, new):
 			config = re.search(' --config %s' % _UNIT_WORD, line)
 			if config and config.group() not in new:
 				lost.append(config.group().strip())
-		elif equals and not key.startswith(('#', ';', 'RequiresMountsFor', 'TimeoutStopSec')) and not kept.get(key, set()) >= set(value.split()):
+		elif equals and not key.startswith(('#', ';', 'RequiresMountsFor', 'TimeoutStopSec')) and not kept.get(key, set()) >= set(
+				word for word in value.split() if key != 'After' or not word.endswith('.mount')):
 			lost.append(key + '=...' if key == 'Environment' or key.startswith(('Exec', 'SetCredential')) else line.strip())
 	return lost
+
+
+def _mount_units(paths):
+	"""The mount units that these absolute paths can lie on, their own and those of the folders above them, by systemd's names
+	(systemd.unit(5), string escaping: / is -, and all but ASCII letters, digits and :_. a byte's \\xNN). Most are of no mount, which
+	After= passes over."""
+	units = []
+	for path in filter(None, paths):
+		name = re.sub(br'[^A-Za-z0-9:_./]|\A\.', lambda found: b'\\x%02x' % ord(found.group()), os.fsencode(os.path.normpath(path)).strip(b'/'))
+		parts = name.decode('ascii').split('/')
+		units.extend('-'.join(parts[:depth]) + '.mount' for depth in range(1, len(parts) + 1) if name)
+	return [unit for unit in dict.fromkeys(units) if len(unit) < 256]
 
 
 def render_unit_file(args, command=None):
 	"""Render a systemd unit. Does not require systemd to be present. Its ExecStart runs command (resolve_command's words)
 	and then names only the config file, which holds every setting (any local user can read a unit, and the config is
 	0600)."""
-	resolved, _raw = _prepare_unit_settings(args)
+	resolved, raw = _prepare_unit_settings(args)
 	command = list(command or resolve_command())
 	words = command + ['--config', resolved.config_path]
 	exec_start = ' '.join([_quote_unit_arg(words[0], program=True)] + [_quote_unit_arg(word) for word in words[1:]])
-	# remote-fs.target: once the mounts of fstab were tried, whether they came or not. RequiresMountsFor= would keep the service down
-	# where one fails, for good: Restart= does not cover a start that never happened.
-	after = ['network-online.target', 'remote-fs.target']
+	# The mounts that the operator's own paths lie on, tried before the service starts, whether they come or not; one that is asked for by
+	# --requires-mounts-for is started too (a noauto one). RequiresMountsFor= would keep the service down where one fails, for good: Restart=
+	# does not cover a start that never happened. No other mount is waited for: a file server that is down can take minutes to say so.
+	default = Settings()
+	asked = _mount_units(_service_path(path.strip(), True) for path in getattr(raw, 'requires_mounts_for', None) or ())
+	written = _mount_units(getattr(resolved, attr) for attr in ('output_folder', 'fallback_folder', 'position_file', 'log_file')
+						   if getattr(resolved, attr) != getattr(default, attr))
+	after = ['network-online.target'] + list(dict.fromkeys(asked + written))
 	if not resolved.log_file:
 		after.insert(0, 'systemd-journald.socket')
 	lines = [
 		'[Unit]',
 		'Description=firewatcher: persist log context around incident patterns',
 		'After=' + ' '.join(after),
-		'Wants=network-online.target',
+		'Wants=' + ' '.join(['network-online.target'] + asked),
 	]
 	tell = int(resolved.ntfy_timeout) * (2 if resolved.events_url else 1)
 	stop_sec = max(30, max(int(resolved.llm_timeout), tell) + tell + 15)  # what IncidentDispatcher.close() waits, and 10 s
@@ -3967,7 +3985,7 @@ def build_parser():
 	svc.add_argument('--print-unit', action='store_true', help='Print the systemd unit that --install-service would write, then exit. Works without systemd. It runs the config checks, not the install\'s pattern and program checks.')
 	svc.add_argument('--uninstall-service', action='store_true', help='Disable and remove the systemd unit. Warns and exits if systemd is not available.')
 	parser.add_argument('--unit-name', type=str, default=DEFAULT_UNIT_NAME, help='systemd unit name (default: firewatcher).')
-	parser.add_argument('--requires-mounts-for', action='append', default=[], metavar='PATH', help='Taken, and without effect since 1.84: every unit starts once the mounts of fstab were tried, whether they came or not (README, "An output folder on a network share").')
+	parser.add_argument('--requires-mounts-for', action='append', default=[], metavar='PATH', help='Have the mount that holds this path started and tried before the service starts, which starts in any case (repeatable). The mounts of the output folder and the other paths set are waited for without it, if something else starts them, as fstab does (README, "An output folder on a network share").')
 	parser.add_argument('--no-enable', action='store_true', help='With --install-service, write the settings into the config and the unit (whose ExecStart has no flag but --config), and daemon-reload, but do not enable, start or restart it. A pattern source with no pattern file or none usable, or no file for the unit to run, is then a warning, not a refusal.')
 
 	parser.add_argument('--config', default=None, help='INI config file. Default: /etc/firewatcher/firewatcher.conf when that file exists. An explicit path must exist. CLI flags override the file.')
