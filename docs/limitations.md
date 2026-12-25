@@ -36,7 +36,8 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Approved: chief's decisions, not the user's words (each undo is in docs/progress/questions-decided.md): C763,
   2026-12-14, text told by name; C806 and C808, 2026-12-15, lines written by another process, and a first start among the
   starts that read an earlier run's lines back; C830 and C842, 2026-12-15, a unit in a PID namespace of its own; C1351, 2026-12-25, that such
-  a line opens a capture at once, in a normal run too, and that it is pushed like any other. Until 1.82
+  a line opens a capture at once, in a normal run too, and that it is pushed like any other; C1373, 2026-12-25, that from
+  1.84 such a line that also matches `always_notify` is pushed at once as well. Until 1.82
   these were three entries, as the startup line held the patterns' text and was read back as an incident at every start;
   1.83 prints how many patterns there are instead, which also ends the case of C817 (systemd's own child before the exec).
 
@@ -69,13 +70,15 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - What the operator sees: with `events_url` set and its receiver not answering (the host down, its packets
   dropped), each alert (only lines of `always_notify` fall back to ntfy) is pushed one `ntfy_timeout` late (10 s by
   default), because firewatcher tries the POST first and pushes to ntfy only when it fails. Finished captures are not
-  pushed then; they stay in the capture folder and the journal.
+  pushed then; they stay in the capture folder and the journal. A finished capture that the receiver does not take, or that
+  ends while 64 wait, is not posted again.
 - Why: the POST and the push run one after the other. A separate short timeout, or skipping the POST for a while
   after a failure, would shorten the wait at the cost of a second setting or of state; a few seconds' delay while
   the receiver is down was judged acceptable.
 - Revisit when: the delay matters in practice (a burst of alerts while the receiver is down).
 - Approved: 2026-11-01, the user chose "Known limitation". (In 1.83 an alert also waited behind other captures, by chief's decision
-  C1351, 2026-12-25; from 1.84 a line of `always_notify` waits behind none.)
+  C1351, 2026-12-25; from 1.84 a line of `always_notify` waits behind none.) The sentence on a finished capture that is not
+  posted again: chief's decision C1373, 2026-12-25, not the user's words.
 
 ### A URL whose password starts with digits and a `/` shows those digits as the port
 - Kind: known limitation
@@ -173,3 +176,43 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   after round.
 - Revisit when: an operator reports a service stopped after a Python was removed.
 - Approved: chief's decision C770, 2026-12-14, "(A) known limitation, with the README line 1.78 has".
+
+### What is not told yet is kept only where there is a position file
+- Kind: known limitation
+- What the operator sees: with a log or syslog file, `--position-file ''`, a journalctl that cannot resume, or a position
+  file another firewatcher holds, what no push has told is lost at a kill or power cut, and at a stop whose last push
+  fails (the journal names it). The captures stay. A log file does not say who wrote a line, so a flood of one pattern can
+  leave a real kill of it only counted.
+- Why: the position file is the only state kept between runs; 1.83 lost the open capture's alert there too.
+- Revisit when: an operator reads a log file on a host where pushes fail.
+- Approved: chief's decision C1373, 2026-12-25, not the user's words. To undo, the user says: "keep untold alerts for log
+  files too".
+
+### A line of `always_notify` can reach you six minutes late, and past a number only as a number
+- Kind: known limitation
+- What the operator sees: once the four pushes have gone, or after a push of such a line failed, the next goes 6 minutes
+  later, however brief the fault. Of a flood of one kind (the same pattern from the same user) a push names 16 lines, and
+  32 in all; the rest is a number; they are in the capture files and the journal.
+- Why: the limit stays under ntfy.sh's 250 a day, and a flood cannot buy a way past it (the user, 2026-12-25: "A limit,
+  the rest merged").
+- Revisit when: an operator needs a late or counted line sooner.
+- Approved: chief's decision C1373, 2026-12-25, not the user's words. To undo, the user says: "a kill's push must never
+  wait".
+
+### After a restart, what was not judged is told without the model
+- Kind: known limitation
+- What the operator sees: after a kill, a power cut or a stop that could not tell them, the next start tells open and
+  waiting captures by their lines in one push, also those that the model would have held back. An events service gets one
+  merged event with the first one's path and excerpt; a capture whose lines were all told is not posted.
+- Why: asking the model again needs more saved state.
+- Revisit when: an operator gets such pushes after restarts.
+- Approved: chief's decision C1373, 2026-12-25, not the user's words. To undo, the user says: "ask the model again after a
+  restart".
+
+### A capture that ended while the clock was far behind counts as old once the clock is right
+- Kind: known limitation
+- What the operator sees: the next run archives it and, with `delete_after_months` (off by default), deletes it.
+- Why: its name and file times come from the same clock. 1.83 does the same.
+- Revisit when: an operator meets it.
+- Approved: chief's decision C1373, 2026-12-25, not the user's words. To undo, the user says: "never delete a capture by a
+  clock that jumped".

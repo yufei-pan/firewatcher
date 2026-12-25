@@ -1070,7 +1070,8 @@ _CONFIG = (
 	('llm', 'max_bytes', 'llm_max_bytes', 'int', 'Maximum capture bytes sent to the model.'),
 	('llm', 'notes', 'llm_notes', 'note', 'Optional note sent to the model with each capture, e.g. what is normal on this host.'),
 	('notify', 'enabled', 'notify_enabled', 'bool',
-	 'Enable pushes; when LLM analysis is on, the model decides whether a finished capture is pushed.'),
+	 'Enable pushes; with LLM analysis on, the model decides for a finished capture; a line of always_notify is pushed whatever\n'
+	 'it says.'),
 	('notify', 'ntfy_url', 'ntfy_url', 'str',
 	 'Subscribe to this topic in ntfy; keep unprotected topic URLs private.\n'
 	 'An install that writes a new config without one makes one: firewatcher-<hostname>-<12 random characters>.'),
