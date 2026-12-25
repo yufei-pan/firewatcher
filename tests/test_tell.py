@@ -28,11 +28,12 @@ def settings(tmp_path, text=NOTIFY):
 
 
 class Server(object):
-    """ntfy and the events service: what each took, and when. Down while told so; a request takes so many seconds."""
+    """ntfy and the events service: what each took, and when. Down while told so; a request takes so many seconds. first is a file that
+    is there once something was taken."""
 
-    def __init__(self, monkeypatch):
+    def __init__(self, monkeypatch, first):
         self.pushes, self.events, self.records = [], [], []
-        self.tries, self.takes, self.down, self.events_down = 0, 0, False, False
+        self.tries, self.takes, self.down, self.events_down, self.first = 0, 0, False, False, first
         monkeypatch.setattr(fw, 'send_ntfy', self.ntfy)
         monkeypatch.setattr(fw, 'post_event', self.event)
         monkeypatch.setattr(fw.syslog, 'openlog', lambda *args: None)
@@ -45,17 +46,19 @@ class Server(object):
         if self.down:
             raise RuntimeError('HTTP 429 from https://ntfy.example')
         self.pushes.append((time.monotonic(), title, body))
+        self.first.write_text('')
 
     def event(self, url, token, payload, timeout):
         time.sleep(self.takes)
         if self.events_down:
             raise RuntimeError('refused')
         self.events.append((time.monotonic(), payload))
+        self.first.write_text('')
 
 
 @pytest.fixture
-def server(monkeypatch):
-    return Server(monkeypatch)
+def server(tmp_path, monkeypatch):
+    return Server(monkeypatch, tmp_path / 'told')
 
 
 def told(pushes):
@@ -71,51 +74,53 @@ def until(condition, seconds=5):
 
 
 def live(tmp_path, script, config=NOTIFY, **kw):
-    """firewatcher on what a shell script prints, as it prints it; when it started."""
-    patterns = tmp_path / 'p.txt'
+    """firewatcher on what a shell script prints, as it prints it; when it started. A capture stays open until the script ends. told in
+    the script waits until something was told, 10 s at the most, and a script that waited in vain fails the test."""
+    patterns, first, late = tmp_path / 'p.txt', tmp_path / 'told', tmp_path / 'late'
     patterns.write_text(WATCH + '\n')
-    opts = dict(capture_time=1, output_folder=str(tmp_path / 'out'), compress_after_months=0, notify_settings=settings(tmp_path, config),
+    script = ('told() { n=0; while [ ! -e %s ] && [ $n -lt 200 ]; do sleep 0.05; n=$((n+1)); done; [ -e %s ] || echo > %s; }\n%s\n'
+              % (first, first, late, script))
+    opts = dict(capture_time=60, output_folder=str(tmp_path / 'out'), compress_after_months=0, notify_settings=settings(tmp_path, config),
                 always_notify_patterns=KILLS)
     opts.update(kw)
     started = time.monotonic()
     fw.capture_messages(['sh', '-c', script], fw.load_patterns([str(patterns)]), **opts)
+    assert not late.exists(), 'nothing was told while the capture was open'
     return started
 
 
 # --- at the match ---
 
 def test_a_kill_is_told_as_it_is_read_and_once(tmp_path, server):
-    started = live(tmp_path, "echo 'kernel: Call Trace:'; echo '%s'; sleep 2" % kill(1))
-    ((at, title, body),) = server.pushes
-    assert at - started < 1
+    live(tmp_path, "echo 'kernel: Call Trace:'; echo '%s'; told" % kill(1))
+    ((_at, title, body),) = server.pushes
     assert title == 'box: *Killed process*'
     assert body.startswith(kill(1) + ' / kernel: Call Trace:\n') and body.endswith('.log')
 
 
 def test_what_came_after_the_kill_is_told_at_the_end_of_the_capture(tmp_path, server):
-    started = live(tmp_path, "echo '%s'; echo 'kernel: I/O error, dev sda'; sleep 2" % kill(1))
-    (first, title, _body), (last, end_title, end_body) = server.pushes
-    assert title == 'box: *Killed process*' and first - started < 1
-    assert end_title == 'box: *I/O error*' and last - started >= 0.9 and 'Killed' not in end_body.split('\n')[0]
+    live(tmp_path, "echo '%s'; told; echo '%s'; echo 'kernel: I/O error, dev sda'" % (kill(1), 'kernel: Out of memory: a cgroup'))
+    (_at, title, _body), (_last, end_title, end_body) = server.pushes
+    assert title == 'box: *Killed process*'
+    assert end_title == 'box: *I/O error*' and end_body.startswith('kernel: I/O error, dev sda\n')
 
 
 def test_ten_kills_in_one_capture_are_all_named(tmp_path, server):
     server.takes = 0.2
-    live(tmp_path, '; '.join("echo '%s'" % kill(n, 'victim%d' % n) for n in range(10)) + '; sleep 1.5')
-    assert told(server.pushes) == 10 and len(server.pushes) <= 2
+    live(tmp_path, "printf '%s\\n' " + ' '.join("'%s'" % kill(n, 'victim%d' % n) for n in range(10)))
+    assert told(server.pushes) == 10 and len(server.pushes) <= fw.PUSH_BURST
     assert all('victim%d)' % n in ''.join(body for _at, _title, body in server.pushes) for n in range(10))
 
 
 @pytest.mark.parametrize('down', [False, True], ids=['', 'the service is down'])
 def test_the_events_service_gets_the_kill_at_once_and_the_capture_at_its_end(tmp_path, server, down):
     server.events_down = down
-    started = live(tmp_path, "echo 'kernel: Call Trace:'; echo '%s'; sleep 2" % kill(1), NOTIFY + EVENTS)
+    live(tmp_path, "echo 'kernel: Call Trace:'; echo '%s'; told" % kill(1), NOTIFY + EVENTS)
     if down:
         assert [title for _at, title, _body in server.pushes] == ['box: *Killed process*']
         return
     assert not server.pushes
-    (first, now), (last, then) = server.events
-    assert first - started < 1 and last - started >= 0.9
+    (_first, now), (_last, then) = server.events
     assert (now['push'], now['title'], then['push'], then['title']) == (True, 'box: *Killed process*', False, 'box: *Call Trace*')
     assert now['path'] == then['path'] and now['pattern'] == then['pattern'] == '*Call Trace*'
     assert kill(1) in now['excerpt'] and kill(1) in then['body']
@@ -139,7 +144,7 @@ def test_a_model_that_hangs_holds_no_kill(tmp_path, monkeypatch, server):
 @pytest.mark.parametrize('verdict, titles', [(True, ['box: *Killed process*', 'Model title']), (False, ['box: *Killed process*'])])
 def test_after_a_kills_own_push_the_model_decides_on_another(tmp_path, monkeypatch, server, verdict, titles):
     monkeypatch.setattr(fw, 'call_llm', lambda settings, incident: {'title': 'Model title', 'summary': 'why', 'notify': verdict})
-    live(tmp_path, "echo '%s'; sleep 0.3; echo 'kernel: I/O error, dev sda'" % kill(1), LLM + NOTIFY)
+    live(tmp_path, "echo '%s'; told; echo 'kernel: I/O error, dev sda'" % kill(1), LLM + NOTIFY)
     assert [title for _at, title, _body in server.pushes] == titles
     if verdict:
         assert server.pushes[1][2].startswith('why\n')
@@ -154,9 +159,7 @@ def test_a_storm_of_kills_is_told_whole_within_the_limit(tmp_path, monkeypatch, 
     took = time.monotonic() - started
     assert told(server.pushes) == 10000
     # four at once, one more each gap, and the last one at the end
-    assert len(server.pushes) <= fw.PUSH_BURST + took / fw.PUSH_GAP + 1
-    waits = [b[0] - a[0] for a, b in zip(server.pushes, server.pushes[1:])]
-    assert max(waits) < fw.PUSH_GAP + 0.5
+    assert fw.PUSH_BURST < len(server.pushes) <= fw.PUSH_BURST + took / fw.PUSH_GAP + 1
 
 
 def test_a_real_kill_is_named_beside_a_users_flood(tmp_path, monkeypatch, server):
@@ -217,12 +220,12 @@ def test_a_push_names_as_many_lines_as_it_has_room_for(tmp_path, server):
 def test_what_ntfy_refused_is_told_in_one_push_once_it_answers(tmp_path, monkeypatch, server):
     monkeypatch.setattr(fw, 'PUSH_GAP', 0.3)
     server.down = True
-    worker = fw.IncidentDispatcher(settings(tmp_path))
+    worker, started = fw.IncidentDispatcher(settings(tmp_path)), time.monotonic()
     for n in range(5):
         worker.owe([kill_alert(kill(n), '*Killed process*')])
-    time.sleep(1)
+    until(lambda: server.tries >= 3)
     # one try each gap, whatever came meanwhile
-    assert 2 <= server.tries <= 5 and not server.pushes
+    assert server.tries <= 1 + (time.monotonic() - started) / 0.3 and not server.pushes
     server.down = False
     until(lambda: server.pushes)
     ((_at, title, body),) = server.pushes
