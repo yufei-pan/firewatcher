@@ -1153,7 +1153,7 @@ def _config_oddities(text, path):
 			lines.append('Warning: %s: %s.%s is not a setting of firewatcher, so it does nothing' % (path, section, key))
 		elif kinds[section, key] in ('path', 'str') and '\n' in value:
 			lines.append('Warning: %s: %s.%s took in the line after it, which is indented' % (path, section, key))
-		elif kinds[section, key] in ('path', 'str') and re.search(r'\s[#;]', value):
+		elif kinds[section, key] in ('path', 'str', 'patterns') and re.search(r'\s[#;]', value):
 			lines.append('Warning: %s: %s.%s took in the comment behind it, which needs a line of its own' % (path, section, key))
 	return lines
 
@@ -4019,7 +4019,7 @@ def build_parser():
 	parser.add_argument('--tail_lines', '--tail-lines', type=str, default=None, help='Number of lines to tail from the log file. Default: 20 lines. ( Note: Use +N to tail from the Nth line.) ( Note: +N does not work with journalctl.)')
 
 	filt = parser.add_mutually_exclusive_group()
-	filt.add_argument('--filter_only', '--filter-only', dest='filter_only', action='store_true', help='Only filter logs and do not wait for new lines. A file is read whole (cat), and so is the journal, unless --tail-lines is given with it; filter_only in the config reads the last tail_lines lines of the journal. Typed, it only captures and prints: it pushes nothing, posts nothing to an events service and cleans nothing up (no compressing, no deleting; near the free-space floor it stops writing). A model that is on is asked about each capture still (--no-llm). filter_only in the config does all that a watch does. '
+	filt.add_argument('--filter_only', '--filter-only', dest='filter_only', action='store_true', help='Only filter logs and do not wait for new lines. A file is read whole (cat), and so is the journal, unless --tail-lines is given with it; filter_only in the config reads the last tail_lines lines of the journal. Typed, it only captures and prints: it pushes nothing, posts nothing to an events service and cleans nothing up (no compressing, no deleting; near the free-space floor it stops writing). A model that is on is still sent captures, as many as it keeps up with (--no-llm sends it none). filter_only in the config does all that a watch does. '
 					  'Lines arrive faster than real time, so -t and --capture-time-max do not bound a capture: it runs to --capture_line_count_max lines or the end of the input.')
 	filt.add_argument('--no-filter_only', '--no-filter-only', dest='filter_only', action='store_false', help='Follow new log lines. Overrides filter_only from the config file.')
 	parser.add_argument('--compress-after-months', type=int, default=None, help='Compress a month of captures once this many whole months have passed since it ended. Default: 3.')

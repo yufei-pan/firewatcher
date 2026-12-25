@@ -219,3 +219,18 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Revisit when: an operator meets it.
 - Approved: chief's decision C1373, 2026-12-25, not the user's words. To undo, the user says: "never delete a capture by a
   clock that jumped".
+
+### At the end of an input, the captures that wait share one model timeout
+- Kind: deferred
+- What the operator sees: with `filter_only` in the config or a typed `--filter-only`, over a log with several captures and a
+  model slower than about 13 seconds a call, the later ones are not sent to the model (they are saved all the same), and the run
+  ends with `stopping with N alerts not sent`. A higher `--llm-timeout` gives them more time. 1.83 had such a bound too.
+- Why: the end of an input waits as a stop does, whose time the service manager bounds; without a stop it need not.
+- Revisit when: the next version (1.85): the wait counts the captures.
+
+### An events service that refuses an event gets it once more without any of its text
+- Kind: deferred
+- What the operator sees: where a filter in front of the service blocks a line of the excerpt (an HTTP 4xx but 429), the second
+  try drops the lines that matched too, though they alone might have passed. The capture has all of it.
+- Why: which part of an event was refused, the answer does not say.
+- Revisit when: the next version (1.85): the excerpt goes first, the lines only after that.

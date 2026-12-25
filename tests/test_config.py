@@ -375,17 +375,18 @@ def test_an_install_writes_a_setting_over_its_own_line_however_that_is_spelled(t
 
 
 def test_what_a_config_does_not_do_is_named_at_start_and_at_an_install_without_its_value(tmp_path, monkeypatch, capsys):
-    text = ('[watch]\npatterns = %s\noutput_folder = /private  # mine\nalways_notify = /private\n[notify]\nevents_token =\n always_notify = /private\n'
+    text = ('[watch]\npatterns = %s\noutput_folder = /private  # mine\nalways_notify = /private\n[notify]\nalways_notify = /private  # mine\nevents_token =\n always_notify = /private\n'
             '[llm]\nnotes = one # of\n two\nnote = three\n[mail]\nto = private@example\n' % P)
     conf = tmp_path / 'fw.conf'
     conf.write_text(text)
     monkeypatch.setattr(fw, '_watch', lambda resolved: 0)
     for route in ([], ['--print-unit']):
         assert fw.main(['--config', str(conf)] + route) == 0
-        assert capsys.readouterr().err.splitlines()[:4] == [
+        assert capsys.readouterr().err.splitlines()[:5] == [
             'Warning: %s: %s' % (conf, line) for line in (
                 'watch.output_folder took in the comment behind it, which needs a line of its own',
                 'watch.always_notify is not a setting of firewatcher, so it does nothing',
+                'notify.always_notify took in the comment behind it, which needs a line of its own',
                 'notify.events_token took in the line after it, which is indented',
                 'mail.to is not a setting of firewatcher, so it does nothing')]
 
