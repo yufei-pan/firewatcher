@@ -2601,7 +2601,7 @@ def capture_messages(command_to_run, patterns, capture_time=300, output_folder=D
 	fallback_folder is where a capture continues when output_folder cannot be written (None: nowhere).
 	min_free_percent is the free-space floor a capture may not take a filesystem below (0: none).
 	The capture_time seconds before a match are kept compressed in at most buffer_max_mb of memory;
-	capture_line_count_max bounds the lines written after it.
+	capture_line_count_max bounds the lines written after it, a journal entry counting as one.
 	A capture with a matched line that also matches always_notify_patterns (load_patterns() output)
 	is pushed even when the LLM says not to notify. After a SIGHUP, reload_patterns() supplies new
 	(patterns, always_notify_patterns) at the next line; if it raises, the old ones stay.
@@ -2743,8 +2743,11 @@ def capture_messages(command_to_run, patterns, capture_time=300, output_folder=D
 					# The journal says who wrote each entry, so its fields decide there, never the text: whether the line
 					# is firewatcher's own. A text source has only the text, which matcher.find judges.
 					own = False
+					# Whether it counts toward capture_line_count_max: a journal entry counts once, however many lines its message has.
+					counted = True
 					if journal_position is not None:
 						own = stream.own
+						counted = stream.cursor != journal_position.last_cursor
 						# Before matching, so a line that crashes firewatcher is not read again after the restart.
 						journal_position.saw(stream.cursor, stream.stored, read_time)
 						# Logged while firewatcher was stopped: its own time, so a match in that backlog has the
@@ -2839,7 +2842,7 @@ def capture_messages(command_to_run, patterns, capture_time=300, output_folder=D
 						else:
 							# Append the line to the current log file
 							capture.write(_marked(line))
-							captured_line_counter += 1
+							captured_line_counter += counted
 							if capture.writing:
 								_add_to_ranges(written['ranges'], processed_line_counter)
 								written['last_time'] = read_time
@@ -2860,7 +2863,7 @@ def capture_messages(command_to_run, patterns, capture_time=300, output_folder=D
 					elif capture:
 						capture.write(line)
 						capture.commit()
-						captured_line_counter += 1
+						captured_line_counter += counted
 						if capture.writing:
 							_add_to_ranges(written['ranges'], processed_line_counter)
 							written['last_time'] = read_time
@@ -3561,7 +3564,7 @@ def build_parser():
 					  'Lines arrive faster than real time, so -t and --capture-time-max do not bound a capture: it runs to --capture_line_count_max lines or the end of the input.')
 	filt.add_argument('--no-filter_only', '--no-filter-only', dest='filter_only', action='store_false', help='Follow new log lines. Overrides filter_only from the config file.')
 	parser.add_argument('--compress-after-months', type=int, default=None, help='Compress logs after this many months. Default: 3 months.')
-	parser.add_argument('--capture_line_count_max', '--capture-line-count-max', type=int, default=None, help='Maximum number of lines to capture after a match in a single log file. Default: 10000 lines. The lines before the match are bounded by --capture-time and --buffer-max-mb.')
+	parser.add_argument('--capture_line_count_max', '--capture-line-count-max', type=int, default=None, help='Maximum number of lines to capture after a match in a single log file. Default: 10000 lines; a journal entry counts as one, however many lines its message has. The lines before the match are bounded by --capture-time and --buffer-max-mb.')
 	parser.add_argument('--buffer-max-mb', type=int, default=None, help='Memory, in MiB, for the lines kept before a match, compressed. The oldest lines are dropped past it. Default: %d.' % DEFAULT_BUFFER_MAX_MB)
 	parser.add_argument('--min-free-percent', type=_percent_arg, default=None, help='Free-space floor, in percent (0 to 50), for the filesystems captures are written to. Near it, old months of captures may be deleted (see the README), then the capture moves to the fallback folder or stops. 0 disables. Default: %g.' % DEFAULT_MIN_FREE_PERCENT)
 	parser.add_argument('--purge-interval', type=int, default=None, metavar='SEC', help='Least seconds between two deletions of old months in one folder to keep the free-space floor, so a disk that something else keeps filling drains the history slowly. 0: no wait. Default: %d.' % DEFAULT_PURGE_INTERVAL)

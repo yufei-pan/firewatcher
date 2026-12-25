@@ -1198,6 +1198,24 @@ def test_lines_read_back_keep_their_age_in_the_context(tmp_path, monkeypatch):
     assert 'too old for the window' not in text
 
 
+def test_a_journal_entry_counts_once_toward_the_line_cap(tmp_path, monkeypatch):
+    def of_lines(offset, body):
+        text = body.encode()
+        return entry(offset, body[:8])[:-len('MESSAGE=\n\n') - 8] + b'MESSAGE\n' + len(text).to_bytes(8, 'little') + text + b'\n\n'
+
+    many = of_lines(1, ''.join('row-%04d\n' % n for n in range(50)))
+    for name, events, whole in (('one', [many, entry(2, 'plain'), entry(3, 'last')], True),
+                                ('own', [entry(n, 'plain') for n in range(1, 5)] + [entry(5, 'last')], False)):
+        folder = tmp_path / name
+        folder.mkdir()
+        position = fw.JournalPosition(str(folder / 'journal.position'), now=T)
+        out = run(folder, monkeypatch, [entry(0, 'HIT')] + events, position, capture_line_count_max=3)
+        text = incident_logs(out)[0].read_text()
+        # an entry of 50 lines and two more are within a cap of 3; the fourth entry ends the capture
+        assert ('app[1]: last' in text) == whole and ('exceeded capture_line_count_max 3' in text) == (not whole)
+        assert text.count('row-') == (50 if whole else 0)
+
+
 def test_a_line_that_crashes_the_loop_is_not_read_again(tmp_path, monkeypatch):
     position = fw.JournalPosition(str(tmp_path / 'journal.position'), now=T)
     real_append = fw.ContextBuffer.append
