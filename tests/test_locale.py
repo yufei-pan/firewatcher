@@ -58,7 +58,7 @@ def test_non_ascii_paths_patterns_and_lines_work_in_an_ascii_locale(tmp_path, gi
     assert 'HIT café' in logs[0].read_text(encoding='utf-8')
     assert str(logs[0]) in (out / 'journal.log').read_text(encoding='utf-8')
     # the pattern file's non-ASCII pattern loaded too
-    assert '*naïve*' in output or 'na\\xefve' in output
+    assert 'for patterns: 0 regex, 2 plain' in output
 
 
 def test_a_capture_moved_from_a_non_ascii_folder_names_it_in_an_ascii_locale(tmp_path):

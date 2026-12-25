@@ -739,6 +739,11 @@ def load_patterns(pattern_files):
 			rtn_patterns.setdefault('fnmatch', set()).update(patterns)
 	return rtn_patterns
 
+def _pattern_counts(patterns):
+	"""load_patterns() output as the startup lines say it: how many, as a reload says it, and never their text, which
+	would match itself wherever firewatcher reads its own output back."""
+	return '%d regex, %d plain' % (len(patterns.get('regex', ())), len(patterns.get('fnmatch', ())))
+
 def _is_own_log_line(line):
 	"""True for firewatcher's own lines in text, where the text is all there is: a log file, the journal read without a
 	position. The journal read with one is judged by its fields (_OwnEntries)."""
@@ -4380,7 +4385,7 @@ def _watch(resolved):
 				journal_position = JournalPosition(resolved.position_file, resolved.resume_max, resolved.capture_time, resolved.tail_lines)
 			else:
 				print(f"This journalctl cannot resume from a saved position (that needs -o export and --since=@); reading the last {resolved.tail_lines} lines.")
-	print(f"Monitoring {command_to_run} for patterns: {patterns}")
+	print(f"Monitoring {command_to_run} for patterns: {_pattern_counts(patterns)}")
 	print(f"Capturing logs for {resolved.capture_time} seconds, {resolved.capture_time_max or 'no'} seconds at most.")
 	print(f"Output folder: {resolved.output_folder}")
 	if resolved.fallback_folder:
@@ -4399,7 +4404,7 @@ def _watch(resolved):
 	if resolved.events_url:
 		print(f"Sending captures to {_url_origin(resolved.events_url)}.")
 	if always_notify_patterns:
-		print(f"Always notify for patterns: {always_notify_patterns}")
+		print(f"Always notify for patterns: {_pattern_counts(always_notify_patterns)}")
 	try:
 		capture_messages(
 			command_to_run, patterns,

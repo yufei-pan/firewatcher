@@ -219,7 +219,8 @@ def test_main_passes_always_notify_and_restores_the_stop_handlers(tmp_path, monk
     # a stop only sets a flag, and its byte on the wakeup pipe ends the wait for the log (tests/test_stop.py)
     assert seen['handlers'] == (fw._request_stop, fw._request_stop) and seen['wakeup'] is not None
     assert (signal.getsignal(signal.SIGTERM), signal.getsignal(signal.SIGINT)) == before and fw._wakeup_fd is None
-    assert 'Always notify for patterns' in capsys.readouterr().out
+    printed = capsys.readouterr().out
+    assert 'Always notify for patterns: 0 regex, 1 plain\n' in printed and 'I/O error' not in printed
 
 
 def test_sigterm_finishes_the_open_capture(tmp_path):
@@ -259,11 +260,12 @@ def run_script(script, *args):
     return proc.returncode, proc.stdout
 
 
-def test_a_copy_run_under_another_name_does_not_capture_its_own_startup_line(tmp_path):
+def test_a_copy_does_not_capture_its_own_startup_lines_whatever_tag_they_carry(tmp_path):
     # GitHub issue 3: systemd tags what a service prints with its executable's file name, so a copy named firewatch has
-    # its "Monitoring ... for patterns: ..." line in the journal as firewatch[PID]. 1.75 read it back as an incident
-    # whenever a pattern occurs in that text (the pattern text is in it). Here the copy runs as `sys.executable COPY`
-    # and the journal's tag is simulated: its output is fed back as a log file whose lines carry the tag firewatch[123].
+    # its "Monitoring ... for patterns: ..." line in the journal as firewatch[PID]; a unit that starts the interpreter
+    # has it as python3[PID], a container as its id, a log file that the output goes into with no tag at all. 1.75 read
+    # it back as an incident, as it held the patterns' text, and 1.76 to 1.82 told it by who wrote it, where they could.
+    # Here the copy runs as `sys.executable COPY` and the tag is simulated: its output is fed back as a log file.
     copy = tmp_path / 'bin' / 'firewatch'
     copy.parent.mkdir()
     copy.write_bytes((ROOT / 'firewatcher.py').read_bytes())
@@ -277,16 +279,21 @@ def test_a_copy_run_under_another_name_does_not_capture_its_own_startup_line(tmp
         log.write_text(log_text)
         out = tmp_path / name
         rc, output = run_script(copy, '--config', conf, '--filter-only', '-t', '1', '--log-file', log, '-o', out,
-                                '--fallback-folder', '', pat)
+                                '--fallback-folder', '', '--always-notify', pat, pat)
         assert rc == 0 and 'Traceback' not in output, output
         return incident_logs(out), output
 
-    # what the copy prints at its start (its real output), then fed back with the tag systemd gives a service that starts
-    # the copy itself (a simulated tag)
+    # what the copy prints at its start (its real output), then fed back under each tag (simulated)
     _, startup = watch('nothing\n', 'first')
-    assert 'Monitoring' in startup and 'Hardware error' in startup
-    own = ''.join('Dec 14 10:00:00 host firewatch[123]: %s\n' % line for line in startup.splitlines())
-    logs, _ = watch(own, 'own')
+    assert 'Monitoring' in startup and 'Always notify' in startup
+    for number, tag in enumerate(('', 'Dec 14 10:00:00 host python3[123]: ', 'Dec 14 10:00:00 host 0a1b2c3d4e5f[123]: ',
+                                  'Dec 14 10:00:00 host firewatch[123]: ')):
+        own = ''.join(tag + line + '\n' for line in startup.splitlines())
+        logs, _ = watch(own, 'own%d' % number)
+        assert logs == [], tag
+    # the echo of a match holds the line that matched: the copy's own by its name
+    own += 'Dec 14 10:00:00 host firewatch[123]:   Matched line:    kernel: mce: Hardware error on cpu 2\n'
+    logs, _ = watch(own, 'echo')
     assert logs == []
     # another program's line is still a capture, with the copy's own lines around it
     logs, _ = watch(own + 'Dec 14 10:00:01 host kernel: mce: Hardware error on cpu 3\n', 'other')
