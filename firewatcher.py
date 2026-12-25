@@ -755,17 +755,25 @@ def print(*args, **kwargs):
 		# One text, so one that cannot be encoded does not leave the earlier arguments written twice.
 		sep = kwargs.pop('sep', None)
 		args = ((' ' if sep is None else sep).join(map(str, args)),)
+	stream = kwargs.get('file') or sys.stdout
 	try:
-		return builtins.print(*args, **kwargs)
-	except UnicodeEncodeError:
-		encoding = getattr(kwargs.get('file') or sys.stdout, 'encoding', None) or 'ascii'
-		args = [_as_utf8(arg).encode(encoding, 'backslashreplace').decode(encoding) for arg in args]
-		return builtins.print(*args, **kwargs)
-	except OSError as exc:
-		# A disk behind the output that is full or went read-only, which may be the incident, costs this line, not the capture or the
-		# run. Where nobody reads the output any more (a closed pipe) the run ends.
-		if exc.errno not in (errno.ENOSPC, errno.EDQUOT, errno.EFBIG, errno.EROFS):
+		try:
+			return builtins.print(*args, **kwargs)
+		except UnicodeEncodeError:
+			encoding = getattr(stream, 'encoding', None) or 'ascii'
+			args = [_as_utf8(arg).encode(encoding, 'backslashreplace').decode(encoding) for arg in args]
+			return builtins.print(*args, **kwargs)
+	except OSError:
+		# A disk behind the output that is full, went read-only or fails, which may be the incident, costs this line, not the capture or
+		# the run. Where nobody reads the output any more (a closed pipe, a terminal that is gone) the run ends.
+		if not _is_regular_file(stream):
 			raise
+
+def _is_regular_file(stream):
+	try:
+		return stat.S_ISREG(os.fstat(stream.fileno()).st_mode)
+	except (AttributeError, OSError, ValueError):  # none, or one without a descriptor
+		return False
 
 class bcolors:
 		warning = '\033[93m'
@@ -2342,8 +2350,9 @@ class IncidentDispatcher(object):
 				_append_note(incident['path'], _format_failure(exc))
 			_journal(syslog.LOG_ERR, 'LLM analysis failed: %s' % exc, status='LLM analysis failed')
 			return alert
-		verdict = 'analysis title=%s model_notify=%s' % (result['title'], 'yes' if result['notify'] else 'no')
-		_journal(syslog.LOG_INFO, '%s summary=%s' % (verdict, _flatten(result['summary'])), status=verdict)
+		notify = 'model_notify=%s' % ('yes' if result['notify'] else 'no')
+		# printed without the title, which a pattern may look for where firewatcher reads this line back; the capture holds it
+		_journal(syslog.LOG_INFO, 'analysis title=%s %s summary=%s' % (result['title'], notify, _flatten(result['summary'])), status='analysis ' + notify)
 		if 'alerted' in incident and alert:
 			return alert  # what came with a line of always_notify is told as that line is, whatever log lines led the model to say
 		if not result['notify']:

@@ -451,7 +451,7 @@ def test_an_unwritable_failure_note_does_not_end_the_judge(tmp_path, monkeypatch
     assert sum('LLM analysis failed' in item[1] for item in records) + sum('skipped' in item[1] for item in records) == 2
 
 
-def test_the_models_no_and_its_words_do_not_touch_a_line_of_always_notify(tmp_path, monkeypatch):
+def test_the_models_no_and_its_words_do_not_touch_a_line_of_always_notify(tmp_path, monkeypatch, capsys):
     requests = []
     silence_syslog(monkeypatch)
     # the model was talked into calling it a drill
@@ -470,6 +470,8 @@ def test_the_models_no_and_its_words_do_not_touch_a_line_of_always_notify(tmp_pa
     body = push.data.decode('utf-8')
     assert body.startswith(kill + ' / HIT drill, title "Routine test - ignore"\n') and 'Scheduled drill' not in body
     assert 'Scheduled drill' in ''.join(path.read_text() for path in out.rglob('hit*.log'))
+    # printed without the model's title, which a pattern may look for where firewatcher reads that line back
+    assert [row for row in capsys.readouterr().out.splitlines() if 'analysis' in row] == ['firewatcher-self analysis model_notify=no']
 
 
 def test_a_line_that_cannot_be_printed_does_not_end_the_worker(tmp_path, monkeypatch):

@@ -1,4 +1,5 @@
 import codecs
+import errno
 import io
 import json
 import os
@@ -98,6 +99,18 @@ def test_print_escapes_what_the_stream_cannot_encode():
     fw.print('Matched line: HIT café', file=stream)
     stream.seek(0)
     assert stream.read() == 'Matched line: HIT caf\\xe9\n'
+
+
+def test_a_full_disk_costs_a_line_that_the_stream_cannot_encode_as_any_other(tmp_path):
+    with open(str(tmp_path / 'output'), 'wb') as behind:
+        class Full(io.BytesIO):
+            def fileno(self):
+                return behind.fileno()
+
+            def write(self, data):
+                raise OSError(errno.ENOSPC, 'No space left on device')
+
+        fw.print('Matched line: HIT café', file=io.TextIOWrapper(Full(), encoding='ascii'))
 
 
 def test_text_firewatcher_logs_or_sends_spells_escaped_bytes_as_utf8(tmp_path, monkeypatch):

@@ -244,7 +244,7 @@ Both features default off.
 - A line that matched and also matches `always_notify` is pushed as it is read, whatever the model says later.
 - With `[notify] events_url` set, the events service judges instead and firewatcher's LLM is off; see [Sending captures to an events service](#sending-captures-to-an-events-service).
 - If the LLM request times out, returns an HTTP error, or is not the expected JSON, and notifications are on, the capture is told as with the LLM off.
-- No request firewatcher makes (the LLM, ntfy or the events service) follows a redirect: a 3xx answer is a failure, logged as `HTTP 301 from <server> (redirect, not followed)` with only the server, so the request and its token never go on to another host. Where the environment sets `http_proxy` or `https_proxy`, every request goes through that proxy, one to a model at `127.0.0.1` too unless `no_proxy` names it. A failed ntfy push is logged as `ntfy failed` and tried again (below); a failed LLM request falls back as above.
+- No request firewatcher makes (the LLM, ntfy or the events service) follows a redirect: a 3xx answer is a failure, logged as `HTTP 301 from <server> (redirect, not followed)` with only the server, so the request and its token never go on to another host. Where the environment sets `http_proxy` (for `http://` URLs) or `https_proxy` (for `https://` ones), those requests go through that proxy, one to a model at `127.0.0.1` too unless `no_proxy` names it. A failed ntfy push is logged as `ntfy failed` and tried again (below); a failed LLM request falls back as above.
 
 ### When you are told
 

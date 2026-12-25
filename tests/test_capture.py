@@ -24,16 +24,21 @@ def test_capture_messages_returns_on_eof(tmp_path):
     assert 'PANICMARK' in text
 
 
-@pytest.mark.parametrize('error, ends', [(OSError(errno.ENOSPC, 'No space left on device'), False), (OSError(errno.EPIPE, 'Broken pipe'), True)],
-                         ids=['on a full disk', 'that nobody reads'])
-def test_output_that_cannot_be_written(tmp_path, monkeypatch, error, ends):
+@pytest.mark.parametrize('error, to_a_file', [(errno.ENOSPC, True), (errno.EIO, True), (errno.EIO, False), (errno.EPIPE, False)],
+                         ids=['on a full disk', 'on a disk that fails', 'to a terminal that is gone', 'that nobody reads'])
+def test_output_that_cannot_be_written(tmp_path, monkeypatch, error, to_a_file):
+    behind = os.open(str(tmp_path / 'output'), os.O_WRONLY | os.O_CREAT) if to_a_file else os.pipe()[1]
+
     class Output(io.StringIO):
+        def fileno(self):
+            return behind
+
         def write(self, text):
-            raise error
+            raise OSError(error, os.strerror(error))
 
     monkeypatch.setattr(sys, 'stdout', Output())
-    if ends:
-        with pytest.raises(BrokenPipeError):
+    if not to_a_file:
+        with pytest.raises(OSError):
             capture(tmp_path, 'before\nHIT now\nafter\n')
         return
     # the disk behind it may be the incident: the capture is whole, and the run goes on to the end of the log

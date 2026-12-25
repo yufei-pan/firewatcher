@@ -13,11 +13,10 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   line) that holds `firewatcher-self`, or `NAME[PID]:` for `firewatcher`, `firewatcher.py` or the name it was started
   under, is taken as firewatcher's own, whoever wrote it, and is not matched.
   - However it reads, what it prints can be matched where it does not carry the tag `firewatcher`. From 1.83 its startup
-    lines hold no pattern's text (but for a regex that does not compile, which is named), so what is left is the echo of a
-    match (`Matched pattern:`, `Matched line:`, the capture's file name), the title a model gives a capture
-    (`analysis title=`), and an error line, its own or of a program it starts (`journalctl`, `tar`), that names a capture or
-    a pattern file. Such a line that arrives while a capture is open only goes into it, marked `->`; from 1.84 one that also
-    matches `always_notify` is pushed at once as well. One that arrives while
+    lines hold no pattern's text, so what is left is the echo of a match (`Matched pattern:`, `Matched line:`, the
+    capture's file name), and an error line, its own or of a program it starts (`journalctl`, `tar`), that names a capture
+    or a pattern file. Such a line that arrives while a capture is open only goes into it, marked `->`; from 1.84 one that
+    also matches `always_notify` is pushed at once as well. One that arrives while
     none is open opens a capture at once, and so does one that a start reads again (a first start, which reads the last
     `--tail-lines` lines, or from a recent boot on (1.84), or one after a hard kill, after a stop before journald had
     delivered the last lines, or after the journal lost the saved entry). That capture is pushed like any other.
@@ -75,8 +74,8 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   after a failure, would shorten the wait at the cost of a second setting or of state; a few seconds' delay while
   the receiver is down was judged acceptable.
 - Revisit when: the delay matters in practice (a burst of alerts while the receiver is down).
-- Approved: 2026-11-01, the user chose "Known limitation". The wait behind other captures: chief's decision C1351, 2026-12-25, not the user's
-  words. To undo it, the user says: "hold a firewatcher release until an alert can never wait behind other captures".
+- Approved: 2026-11-01, the user chose "Known limitation". (In 1.83 an alert also waited behind other captures, by chief's decision
+  C1351, 2026-12-25; from 1.84 a line of `always_notify` waits behind none.)
 
 ### A URL whose password starts with digits and a `/` shows those digits as the port
 - Kind: known limitation
