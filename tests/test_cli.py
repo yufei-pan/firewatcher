@@ -12,7 +12,7 @@ import pytest
 
 import conftest
 import firewatcher as fw
-from conftest import ROOT, parse_cli, fake_exists, incident_logs, ok_systemctl
+from conftest import ROOT, parse_cli, fake_exists, incident_logs, ok_systemctl, old_month
 
 # --- CLI / main ---
 
@@ -102,7 +102,7 @@ def test_a_group_given_the_output_folder_reads_what_is_made_in_it(tmp_path):
     src = tmp_path / 'src.log'
     src.write_text('HIT now\n')
     out = tmp_path / 'out'
-    (out / '2020-01').mkdir(parents=True)
+    old_month(out, '2020-01')
     group = 4321 if os.geteuid() == 0 else os.getegid()
     os.chown(str(out), -1, group)
     os.chmod(str(out), 0o2750)

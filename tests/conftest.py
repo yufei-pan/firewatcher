@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import types
 from pathlib import Path
 
@@ -263,6 +264,15 @@ def tell(settings, *incidents, **kw):
         worker.submit(incident)
     worker.close()
     return worker
+
+
+def old_month(out, name='2001-01'):
+    """A month folder with a capture in it, both last changed two days ago, as one that is over is."""
+    folder, then = out / name, time.time() - 2 * 86400
+    folder.mkdir(parents=True)
+    (folder / 'old.log').write_text('old\n')
+    for path in (folder / 'old.log', folder):
+        os.utime(str(path), (then, then))
 
 
 def incident_logs(out):

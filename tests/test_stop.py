@@ -13,7 +13,7 @@ import time
 import pytest
 
 import firewatcher as fw
-from conftest import ROOT, ScriptedPopen, incident_logs, patch_popen
+from conftest import ROOT, ScriptedPopen, incident_logs, old_month, patch_popen
 
 # firewatcher with a thread that hands the stop to the thread named by argv[2] ('another thread': to itself) once a line
 # comes on stdin, so that thread takes it; or, for 'a line being handled', a stop sent while the line with LAST in it is
@@ -131,8 +131,7 @@ def test_a_stop_ends_the_run_at_once_whichever_thread_takes_it(tmp_path, who, si
     pat.write_text('HIT\n')
     conf.write_text('[notify]\nevents_url = http://127.0.0.1:9/e\n')
     log.write_text('one\ntwo\n' + ('HIT three\n' if capture_open else ''))
-    (out / '2001-01').mkdir(parents=True)
-    (out / '2001-01' / 'old.log').write_text('old\n')
+    old_month(out)
     proc = start(tmp_path, who, signum, ['--config', conf, '-o', out, '-t', '300', '--fallback-folder', '',
                                          '--log-file', log, pat])
     try:
@@ -162,8 +161,7 @@ def test_a_stop_ends_the_last_wait_of_a_run_that_read_its_input_to_the_end(tmp_p
     pat.write_text('HIT\n')
     conf.write_text('')
     log.write_text('one\nHIT two\n')
-    (out / '2001-01').mkdir(parents=True)
-    (out / '2001-01' / 'old.log').write_text('old\n')
+    old_month(out)
     proc = start(tmp_path, 'MainThread', signum, ['--config', conf, '-o', out, '--fallback-folder', '', '--filter-only',
                                                   '--log-file', log, pat])
     try:

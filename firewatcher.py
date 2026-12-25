@@ -162,7 +162,7 @@ MIN_HEADROOM = 64 * 1024
 # Default for purge_interval: at most one deletion of old months per folder this often, so a disk that
 # something else keeps filling drains firewatcher's history slowly: its captures go last.
 DEFAULT_PURGE_INTERVAL = 3600
-# A month with anything changed this recently is never deleted: another firewatcher may be using it.
+# A month with anything changed this recently is neither archived nor deleted: somebody may be using it.
 RECENT_MONTH_ACTIVITY = 86400
 # After a purge that could not make room, or freed nothing, how long until the next try there.
 PURGE_RETRY = 300
@@ -443,18 +443,19 @@ class Log_Compressor:
 		self.removeStalePartials(pathsList)
 		pathToDelete = []
 		pathToCompress = []
+		now = datetime.datetime.now()
 		for path in pathsList:
 			month = _month_of(path)
 			if month is None:
 				continue
-			# Convert the path to a timestamp
-			pathTime = datetime.datetime.strptime(month, '%Y-%m')
+			# whole months since that one ended, so its last day is kept as long as its first
+			age = now.year * 12 + now.month - int(month[:4]) * 12 - int(month[5:]) - 1
 			full = os.path.join(self.logsDir, path)
-			if self.deleteLogAfterMonths > 0 and (datetime.datetime.now() - pathTime).days > self.deleteLogAfterMonths*30:
+			if 0 < self.deleteLogAfterMonths <= age:
 				pathToDelete.append(path)
 			# A link to a folder is not a month firewatcher made: tar would archive the link alone, and removing
 			# the month would then fail and end the run.
-			elif self.compressAfterMonths > 0 and (datetime.datetime.now() - pathTime).days > self.compressAfterMonths*30 and path == month and os.path.isdir(full) and not os.path.islink(full):
+			elif 0 < self.compressAfterMonths <= age and path == month and os.path.isdir(full) and not os.path.islink(full):
 				pathToCompress.append(path)
 		for dirName in pathToDelete:
 			month = _month_of(dirName)
@@ -462,8 +463,13 @@ class Log_Compressor:
 				continue
 			try:
 				full = os.path.join(self.logsDir, dirName)
+				_size, newest, devices = _entry_stats(full)
+				if newest > time.time() - RECENT_MONTH_ACTIVITY:
+					# as a purge has it: its name says old, but a clock that was far behind gave it that, or somebody writes there
+					print(f"Not deleting {dirName} now: something in it changed within the last day")
+					continue
 				if os.path.isdir(full) and not os.path.islink(full):
-					if _entry_stats(full)[2] != {device}:
+					if devices != {device}:
 						print(f"Not deleting {dirName}: another filesystem is mounted in it")
 						continue
 					print(f"Deleting {dirName}")
@@ -518,7 +524,10 @@ class Log_Compressor:
 	def _compressDir(self, dirName, device):
 		'''Archive one month directory, then remove it. A failed or interrupted tar leaves the directory as it was.'''
 		source = os.path.join(self.logsDir, dirName)
-		size, _newest, devices = _entry_stats(source)
+		size, newest, devices = _entry_stats(source)
+		if newest > time.time() - RECENT_MONTH_ACTIVITY:
+			print(f"Not compressing {dirName} now: something in it changed within the last day")
+			return
 		if devices != {device}:
 			print(f"Not compressing {dirName}: another filesystem is mounted in it")
 			return
@@ -1410,9 +1419,9 @@ def render_config_text(settings):
 		'tail_lines = %s' % _ini_text(settings.tail_lines),
 		'# Process existing logs only instead of following new messages.',
 		'filter_only = %s' % ('true' if settings.filter_only else 'false'),
-		'# Compress monthly capture directories after this many months; 0 disables.',
+		'# Compress a month\'s captures this many whole months after it ended; 0 disables.',
 		'compress_after_months = %s' % int(settings.compress_after_months),
-		'# Delete monthly capture directories after this many months; 0 disables.',
+		'# Delete a month\'s captures this many whole months after it ended; 0 disables.',
 		'delete_after_months = %s' % int(settings.delete_after_months),
 		'# Maximum lines written after a match; the lines before it are bounded by capture_time and buffer_max_mb.',
 		'capture_line_count_max = %s' % int(settings.capture_line_count_max),
@@ -3858,14 +3867,14 @@ def build_parser():
 	filt.add_argument('--filter_only', '--filter-only', dest='filter_only', action='store_true', help='Only filter logs and do not wait for new lines. Uses cat instead of tail -F, or journalctl without --follow. '
 					  'Lines arrive faster than real time, so -t and --capture-time-max do not bound a capture: it runs to --capture_line_count_max lines or the end of the input.')
 	filt.add_argument('--no-filter_only', '--no-filter-only', dest='filter_only', action='store_false', help='Follow new log lines. Overrides filter_only from the config file.')
-	parser.add_argument('--compress-after-months', type=int, default=None, help='Compress logs after this many months. Default: 3 months.')
+	parser.add_argument('--compress-after-months', type=int, default=None, help='Compress a month of captures once this many whole months have passed since it ended. Default: 3.')
 	parser.add_argument('--capture_line_count_max', '--capture-line-count-max', type=int, default=None, help='Maximum number of lines to capture after a match in a single log file. Default: 10000 lines; a journal entry counts as one, however many lines its message has. The lines before the match are bounded by --capture-time and --buffer-max-mb.')
 	parser.add_argument('--buffer-max-mb', type=int, default=None, help='Memory, in MiB, for the lines kept before a match, compressed. The oldest lines are dropped past it. Default: %d.' % DEFAULT_BUFFER_MAX_MB)
 	parser.add_argument('--min-free-percent', type=_percent_arg, default=None, help='Free-space floor, in percent (0 to 50), for the filesystems captures are written to. Near it, old months of captures may be deleted (see the README), then the capture moves to the fallback folder or stops. 0 disables. Default: %g.' % DEFAULT_MIN_FREE_PERCENT)
 	parser.add_argument('--purge-interval', type=int, default=None, metavar='SEC', help='Least seconds between two deletions of old months in one folder to keep the free-space floor, so a disk that something else keeps filling drains the history slowly. 0: no wait. Default: %d.' % DEFAULT_PURGE_INTERVAL)
 	parser.add_argument('--position-file', type=str, default=None, metavar='PATH', help='Where firewatcher remembers how far it read the journal, so a restart resumes there instead of reading the last --tail-lines lines again. Journal only. An empty string disables it. Default: %s' % DEFAULT_POSITION_FILE)
 	parser.add_argument('--resume-max', type=int, default=None, metavar='SEC', help='At start, the most seconds of journal read back from the saved position: lines logged while firewatcher was stopped, and --capture-time of context before them. 0: none. Default: %d.' % DEFAULT_RESUME_MAX)
-	parser.add_argument('--delete-after-months', type=int, default=None, help='Delete logs after this many months. (will only delete files in YYYY-MM format) Default: 0 (never by age; the free-space floor can still delete the oldest months).')
+	parser.add_argument('--delete-after-months', type=int, default=None, help='Delete a month of captures once this many whole months have passed since it ended (only what is named YYYY-MM). Default: 0 (never by age; the free-space floor can still delete the oldest months).')
 	svc = parser.add_mutually_exclusive_group()
 	svc.add_argument('--install-service', action='store_true', help='Install and enable a systemd unit for this command line: the settings given go into the config file, which the unit names, a relative path among them written absolute from the folder the install runs in, and a unit that was running is restarted. Warns and exits if systemd is not available.')
 	svc.add_argument('--print-unit', action='store_true', help='Print the systemd unit that --install-service would write, then exit. Works without systemd. It runs the config checks, not the install\'s pattern and program checks.')
