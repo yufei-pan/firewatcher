@@ -154,6 +154,26 @@ def test_a_folder_whose_captures_other_users_can_read_is_named_with_what_closes_
     assert said() == []
 
 
+def test_a_config_with_a_secret_that_other_users_can_read_is_named(tmp_path, monkeypatch, capsys):
+    conf = tmp_path / 'fire watcher.conf'
+    monkeypatch.setattr(fw, 'install_service', lambda args, raw=None: 0)
+
+    def said(text, mode, *argv):
+        conf.write_text(text)
+        os.chmod(str(conf), mode)
+        assert fw.main(['--config', str(conf)] + list(argv or ['--print-unit']) + ['p.txt']) == 0
+        captured = capsys.readouterr()
+        assert 'private-topic' not in captured.out + captured.err
+        return [row for row in captured.err.splitlines() if 'every local user' in row]
+
+    secret = '[notify]\nntfy_url = https://ntfy.example/private-topic\n'
+    assert said(secret, 0o644) == ["Warning: every local user can read %s, which holds a secret (the ntfy URL, a token or the API key): "
+                                   "chmod o-r '%s'" % (conf, conf)]
+    assert said(secret, 0o640) == said('[notify]\nntfy_url =\n', 0o644) == []
+    # an install closes the file itself, and says so
+    assert said(secret, 0o644, '--install-service') == []
+
+
 def test_main_no_log_source(tmp_path, monkeypatch, capsys):
     pat = tmp_path / 'p.txt'
     pat.write_text('x\n')

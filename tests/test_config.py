@@ -82,6 +82,12 @@ def test_env_overrides_secrets_and_percent_roundtrips(tmp_path):
     assert again.ntfy_token == 'tok%en'
 
 
+def test_the_line_end_of_a_key_file_is_no_part_of_the_key(tmp_path):
+    names = (fw.LLM_API_KEY_ENV, fw.NTFY_TOKEN_ENV, fw.EVENTS_TOKEN_ENV)
+    settings = fw.resolve_settings(parse_cli(['p.txt']), environ=dict((name, 'key%d\r\n' % n) for n, name in enumerate(names)))
+    assert (settings.llm_api_key, settings.ntfy_token, settings.events_token) == ('key0', 'key1', 'key2')
+
+
 @pytest.mark.parametrize('hostname, topic_host', [
     ('testhost', 'testhost'),
     ('node.example/\u03c0', 'node-example'),

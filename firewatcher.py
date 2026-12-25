@@ -859,6 +859,7 @@ class Settings(object):
 		self.raw = None
 		self.config_path = DEFAULT_CONFIG_PATH
 		self.config_has_patterns = False
+		self.config_open = False  # whether it holds a secret and every local user can read it
 		self.pattern_file = []
 		self.log_file = None
 		self.capture_time = 300
@@ -1104,6 +1105,7 @@ def resolve_settings(args, environ=None):
 	settings.raw = args
 	settings.config_path = config_path
 	settings.config_has_patterns = bool(file_values.get('pattern_file'))
+	settings.config_open = _holds_secret(file_values) and bool(os.stat(config_path).st_mode & stat.S_IROTH)
 	for key, value in file_values.items():
 		# An empty log_file, output_folder or tail_lines means the default. Any other empty value is kept: an
 		# empty fallback_folder means no fallback, and an empty position_file no resuming.
@@ -1116,12 +1118,10 @@ def resolve_settings(args, environ=None):
 	if getattr(args, 'always_notify', None) is not None:
 		# --always-notify '' clears a list set in the config.
 		settings.always_notify = [path for path in (path.strip() for path in args.always_notify) if path]
-	if LLM_API_KEY_ENV in environ:
-		settings.llm_api_key = environ[LLM_API_KEY_ENV]
-	if NTFY_TOKEN_ENV in environ:
-		settings.ntfy_token = environ[NTFY_TOKEN_ENV]
-	if EVENTS_TOKEN_ENV in environ:
-		settings.events_token = environ[EVENTS_TOKEN_ENV]
+	for name, attr in ((LLM_API_KEY_ENV, 'llm_api_key'), (NTFY_TOKEN_ENV, 'ntfy_token'), (EVENTS_TOKEN_ENV, 'events_token')):
+		if name in environ:
+			# stripped, as the config's reader strips one: the line end of the file it came from is no part of it
+			setattr(settings, attr, environ[name].strip())
 	settings.llm_base_url = (settings.llm_base_url or '').strip()
 	settings.llm_model = (settings.llm_model or '').strip()
 	settings.llm_notes = _note_text(settings.llm_notes)
@@ -1723,12 +1723,10 @@ def _generated_push(incident):
 	return title, '\n'.join(_as_utf8(_flatten(line)).encode('utf-8')[:share].decode('utf-8', 'ignore') for line in lines)
 
 
-def _http_header(text, limit):
+def _http_header(text, limit=None):
 	# A Go server, as ntfy is, refuses a request with a control byte in a header, such as a logged color code's in the title.
-	flat = re.sub(r'[\x00-\x1f\x7f]+', ' ', _flatten(text)).strip()
-	if len(flat) > limit:
-		flat = flat[:limit].rstrip()
-	return flat.encode('latin-1', 'replace').decode('latin-1')
+	flat = re.sub(r'[\x00-\x1f\x7f]+', ' ', _flatten(text)).strip()[:limit]
+	return flat.rstrip().encode('latin-1', 'replace').decode('latin-1')
 
 
 def _notify_body(text, path):
@@ -1963,7 +1961,7 @@ def call_llm(settings, incident):
 	}
 	headers = {'Content-Type': 'application/json'}
 	if settings.llm_api_key:
-		headers['Authorization'] = 'Bearer ' + settings.llm_api_key
+		headers['Authorization'] = 'Bearer ' + _http_header(settings.llm_api_key)
 	raw = _urlopen_bytes(url, json.dumps(payload).encode('utf-8'), headers, settings.llm_timeout)
 	try:
 		parsed = json.loads(raw.decode('utf-8', 'replace'))
@@ -1980,7 +1978,7 @@ def send_ntfy(url, title, body, priority, token, timeout):
 		'Content-Type': 'text/plain; charset=utf-8',
 	}
 	if token:
-		headers['Authorization'] = 'Bearer ' + _http_header(token, 2000)
+		headers['Authorization'] = 'Bearer ' + _http_header(token)
 	_urlopen_bytes(url, body.encode('utf-8'), headers, timeout)
 
 
@@ -1994,7 +1992,7 @@ def post_event(url, token, payload, timeout):
 
 	headers = {'Content-Type': 'application/json'}
 	if token:
-		headers['Authorization'] = 'Bearer ' + _http_header(token, 2000)
+		headers['Authorization'] = 'Bearer ' + _http_header(token)
 	request = urllib.request.Request(_strip_userinfo(url), data=json.dumps(payload).encode('utf-8'), headers=headers, method='POST')
 	try:
 		# A 2xx status is the answer; the body is not read, so a stalled one cannot turn it into a failure.
@@ -4372,6 +4370,9 @@ def main(argv=None):
 		parser.error('pattern file or directory required (for example /etc/firewatcher/patterns.d)')
 	for row in userinfo_warnings(resolved):
 		print(row, file=sys.stderr)
+	if resolved.config_open and not args.install_service:  # an install takes that access off itself
+		print(f"Warning: every local user can read {resolved.config_path}, which holds a secret (the ntfy URL, a token or the API "
+			  f"key): chmod o-r {shlex.quote(resolved.config_path)}", file=sys.stderr)
 	if args.print_unit:
 		# The text --install-service would write, as the UTF-8 bytes it would write whatever the locale: a unit piped
 		# into a file is read as UTF-8, and stdout may not be.

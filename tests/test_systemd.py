@@ -1594,7 +1594,7 @@ def test_every_setting_flag_reaches_the_service_through_the_config(tmp_path, bef
     assert rc == 0
     assert exec_start_words(unit) == ['/bin/sh', '--config', str(conf)]
     def settings(resolved):  # whether the patterns came from the file is bookkeeping, not a setting
-        return dict((key, value) for key, value in vars(resolved).items() if key not in ('raw', 'config_has_patterns'))
+        return dict((key, value) for key, value in vars(resolved).items() if key not in ('raw', 'config_has_patterns', 'config_open'))
     assert settings(service_settings(unit)) == settings(as_flags)
     # and again: nothing left to change, so the file is not written
     stamp = os.stat(str(conf))
