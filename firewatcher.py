@@ -731,7 +731,7 @@ def load_patterns(pattern_files):
 			# ignore invalid regex patterns
 			for pattern in patterns:
 				try:
-					compiled = re.compile(pattern)
+					compiled = re.compile(_SUPERSEDED_PATTERNS.get(pattern, pattern))
 				except Exception:
 					print(f"Invalid regex pattern: {pattern}")
 					continue
@@ -2925,10 +2925,18 @@ EXAMPLE_PATTERNS = {
 		'Hardware error\n'
 		'Hardware Error\n'
 	),
+	# What stands between nvme and the word holds no second nvme of that form, so each part of a line is looked at once and the
+	# time is in proportion to the line's length.
 	'nvme_failure.regex': (
-		'(?i)(?:^|[\\s:])nvme(?:\\d+n\\d+)?\\W.*(timeout|abort|restart|reset|unable|cannot|invalid|'
-		'froze|fail|down|above|cancel|dead|large|bogus|could not|deprecate)\n'
+		'(?i)(?:^|[\\s:])nvme(?:\\d+n\\d+)?\\W(?:(?![\\s:]nvme(?:\\d+n\\d+)?\\W).)*(timeout|abort|restart|reset|unable|cannot|'
+		'invalid|froze|fail|down|above|cancel|dead|large|bogus|could not|deprecate)\n'
 	),
+}
+# A pattern that an install up to 1.82 wrote -> the one read in its place, which matches the same lines. An install writes over no
+# pattern file, so a host keeps the file it has; any other text in it is read as it is written.
+_SUPERSEDED_PATTERNS = {
+	('(?i)(?:^|[\\s:])nvme(?:\\d+n\\d+)?\\W.*(timeout|abort|restart|reset|unable|cannot|invalid|'
+	 'froze|fail|down|above|cancel|dead|large|bogus|could not|deprecate)'): EXAMPLE_PATTERNS['nvme_failure.regex'].strip(),
 }
 
 

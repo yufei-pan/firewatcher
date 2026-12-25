@@ -1,9 +1,11 @@
 import importlib.machinery
 import importlib.util
 import os
+import random
 import re
 import shutil
 import sys
+import time
 
 import pytest
 
@@ -75,6 +77,53 @@ def test_example_nvme_regex_matches_kernel_lines():
     assert not pat.search('<nvme> timeout')
     assert not pat.search('kernel: nvme')
     assert not pat.search('renamed vme timeout')
+
+
+# the text of nvme_failure.regex that an install up to 1.82 wrote
+NVME_182 = (r'(?i)(?:^|[\s:])nvme(?:\d+n\d+)?\W.*(timeout|abort|restart|reset|unable|cannot|invalid|froze|fail|down|above|cancel|dead|large|'
+            r'bogus|could not|deprecate)')
+
+
+def loaded_regex(tmp_path, text):
+    """The one regex that a pattern file of this text loads as."""
+    path = tmp_path / 'nvme_failure.regex'
+    path.write_text(text + '\n')
+    (regex,) = fw.load_patterns([str(path)])['regex']
+    return regex
+
+
+def test_the_nvme_pattern_matches_the_lines_it_matched_before():
+    old, new = re.compile(NVME_182), re.compile(fw.EXAMPLE_PATTERNS['nvme_failure.regex'].strip())
+    kernel = [
+        'host kernel: nvme nvme0: I/O 12 QID 3 timeout, aborting',
+        'host kernel: nvme nvme0: Abort status: 0x0',
+        'host kernel: nvme 0000:01:00.0: enabling device; nvme nvme0: controller is down; will reset: CSTS=0xffffffff',
+        'host kernel: nvme nvme1: Device not ready; aborting reset, CSTS=0x1',
+        'host kernel: blk_update_request: I/O error, dev nvme0n1, sector 0; nvme0n1: detected capacity change',
+        'host smartd[7]: Device: /dev/nvme0, FAILED',
+    ]
+    for line in kernel:
+        assert (old.search(line) is None) == (new.search(line) is None), line
+        if old.search(line) and line.count('nvme ') < 2:
+            assert new.search(line).group(0) == old.search(line).group(0)
+    # and whatever is put together from what the pattern looks at, a fixed 20,000 of them
+    rng = random.Random(183)
+    parts = [' ', ':', 'nvme', 'NVMe', 'nvme0n1', '0n1', 'timeout', 'out', 'fail', 'could not', 'x', '\t', '.', '\n', 'nvm', 'reset', '\r',
+             '\x85', '0', '/dev/nvme0', 'nvme nvme0: ']
+    lines = [''.join(rng.choice(parts) for _ in range(rng.randint(1, 12))) for _ in range(20000)]
+    judged = [old.search(line) is not None for line in lines]
+    assert judged == [new.search(line) is not None for line in lines] and sum(judged) > 500
+
+
+def test_the_nvme_pattern_takes_time_in_proportion_to_the_line(tmp_path):
+    # a file an install up to 1.82 wrote is read as the pattern of now; one with a text of its own is read as written
+    regex = loaded_regex(tmp_path, NVME_182)
+    assert regex.pattern == fw.EXAMPLE_PATTERNS['nvme_failure.regex'].strip()
+    own = NVME_182.replace('timeout|', 'timeout|retry|')
+    assert loaded_regex(tmp_path, own).pattern == own
+    started = time.process_time()
+    assert regex.search(' nvme ' * 5000) is None
+    assert time.process_time() - started < 1
 
 
 def test_example_sys_msg_fnmatch_hits():

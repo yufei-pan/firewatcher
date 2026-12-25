@@ -27,7 +27,7 @@ firewatcher /etc/firewatcher/patterns.d
 firewatcher -t 300 -o /var/log/captured_messages/ /etc/firewatcher/patterns.d
 ```
 
-A directory argument loads every non-hidden pattern file inside it. Files ending in `.regex` are compiled as regular expressions. Any other pattern file is treated as fnmatch (bash-like) substrings, with `*` added on both ends. Lines starting with `#` are comments; to match text that starts with `#`, such as the kernel's `#PF:`, write `[#]PF:` in a plain file or `\#PF:` in a `.regex` file. Matching is case-sensitive; for a case-insensitive pattern, put it in a `.regex` file with `(?i)` in front.
+A directory argument loads every non-hidden pattern file inside it. Files ending in `.regex` are compiled as regular expressions. Any other pattern file is treated as fnmatch (bash-like) substrings, with `*` added on both ends. Lines starting with `#` are comments; to match text that starts with `#`, such as the kernel's `#PF:`, write `[#]PF:` in a plain file or `\#PF:` in a `.regex` file. Matching is case-sensitive; for a case-insensitive pattern, put it in a `.regex` file with `(?i)` in front. A `.regex` pattern is tried on every line anybody logs, so write it to take time in proportion to the line: between two parts, say what may stand there, as `examples/nvme_failure.regex` does, or how much of it (`.{0,200}`), rather than `.*` after a start that one line can hold many times. The `nvme_failure.regex` that an install of 1.82 or earlier wrote is read as the one of now, which matches the same lines.
 
 `firewatcher` exits with an error when no pattern loads, for example when a pattern path is mistyped or every regex is invalid, instead of running while matching nothing.
 
