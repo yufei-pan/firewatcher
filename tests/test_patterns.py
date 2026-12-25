@@ -1,4 +1,5 @@
 import os
+import re
 
 import firewatcher as fw
 
@@ -113,12 +114,12 @@ def test_load_patterns_says_a_trailing_slash_is_the_fault_for_a_file_that_is_the
 
 def test_load_patterns_skips_invalid_regex(tmp_path, capsys):
     f = tmp_path / 'p.regex'
-    f.write_text('(\nvalid_pattern\n')
+    f.write_text('# a comment\n\nI/O (error\nvalid_pattern\n')
     patterns = fw.load_patterns([str(f)])
-    compiled = patterns.get('regex', set())
-    assert any(r.pattern == 'valid_pattern' for r in compiled)
-    assert not any(r.pattern == '(' for r in compiled)
-    assert 'Invalid regex pattern' in capsys.readouterr().out
+    assert [r.pattern for r in patterns.pop('regex')] == ['valid_pattern'] and not patterns
+    # where it is and what is wrong with it; not its text, which another pattern may look for where this line is read back
+    out = capsys.readouterr().out
+    assert re.match(r'Invalid regex pattern in %s, line 3: \S.* at position 4\n\Z' % re.escape(str(f)), out) and 'I/O' not in out
 
 
 def test_load_patterns_unreadable_file(tmp_path, capsys):

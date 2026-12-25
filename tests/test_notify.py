@@ -396,14 +396,15 @@ def test_behind_a_full_queue_the_next_capture_waits_and_none_is_lost(tmp_path, m
 @pytest.mark.parametrize('places', [64, 5], ids=['with room in the queue', 'with a full queue'])
 def test_a_stop_waits_as_long_as_one_capture_may_take_and_says_how_many_alerts_are_left(tmp_path, monkeypatch, places):
     records = silence_syslog(monkeypatch)
-    gate = threading.Event()
+    gate, taken = threading.Event(), threading.Event()
     monkeypatch.setattr(fw, 'ALERTS_WAITING_MAX', places)
-    monkeypatch.setattr(fw, 'send_ntfy', lambda *args: gate.wait(20))
+    monkeypatch.setattr(fw, 'send_ntfy', lambda *args: taken.set() or gate.wait(20))
     settings = settings_from(tmp_path, '[notify]\nenabled = true\nntfy_url = https://ntfy.example/alerts\n')
     settings.llm_timeout = settings.ntfy_timeout = 0.2
     dispatcher = fw.IncidentDispatcher(settings)
     for _ in range(6):  # one in hand and five that wait
         dispatcher.submit(incident(tmp_path / 'cap.log'))
+    assert taken.wait(20)
     started = time.monotonic()
     dispatcher.close()
     assert time.monotonic() - started < 10
@@ -412,6 +413,7 @@ def test_a_stop_waits_as_long_as_one_capture_may_take_and_says_how_many_alerts_a
     dispatcher.queue.put(None)
     dispatcher.thread.join(10)
     # and nothing where all of them went out
+    settings.ntfy_timeout = 20
     del records[:]
     dispatcher = fw.IncidentDispatcher(settings)
     dispatcher.submit(incident(tmp_path / 'cap.log'))
@@ -617,7 +619,7 @@ def test_a_model_reply_with_a_lone_surrogate_is_still_written_and_judged(tmp_pat
     assert len(pushes) == 1 and pushes[0].get_header('Title') == 'Noted'
 
 
-def test_always_notify_overrides_the_models_no(tmp_path, monkeypatch):
+def test_always_notify_overrides_the_models_no(tmp_path, monkeypatch, capsys):
     calls = []
     records = silence_syslog(monkeypatch)
     payload = json.dumps({'title': 'Looks benign', 'summary': 'told so by a log line', 'notify': False})
@@ -646,6 +648,10 @@ def test_always_notify_overrides_the_models_no(tmp_path, monkeypatch):
         'https://ntfy.example/alerts',
     ]
     assert sum('always_notify=yes' in record[1] for record in records) == 1
+    # printed without the model's title, which a pattern may look for where firewatcher reads that line back
+    assert [row for row in capsys.readouterr().out.splitlines() if 'analysis' in row] == [
+        'firewatcher-self analysis model_notify=no', 'firewatcher-self analysis model_notify=no always_notify=yes']
+    assert sum('analysis title=Looks benign model_notify=no' in record[1] for record in records) == 2
 
 
 def test_capture_that_was_not_saved_skips_the_model_and_still_pushes(tmp_path, monkeypatch):

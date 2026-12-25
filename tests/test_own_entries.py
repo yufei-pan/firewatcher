@@ -159,8 +159,11 @@ def test_this_process_is_read_as_journald_reads_it(monkeypatch):
         assert this.boot == handle.read().strip().replace(b'-', b'') and len(this.boot) == 32
     assert this.exe == os.readlink(b'/proc/self/exe')
     assert this.started_as == os.fsencode(os.path.basename(sys.argv[0]))
+    assert this.uids >= {b'0', None, b'%d' % os.getuid()}
+    # by its own map, which says the same id on both sides where the tests run in no user namespace
+    monkeypatch.setattr(fw, '_user_ids', lambda uid, uid_map: [b'%d' % uid, uid_map])
     with open('/proc/self/uid_map', 'rb') as handle:
-        assert this.uids == {b'0', None}.union(fw._user_ids(os.getuid(), handle.read())) and str(os.getuid()).encode() in this.uids
+        assert fw._OwnEntries.of_this_process().uids == {b'0', None, b'%d' % os.getuid(), handle.read()}
     # whether its output is untagged, as _tag_own_output() left it, read when the judge is made
     assert this.untagged is True
     monkeypatch.setattr(fw, '_output_untagged', False)

@@ -1,7 +1,10 @@
 import collections
+import errno
+import io
 import os
 import datetime
 import re
+import sys
 import threading
 import time
 
@@ -19,6 +22,24 @@ def test_capture_messages_returns_on_eof(tmp_path):
     assert logs
     text = ''.join(p.read_text() for p in logs)
     assert 'PANICMARK' in text
+
+
+@pytest.mark.parametrize('error, ends', [(OSError(errno.ENOSPC, 'No space left on device'), False), (OSError(errno.EPIPE, 'Broken pipe'), True)],
+                         ids=['on a full disk', 'that nobody reads'])
+def test_output_that_cannot_be_written(tmp_path, monkeypatch, error, ends):
+    class Output(io.StringIO):
+        def write(self, text):
+            raise error
+
+    monkeypatch.setattr(sys, 'stdout', Output())
+    if ends:
+        with pytest.raises(BrokenPipeError):
+            capture(tmp_path, 'before\nHIT now\nafter\n')
+        return
+    # the disk behind it may be the incident: the capture is whole, and the run goes on to the end of the log
+    (log,) = incident_logs(capture(tmp_path, 'before\nHIT now\nafter\n'))
+    text = log.read_text()
+    assert 'Matched line:    HIT now\n' in text and text.index('\nbefore\n') < text.index('-> HIT now') < text.index('\nafter\n')
 
 
 def test_capture_messages_default_output_folder_matches_cli():

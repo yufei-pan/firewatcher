@@ -13,13 +13,12 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   line) that holds `firewatcher-self`, or `NAME[PID]:` for `firewatcher`, `firewatcher.py` or the name it was started
   under, is taken as firewatcher's own, whoever wrote it, and is not matched.
   - However it reads, what it prints can be matched where it does not carry the tag `firewatcher`. From 1.83 its startup
-    lines hold no pattern's text (but for a regex that does not compile, which is named), so what is left is the echo of a
-    match (`Matched pattern:`, `Matched line:`, the capture's file name), the title a model gives a capture
-    (`analysis title=`), and an error line, its own or of a program it starts (`journalctl`, `tar`), that names a capture or
-    a pattern file. Such a line that arrives while a capture is open only goes into it, marked `->`. One that arrives while
-    none is open opens a capture at once, and so does one that a start reads again (a first start, which reads the last
-    `--tail-lines` lines, or one after a hard kill, after a stop before journald had delivered the last lines, or after the
-    journal lost the saved entry). That capture is pushed like any other.
+    lines hold no pattern's text, so what is left is the echo of a match (`Matched pattern:`, `Matched line:`, the
+    capture's file name), and an error line, its own or of a program it starts (`journalctl`, `tar`), that names a capture
+    or a pattern file. Such a line that arrives while a capture is open only goes into it, marked `->`. One that arrives
+    while none is open opens a capture at once, and so does one that a start reads again (a first start, which reads the
+    last `--tail-lines` lines, or one after a hard kill, after a stop before journald had delivered the last lines, or
+    after the journal lost the saved entry). That capture is pushed like any other.
   - The lines without the tag are: what another program writes to the log for it (a container runtime's journald driver,
     which docker's tags with the container's id, or `logger`) and output sent straight into the log file it reads; the
     lines of a unit that hides journald's socket from it or allows it no Unix socket, which it says at start (there an
@@ -82,7 +81,8 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - What the operator sees: with `events_url` set and its receiver not answering (the host down, its packets
   dropped), each alert (only `always_notify` captures fall back to ntfy) is pushed one `ntfy_timeout` late (10 s by
   default; 5 s while four or more captures wait), because firewatcher tries the POST first and pushes to ntfy only when
-  it fails. Other captures are not pushed then; they stay in the capture folder and the journal.
+  it fails, and later still by the tries of the captures that wait ahead of it (64 at most, so about 5 minutes after a
+  flood). Other captures are not pushed then; they stay in the capture folder and the journal.
 - Why: the POST and the push run one after the other. A separate short timeout, or skipping the POST for a while
   after a failure, would shorten the wait at the cost of a second setting or of state; a few seconds' delay while
   the receiver is down was judged acceptable.
