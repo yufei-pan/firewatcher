@@ -2695,9 +2695,15 @@ def capture_messages(command_to_run, patterns, capture_time=300, output_folder=D
 		# would read them again only as context, so an incident would lose its lead-up.
 		if capture is not None and capture.dirty:
 			capture.sync()
+		# The alert of the open capture goes with the position: until the capture ends it is in this process alone, and a restart
+		# does not match its line again. So a run that is killed, or a host that goes down with the incident, still tells it.
+		journal_position.alert = None if capture is None or dispatcher is None else dict(
+			incident, path=capture.path if capture.saved else None, alerts=list(incident['alerts'].values()))
 
 	if journal_position is not None:
 		journal_position.before_save = sync_open_capture
+		if journal_position.saved_alert is not None and dispatcher is not None:
+			dispatcher.submit(journal_position.saved_alert)
 
 	def end_capture(now):
 		nonlocal capture, capture_until, capture_ends_by, captured_line_counter, written
@@ -2713,6 +2719,8 @@ def capture_messages(command_to_run, patterns, capture_time=300, output_folder=D
 		capture_until = None
 		capture_ends_by = None
 		captured_line_counter = 0
+		if journal_position is not None and dispatcher is not None:
+			journal_position.changed = True  # the alert is handed over: the next save leaves it out
 
 	def read_deadline():
 		# When the read stops waiting for the log: the capture's end, its next sync, the position's next save.
@@ -4113,6 +4121,9 @@ class JournalPosition(object):
 	The file also holds the executable of the run that saved it (exe, the path's bytes as UTF-8 with surrogateescape;
 	null where it was not known), so the next start tells that run's lines as its own after the interpreter's path
 	changed (_OwnEntries, R3). A file without it (1.77 and earlier) gives none, and 1.77 reads past it.
+
+	While a capture is open it holds its alert too (what the notifier is handed: the pattern, the lines, the capture's path), which
+	the next start hands over when this run ended without doing so. At worst it is told twice.
 	"""
 
 	def __init__(self, path, resume_max=DEFAULT_RESUME_MAX, context_time=0, tail_lines='20', now=None):
@@ -4139,6 +4150,10 @@ class JournalPosition(object):
 		# to this process's)
 		self.saved_exe = None
 		self.exe = None
+		# The alert of the capture that was open when the file was saved, which this start hands over, and the one of the capture
+		# open now, which capture_messages sets before each save; None without one.
+		self.saved_alert = None
+		self.alert = None
 		try:
 			with open(path, 'r', encoding='utf-8') as f:
 				record = json.load(f)
@@ -4149,6 +4164,9 @@ class JournalPosition(object):
 					self.saved_exe = exe.encode('utf-8', 'surrogateescape')
 				except UnicodeEncodeError:
 					pass
+			alert = record.get('alert') if isinstance(record, dict) else None
+			if isinstance(alert, dict) and isinstance(alert.get('alerts'), list):
+				self.saved_alert = dict(alert, alerts=dict(enumerate(alert['alerts'])))
 			saved_time = int(record['time'])
 			shown = datetime.datetime.fromtimestamp(saved_time).isoformat()
 		except FileNotFoundError:
@@ -4210,6 +4228,8 @@ class JournalPosition(object):
 		import tempfile
 		record = {'cursor': self.last_cursor, 'time': self.stamp_time,
 				  'exe': None if self.exe is None else self.exe.decode('utf-8', 'surrogateescape')}
+		if self.alert is not None:
+			record['alert'] = self.alert
 		folder = os.path.dirname(self.path) or '.'
 		unfinished = None
 		try:

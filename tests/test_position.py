@@ -7,6 +7,7 @@ import signal
 import subprocess
 import sys
 import time
+import types
 import zlib
 
 import pytest
@@ -1111,6 +1112,57 @@ def test_a_match_that_opens_a_capture_saves_the_position_at_once(tmp_path, monke
     run(tmp_path, monkeypatch, [entry(0, 'quiet'), entry(0, 'HIT one'), entry(0, 'HIT two'), entry(0, 'after')], position)
     # the first line, the match that opened the capture (not the one that extended it), and the last line at exit
     assert saves == [cursor(0, 'quiet'), cursor(0, 'HIT one'), cursor(0, 'after')]
+
+
+def recorded_alerts(monkeypatch):
+    """What the capture loop hands to the notifier."""
+    handed = []
+    monkeypatch.setattr(fw, '_start_dispatcher', lambda settings: types.SimpleNamespace(submit=handed.append, close=lambda: None))
+    return handed
+
+
+def test_the_alert_of_a_capture_that_was_open_at_a_kill_is_told_by_the_next_start(tmp_path, monkeypatch):
+    path = tmp_path / 'journal.position'
+    handed, files = recorded_alerts(monkeypatch), []
+    real_save = fw.JournalPosition.save
+
+    def save(self, now=None):
+        real_save(self, now)
+        files.append(path.read_text())
+
+    monkeypatch.setattr(fw.JournalPosition, 'save', save)
+    always = {'fnmatch': {'*Killed*'}, 'regex': {re.compile('HIT.*7')}}
+    run(tmp_path, monkeypatch, [entry(0, 'HIT Killed caf\u00e9 7')], fw.JournalPosition(str(path), now=T), always_notify_patterns=always)
+    (told,) = handed
+    # saved as the capture opened, which is what a kill leaves; the save after its end holds the alert no longer
+    assert 'alert' in json.loads(files[0]) and 'alert' not in json.loads(files[-1])
+    for left, tells in ((files[0], 1), (files[-1], 0)):
+        del handed[:]
+        path.write_text(left)
+        again = fw.JournalPosition(str(path), context_time=60, now=T + 10)
+        resume(tmp_path, monkeypatch, again, cursor=([entry(0, 'HIT Killed caf\u00e9 7'), entry(1, 'on')], 0),
+               reverse=([entry(0, 'HIT Killed caf\u00e9 7')], 0), follow=([], 0))
+        assert len(handed) == tells
+        if tells:
+            assert fw._generated_push(handed[0]) == fw._generated_push(told) and handed[0]['path'] == told['path']
+            assert fw._excerpt_marks(handed[0]) == list(fw._excerpt_marks(told)) and handed[0]['alerts']
+        assert 'alert' not in json.loads(path.read_text())
+
+
+@pytest.mark.parametrize('alert', [7, 'x', [], {}, {'alerts': 'x'}])
+def test_an_alert_in_the_position_file_that_is_none_is_passed_over(tmp_path, monkeypatch, alert):
+    path = tmp_path / 'journal.position'
+    path.write_text(json.dumps({'cursor': cursor(0, 'saved'), 'time': T, 'alert': alert}))
+    position = fw.JournalPosition(str(path), now=T + 10)
+    assert position.saved_alert is None and position.cursor == cursor(0, 'saved')
+
+
+def test_without_a_notifier_the_position_file_holds_no_alert(tmp_path, monkeypatch):
+    files = []
+    real_save = fw.JournalPosition.save
+    monkeypatch.setattr(fw.JournalPosition, 'save', lambda self, now=None: (real_save(self, now), files.append(saved(tmp_path))))
+    run(tmp_path, monkeypatch, [entry(0, 'HIT')], fw.JournalPosition(str(tmp_path / 'journal.position'), now=T))
+    assert files and not any('alert' in record for record in files)
 
 
 def test_the_position_of_a_line_that_matches_nothing_is_saved_while_the_journal_is_quiet(tmp_path, monkeypatch):
