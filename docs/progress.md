@@ -10,8 +10,8 @@ Open work lives here and nowhere else (RULES, "Long work: the progress file"). E
 ### Full gates before a cas-toolbox roll-up pins them
 - **1.82's full gate.** State: passed 2026-12-22 at first runs, no RERUN or FAILED line; its record is in docs/progress/firewatcher-gates.md. The row closes when a cas-toolbox roll-up pins 1.82. From: cas/CLAUDE.md's Monday roll-up rule.
 
-### After 1.82
-- **What a new reading of docs/limitations.md and a review of the whole tool bring:** entries that are no longer true or end with a small change. State: both begun 2026-12-24; what is built goes into 1.83, with a row of its own. From: chief's order of 2026-12-24.
+### firewatcher 1.83 (after 1.82)
+- **What a new reading of docs/limitations.md and a review of the whole tool bring:** entries that are no longer true or end with a small change. State: being built (feat/183, 2026-12-24): the entries are read (three on the startup line become one), the review of the whole tool is nearly done. From: chief's order of 2026-12-24.
 
 ### Standing rows
 - **Deferred work** is in `docs/limitations.md` (entries of kind "deferred"); each names when it is revisited. From 1.81 the file holds known limitations only and no deferral.
