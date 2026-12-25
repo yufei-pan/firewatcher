@@ -170,6 +170,9 @@ NTFY_BODY_MAX = 4096
 # The characters of a matched line that are printed when a capture opens; the capture holds it whole. At 4 bytes each they fit in
 # one journal entry on every systemd (LineMax=: 48 KiB; 2,048 bytes on 219), so journald never makes a second one of the rest.
 LINE_SHOWN_MAX = 500
+# The most first lines (one for each pattern and writer) that an alert names beside its own: the body of a push then still has
+# more than 100 bytes for each.
+FIRST_LINES_MAX = 32
 EXCERPT_HEAD_BYTES = 2048
 # The excerpt sent with an event, measured JSON-encoded, so the whole event stays under housekeepd's 64 KiB body limit.
 EVENT_EXCERPT_JSON_MAX = 16384
@@ -1731,7 +1734,8 @@ def _journal(priority, message, status=None):
 
 def _generated_push(incident):
 	"""(title, lines) of a push firewatcher words itself: '{hostname}: {pattern}' of the first always_notify pattern the
-	capture holds and the first line of each, then the line that opened it, else both of the match that opened it."""
+	capture holds and the first line of each, then the line that opened it, else both of the match that opened it; then the
+	first line of every other pattern that matched in the capture, for each user that wrote one."""
 	shown = list(incident.get('alerts', {}).values()) or [(incident.get('pattern', ''), incident.get('matched_line') or '')]
 	title = _flatten('%s: %s' % (incident.get('hostname', ''), shown[0][0]))
 	if len(title) > PROGRAMMATIC_TITLE_MAX:
@@ -1739,6 +1743,7 @@ def _generated_push(incident):
 	lines = dict.fromkeys(line for _label, line in shown)  # a line that two patterns match is written once
 	if incident.get('matched_line'):
 		lines[incident['matched_line']] = None  # it may be the kill, under no always_notify pattern: last, unless already there
+	lines.update(dict.fromkeys(incident.get('first_lines', {}).values()))
 	share = NTFY_BODY_MAX // len(lines)  # in bytes, so that a long line does not push the others out of the body
 	return title, '\n'.join(_as_utf8(_flatten(line)).encode('utf-8')[:share].decode('utf-8', 'ignore') for line in lines)
 
@@ -1992,7 +1997,9 @@ def call_llm(settings, incident):
 		'Untrusted log data follows, between the lines BEGIN %s and END %s.\n\n'
 		'BEGIN %s\nMatched pattern: %s\nMatched line: %s\nCapture path: %s\n\nExcerpt:\n%s\nEND %s\n'
 		% (incident.get('hostname', ''), 'Operator notes about this host: %s\n' % notes if notes else '', marker, marker,
-		   marker, incident.get('pattern', ''), incident.get('matched_line', ''), incident.get('path', ''), excerpt, marker)
+		   marker, incident.get('pattern', ''),
+		   # the lines a push names: the excerpt of a long capture shows what is around the first of them only
+		   _generated_push(incident)[1].replace('\n', '\nMatched line: '), incident.get('path', ''), excerpt, marker)
 	)
 	# A JSON parser may refuse escaped bytes from a path as lone surrogates.
 	user = _as_utf8(user)
@@ -2698,7 +2705,8 @@ def capture_messages(command_to_run, patterns, capture_time=300, output_folder=D
 		# The alert of the open capture goes with the position: until the capture ends it is in this process alone, and a restart
 		# does not match its line again. So a run that is killed, or a host that goes down with the incident, still tells it.
 		journal_position.alert = None if capture is None or dispatcher is None else dict(
-			incident, path=capture.path if capture.saved else None, alerts=list(incident['alerts'].values()))
+			incident, path=capture.path if capture.saved else None, alerts=list(incident['alerts'].values()),
+			first_lines=list(incident['first_lines'].values()))
 
 	if journal_position is not None:
 		journal_position.before_save = sync_open_capture
@@ -2847,6 +2855,9 @@ def capture_messages(command_to_run, patterns, capture_time=300, output_folder=D
 								'matched_line': shown,
 								'hostname': _hostname(),
 								'alerts': {},  # always_notify pattern: (label, line), its first match in this capture
+								# (watch pattern, the user id journald recorded for the writer, None in text): its first line. By the
+								# user, as anybody can log a line that a pattern matches before the one that matters is logged.
+								'first_lines': {},
 							}
 							# Dump the buffer to file at output_folder/{Year-Month}/{pattern}_{Year-Month-DayTHour_Minute_Second}.log
 							capture = _open_capture(output_folder, fallback_folder, read_time, matched_pattern,
@@ -2913,6 +2924,10 @@ def capture_messages(command_to_run, patterns, capture_time=300, output_folder=D
 							if capture.writing:
 								_add_to_ranges(written['ranges'], processed_line_counter)
 								written['last_time'] = read_time
+						writer = None if journal_position is None else stream.uid
+						for pattern, _label in matcher.matches(line):
+							if len(incident['first_lines']) < FIRST_LINES_MAX:
+								incident['first_lines'].setdefault((pattern, writer), shown)
 						if always_matcher is not None:
 							for pattern, label in always_matcher.matches(line):
 								incident['alerts'].setdefault(pattern, (label, shown))
@@ -3765,7 +3780,7 @@ class _ExportReader(object):
 	over. skip_cursor: the first entry is dropped when it is the entry at that cursor (already read before a restart)."""
 
 	FIELDS = frozenset((b'__CURSOR', b'__REALTIME_TIMESTAMP', b'__MONOTONIC_TIMESTAMP', b'_SOURCE_REALTIME_TIMESTAMP', b'MESSAGE',
-						b'SYSLOG_IDENTIFIER', b'_COMM', b'_PID', b'SYSLOG_PID', b'_HOSTNAME', b'_BOOT_ID', b'_EXE'))
+						b'SYSLOG_IDENTIFIER', b'_COMM', b'_PID', b'SYSLOG_PID', b'_HOSTNAME', b'_BOOT_ID', b'_EXE', b'_UID'))
 
 	def __init__(self, stream, skip_cursor=None, own=None):
 		self.stream = stream
@@ -3774,6 +3789,7 @@ class _ExportReader(object):
 		self.cursor = None
 		self.stored = None
 		self.own = False
+		self.uid = None  # the user id journald recorded for the writer of that entry
 		self.lines = deque()
 		self.fields = {}
 		self.shown = (None, '')
@@ -3815,6 +3831,7 @@ class _ExportReader(object):
 				cursor = cursor.decode('ascii', 'replace')
 				if skip is not None and cursor == skip:
 					continue
+				self.uid = fields.get(b'_UID')
 				return cursor, int(stored) // 1000000, self.format(fields), self.judge is not None and self.judge(fields)
 			name, equals, value = line[:-1].partition(b'=')
 			if equals:
@@ -4014,6 +4031,7 @@ class _JournalSource(object):
 	cursor = property(lambda self: self.reader.cursor)
 	stored = property(lambda self: self.reader.stored)
 	own = property(lambda self: self.reader.own)
+	uid = property(lambda self: self.reader.uid)
 
 	def __enter__(self):
 		return self
@@ -4165,8 +4183,8 @@ class JournalPosition(object):
 				except UnicodeEncodeError:
 					pass
 			alert = record.get('alert') if isinstance(record, dict) else None
-			if isinstance(alert, dict) and isinstance(alert.get('alerts'), list):
-				self.saved_alert = dict(alert, alerts=dict(enumerate(alert['alerts'])))
+			if isinstance(alert, dict) and all(isinstance(alert.get(key), list) for key in ('alerts', 'first_lines')):
+				self.saved_alert = dict(alert, alerts=dict(enumerate(alert['alerts'])), first_lines=dict(enumerate(alert['first_lines'])))
 			saved_time = int(record['time'])
 			shown = datetime.datetime.fromtimestamp(saved_time).isoformat()
 		except FileNotFoundError:

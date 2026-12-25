@@ -380,6 +380,23 @@ def test_each_part_of_a_flood_the_line_cap_cuts_is_pushed_for_the_kill_it_holds(
         ('box: *Killed process*', kill + ' / ' + TRACE.strip()) for kill in kills]
 
 
+def test_an_alert_names_the_first_line_of_each_pattern_after_its_own(tmp_path, server, monkeypatch, records):
+    (job,) = captured(tmp_path, monkeypatch, TRACE + TRACE + DISK + '\nplain\n' + KILL + '\n' + DISK + '\n', None)
+    ntfy = server()
+    settings = settings_from(tmp_path, conf(ntfy_url=ntfy.url('/topic')))
+    dispatcher(settings)._process(job)
+    assert ntfy.requests[0]['headers']['Title'] == 'box: *Call Trace*'
+    assert ntfy.requests[0]['body'].decode('utf-8').startswith(' / '.join([TRACE.strip(), DISK, KILL]) + '\n')
+    # the model gets them too, as the excerpt of a long capture shows only what is around the first
+    sent = []
+    settings.llm_base_url, settings.llm_model = 'http://llm.invalid/v1', 'm'
+    monkeypatch.setattr(fw, '_urlopen_bytes', lambda url, data, headers, timeout: sent.append(data) or b'{}')
+    with pytest.raises(ValueError):
+        fw.call_llm(settings, job)
+    prompt = json.loads(sent[0].decode('utf-8'))['messages'][1]['content']
+    assert '\nMatched line: %s\nMatched line: %s\nMatched line: %s\nCapture path: ' % (TRACE.strip(), DISK, KILL) in prompt
+
+
 def test_a_color_code_in_the_text_a_regex_matched_does_not_reach_the_title_header(tmp_path, server, monkeypatch, records):
     # Go's HTTP server, which ntfy is built on, answers 400 to a control byte in a header: that push would reach nobody
     line = 'app: \x1b[31mOut of memory: worker 0 killed\x1b[0m'

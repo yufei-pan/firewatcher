@@ -1149,7 +1149,7 @@ def test_the_alert_of_a_capture_that_was_open_at_a_kill_is_told_by_the_next_star
         assert 'alert' not in json.loads(path.read_text())
 
 
-@pytest.mark.parametrize('alert', [7, 'x', [], {}, {'alerts': 'x'}])
+@pytest.mark.parametrize('alert', [7, 'x', [], {}, {'alerts': 'x', 'first_lines': []}, {'alerts': []}])
 def test_an_alert_in_the_position_file_that_is_none_is_passed_over(tmp_path, monkeypatch, alert):
     path = tmp_path / 'journal.position'
     path.write_text(json.dumps({'cursor': cursor(0, 'saved'), 'time': T, 'alert': alert}))
@@ -1163,6 +1163,22 @@ def test_without_a_notifier_the_position_file_holds_no_alert(tmp_path, monkeypat
     monkeypatch.setattr(fw.JournalPosition, 'save', lambda self, now=None: (real_save(self, now), files.append(saved(tmp_path))))
     run(tmp_path, monkeypatch, [entry(0, 'HIT')], fw.JournalPosition(str(tmp_path / 'journal.position'), now=T))
     assert files and not any('alert' in record for record in files)
+
+
+def test_an_alert_names_the_first_line_of_each_user_that_a_pattern_matched(tmp_path, monkeypatch):
+    def by(uid, offset, text):
+        return entry(offset, text)[:-1] + (b'' if uid is None else b'_UID=%d\n' % uid) + b'\n'
+
+    handed = recorded_alerts(monkeypatch)
+    run(tmp_path, monkeypatch, [by(1000, 0, 'HIT of a user'), by(1000, 1, 'HIT again'), by(None, 2, 'HIT of the kernel'),
+                                by(0, 3, 'HIT of root'), by(None, 4, 'HIT of the kernel again')]
+        + [by(uid, 5, 'HIT of one of many') for uid in range(2000, 2100)], fw.JournalPosition(str(tmp_path / 'journal.position'), now=T))
+    (job,) = handed
+    lines = fw._generated_push(job)[1].split('\n')
+    # a line that anybody can log does not stand in for the kernel's under the same pattern
+    assert lines == [jline(offset, text).strip() for offset, text in (
+        (0, 'HIT of a user'), (2, 'HIT of the kernel'), (3, 'HIT of root'), (5, 'HIT of one of many'))]
+    assert len(job['first_lines']) == fw.FIRST_LINES_MAX
 
 
 def test_the_position_of_a_line_that_matches_nothing_is_saved_while_the_journal_is_quiet(tmp_path, monkeypatch):
