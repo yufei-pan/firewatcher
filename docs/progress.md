@@ -17,6 +17,7 @@ Open work lives here and nowhere else (RULES, "Long work: the progress file"). E
 
 ### Standing rows
 - **Deferred work** is in `docs/limitations.md` (entries of kind "deferred"); each names when it is revisited. Today two, both for 1.85 (its section above).
+- **A promise to keep: the `path` of an event is the same in every event of one capture.** A program that takes the events files them by it (told on 2026-12-25). Any change of the events keeps it so; a test and a sentence in README come with 1.85.
 
 ## Standing decisions
 The user's rulings on how the cas repos are worked, one line each; a line changes only on the user's word. The cas monorepo's CLAUDE.md holds the same list, with how to reach the test machines.
