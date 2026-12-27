@@ -296,6 +296,49 @@ def test_an_outage_keeps_a_bounded_list_and_counts_the_rest(tmp_path, monkeypatc
     assert told(server.pushes) == 400 and server.tries > 5
 
 
+FILTER = '[watch]\nfilter_only = true\n'
+
+
+@pytest.mark.parametrize('config, call', [(FILTER + LLM + 'timeout = 1\n' + NOTIFY, 'call_llm'), (FILTER + '[llm]\ntimeout = 1\n' + NOTIFY + EVENTS, 'post_event')],
+                         ids=['the model', 'the events service'])
+def test_the_end_of_an_input_waits_until_every_capture_was_judged(tmp_path, monkeypatch, server, config, call):
+    # up to 1.84 they shared the one timeout that a stop has, and the later ones were neither analyzed nor told
+    judged = []
+
+    def slow(*args):
+        time.sleep(0.9)
+        judged.append(args[1]['pattern'] if call == 'call_llm' else args[2]['pattern'])
+        return {'title': 'Model title', 'summary': 's', 'notify': False}
+
+    monkeypatch.setattr(fw, 'CLOSE_SPARE', 0.1)
+    monkeypatch.setattr(fw, '_append_note', lambda path, text: None)
+    monkeypatch.setattr(fw, call, slow)
+    names = ['P%d' % n for n in range(5 if call == 'post_event' else 4)]
+    tell(settings(tmp_path, config.replace('timeout = 2', 'timeout = 1')), *[finished(pattern=name) for name in names])
+    assert judged == names and not server.pushes and not any('stopping' in line for line in server.records)
+
+
+@pytest.mark.parametrize('config, stop', [(FILTER, True), ('', False)], ids=['a stop', 'a journalctl that died'])
+def test_nothing_else_waits_as_the_end_of_an_input_does(tmp_path, monkeypatch, server, config, stop):
+    # after either the service is started again, and has to read on
+    gate, asked = threading.Event(), []
+    monkeypatch.setattr(fw, 'CLOSE_SPARE', 0.3)
+    monkeypatch.setattr(fw, '_append_note', lambda path, text: None)
+    monkeypatch.setattr(fw, 'call_llm', lambda settings, incident: asked.append(incident['pattern']) or gate.wait(20) and {'title': 't', 'summary': 's', 'notify': False})
+    worker = fw.IncidentDispatcher(settings(tmp_path, config + LLM + 'timeout = 1\n' + NOTIFY.replace('timeout = 2', 'timeout = 1')))
+    for name in ('P0', 'P1'):
+        worker.submit(finished(pattern=name))
+    threading.Timer(0.5, setattr, (fw, '_stop_requested', stop)).start()  # (the fixture of conftest.py puts it back)
+    started = time.monotonic()
+    worker.close()
+    took = time.monotonic() - started
+    gate.set()
+    for thread in worker.threads:
+        thread.join(5)
+    assert 0.5 <= took < 5 and asked == ['P0']
+    assert any('stopping with 2 alerts not sent' in line for line in server.records)
+
+
 def test_a_stop_ends_in_the_time_the_unit_gives_it(tmp_path, monkeypatch, server):
     # the model, the events service and ntfy each take their whole time and fail
     def slow(seconds):

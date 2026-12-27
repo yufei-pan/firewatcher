@@ -2294,9 +2294,13 @@ class IncidentDispatcher(object):
 			return {'owed': alerts, 'unlisted': self.unlisted} if alerts else {}
 
 	def close(self):
-		"""A stop, or the end of the input: the model ends the capture it has, those behind it go without it at a stop, and one last push,
-		limit or not, tells what is owed. What is not told then is counted and named in the journal, and stays in the position file, where
-		there is one."""
+		"""A run over what is there (filter_only) waits until every capture was judged, each within the timeouts of its own requests. A stop,
+		which may come meanwhile, does not, nor does a journalctl that died, after which the service has to read on: the model ends the
+		capture it has, if it does so in time, and at a stop those behind it go without it. One last push, limit or not, then tells what is
+		owed. What is not told then is counted and named in the journal, and stays in the position file, where there is one."""
+		with self.wake:
+			while self.captures and self.settings.filter_only and not _stop_requested:
+				self.wake.wait(STOP_LOOK)  # the handler of a stop only sets the flag
 		tell = self.settings.ntfy_timeout * (2 if self.settings.events_url else 1)  # a failed POST, then the ntfy push
 		until = time.monotonic() + max(self.settings.llm_timeout, tell) + CLOSE_SPARE
 		with self.wake:
