@@ -452,6 +452,25 @@ def test_what_a_server_refuses_without_its_text_too_stays_owed(tmp_path, monkeyp
     assert any('not told before the end: box: P, /tmp/cap.log' in line for line in server.records)
 
 
+def test_an_event_names_the_captures_of_all_that_it_tells(tmp_path, server):
+    # a program that files events by their capture; up to 1.84 it learned of the first one's only
+    given = settings(tmp_path, ALONE)
+    waiting = [kill_alert(kill(n), 'P', incident=finished(path)) for n, path in enumerate(['/c/a.log', '/c/b.log', None, '/c/a.log', '/c/caf\u00e9.log'])]
+    for alerts in (waiting, waiting[1:2], waiting[2:3], []):
+        tell(given, *([] if alerts else [finished('/c/end.log')]), alerts=alerts)
+    assert [(event['path'], event['paths']) for _at, event in server.events] == [
+        ('/c/a.log', ['/c/a.log', '/c/b.log', '/c/caf\u00e9.log']), ('/c/b.log', ['/c/b.log']), (None, []), ('/c/end.log', ['/c/end.log'])]
+    assert [alert for alert in waiting if 'paths' in alert] == []  # nor does the position file get them twice
+    # as many as wait by name, with lines and paths as long as they come, stay far below 64 KiB
+    del server.events[:]
+    path = tmp_path / 'cap.log'
+    path.write_text('\u6f22' * 30000)
+    long_ones = [kill_alert('\u6f22' * 4000, 'P%d' % n, incident=finished('/mnt/%s/%d.log' % ('d' * 200, n) if n else path)) for n in range(fw.ALERTS_LISTED)]
+    tell(given, alerts=long_ones)
+    ((_at, event),) = server.events
+    assert len(event['paths']) == fw.ALERTS_LISTED and event['excerpt'] and len(json.dumps(event)) < 48 * 1024
+
+
 def filtered(tmp_path, monkeypatch, blocks, answer='HTTP 413 from http://127.0.0.1:1'):
     """(a capture with a line that a filter blocks beside its kill, the events that were tried): the service answers so to each event that
     holds what blocks says."""
@@ -485,8 +504,8 @@ def test_an_event_that_is_refused_goes_once_more_without_its_excerpt(tmp_path, m
 def test_an_event_that_is_refused_for_its_lines_too_goes_without_any_text_after_that(tmp_path, monkeypatch, server):
     path, tries = filtered(tmp_path, monkeypatch, 'Killed')
     worker = tell(settings(tmp_path, ALONE), alerts=[kill_alert(kill(1), incident=finished(path))])
-    assert [(bool(event['excerpt']), kill(1) in event['body'], event['path']) for event in tries] == [
-        (True, True, str(path)), (False, True, str(path)), (False, False, None)]
+    assert [(bool(event['excerpt']), kill(1) in event['body'], event['path'], event['paths']) for event in tries] == [
+        (True, True, str(path), [str(path)]), (False, True, str(path), [str(path)]), (False, False, None, [])]
     assert not worker.owed
 
 

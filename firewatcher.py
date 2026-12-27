@@ -2429,6 +2429,7 @@ class IncidentDispatcher(object):
 		others = ' and %d more' % more if more else ''
 		title = first['title'][:NTFY_TITLE_MAX - len(others)] + others
 		body = '\n'.join(_shared(lines, most))
+		first = dict(first, paths=list(dict.fromkeys(alert['path'] for alert in alerts)))  # an event names the captures of all of them
 
 		def refused(send):
 			"""Why send did not get it through, None where it did. A refusal may be for what one line holds, by a filter in front of the server.
@@ -2437,7 +2438,7 @@ class IncidentDispatcher(object):
 			failure = send(first, title, body)
 			if failure and _is_refusal(failure):
 				_journal(syslog.LOG_ERR, 'refused: %s; once more without the text: %s' % (failure, title), status='an alert was refused')
-				failure = send(dict(first, pattern='', path=''), '%s: %d alert(s)' % (first['hostname'], len(alerts) + unlisted),
+				failure = send(dict(first, pattern='', path='', paths=[]), '%s: %d alert(s)' % (first['hostname'], len(alerts) + unlisted),
 							   'The server refused their text (%s); the journal and the captures hold it.' % failure[:len('HTTP 4xx')])
 			return failure
 
@@ -2486,6 +2487,7 @@ class IncidentDispatcher(object):
 				'always_notify': alert['always'],
 				'excerpt': excerpt,
 				'path': _as_utf8(alert['path']) if alert['path'] else None,
+				'paths': [_as_utf8(path) for path in alert.get('paths', [alert['path']]) if path],
 				'time': datetime.datetime.now().astimezone().isoformat(),
 			}
 			server = self.settings.events_url, self.settings.events_token

@@ -258,3 +258,9 @@ entries go last, in the same commit as the change:
 - Why we had to change: 1.84 dropped the excerpt and the lines together, so a filter that blocks one line around a kill, or a service that takes no more than so many bytes, cost the kill its text too; and a finished capture that was refused was not posted at all.
 - Original design was wrong because: it took the event for one piece of text, though its parts are of unequal worth: the lines are what the event is for, the excerpt is context, most of the bytes, and holds whatever anybody logged around the match.
 - Lesson: when a message that carries its context is refused, drop the context before the message, one part at a time in the order of least need, and say in the log which part went.
+
+## 2026-12-27 firewatcher 1.85: an event names the captures of all that it tells
+- Changed: every event has a new field, `paths`: the capture files of all the alerts that it names, each once, the one in `path` first; `[]` where none was saved. No other field changed.
+- Why we had to change: from 1.84 one event tells all the lines that wait (under the limit, or after a failure), with the `path`, `pattern` and `excerpt` of the first. A program that files events by their capture had no way to tell that the others were in it.
+- Original design was wrong because: when one message came to stand for several things, only its text was made to hold them all; the fields for programs were left as they were made for one.
+- Lesson: when messages are merged, go through every field and ask whose it now is. Where a field can name only one of several, keep it for the first, and add a list of them all beside it, on every message, so that a reader needs only the list.
