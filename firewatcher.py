@@ -3985,26 +3985,24 @@ def install_service(args, systemd_available=None, unit_dir=None, systemctl=None,
 	# started with: the topic of a 1.73 unit stays in its process list until it restarts
 	status = step('restart', '--', unit_name)
 	# a restart is a stop and a start: the service this run found running is stopped now, and a start may still work
-	start = (step('start', '--', unit_name) if status else 0) or ended()
-	if start:
-		what = f"systemctl restart failed (exit {status})" if status else f"{unit_name} ended right after its restart ({why})"
+	start = step('start', '--', unit_name) if status else 0
+	if start or ended():
+		what = f"{unit_name} ended right after its {'start' if status else 'restart'} ({why})"
+		if status:
+			what = f"systemctl restart failed (exit {status}), and " + (f"so did systemctl start (exit {start})" if start else what)
 		files, back, loaded = put_back()
 		if loaded:
 			# the unit it ran with before this run
-			again = step('start', '--', unit_name) or ended()
-			if not again:
-				print(what + (f", and so did systemctl start (exit {start})" if status else '') + f": {files}, and "
-					  f"{unit_name} is started again with it. When what stopped it is fixed, run the same command again",
+			if not (step('start', '--', unit_name) or ended()):
+				print(f"{what}: {files}, and {unit_name} is started again with it. When what stopped it is fixed, run the same command again",
 					  file=sys.stderr)
 				return status or 1
-			start = f"{start}, then {again} with the old unit"
+			what += ', and it does not run with the old unit either'
 		# reset-failed first: systemd refuses a start for a few seconds after too many (its start limit); a daemon-reload
 		# before it where the old unit is back but not loaded, as systemd starts the unit it has loaded
 		reload = 'systemctl daemon-reload, then ' if back and not loaded else ''
 		rerun = '; when what stopped it is fixed, run the same command again' if back or not status else ''
-		print(what + (f", and {unit_name} is stopped (systemctl start exited {start})" if status else '') + f": "
-			  f"{files}; start it with: {reload}systemctl reset-failed -- {name}, then systemctl start -- {name}{rerun}",
-			  file=sys.stderr)
+		print(f"{what}: {files}; start it with: {reload}systemctl reset-failed -- {name}, then systemctl start -- {name}{rerun}", file=sys.stderr)
 		return status or 1
 	if status:
 		print(f"systemctl restart failed (exit {status}); started {unit_name} again with systemctl start, with the new "

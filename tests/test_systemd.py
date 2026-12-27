@@ -772,7 +772,7 @@ def test_a_restart_that_fails_and_a_start_that_fails_too_says_the_service_is_sto
     assert rc == 6 and systemctl.verbs() == ['daemon-reload', 'is-active', 'enable', 'restart', 'start']
     assert unit_path.read_text() != OLD_UNIT
     err = capsys.readouterr().err
-    assert err == ('systemctl restart failed (exit 6), and firewatcher.service is stopped (systemctl start exited 5): %s and '
+    assert err == ('systemctl restart failed (exit 6), and so did systemctl start (exit 5): %s and '
                    '%s are written (the old unit is not put back: its ExecStart is not the form 1.74 and later write); start '
                    'it with: systemctl reset-failed -- firewatcher.service, then systemctl start -- firewatcher.service\n'
                    % (fw.DEFAULT_CONFIG_PATH, unit_path))
@@ -938,19 +938,24 @@ def test_a_service_that_ends_right_after_its_first_start_is_no_successful_instal
 
 
 @pytest.mark.parametrize('stays, comes_back', [([3], True), ([3, 3], False)], ids=['the old one runs', 'nor does the old one'])
-def test_a_service_that_ends_right_after_its_restart_goes_back_to_the_unit_it_ran_with(tmp_path, capsys, stays, comes_back):
+@pytest.mark.parametrize('restart', [0, 6], ids=['after a restart', 'after the start that follows a failed restart'])
+def test_a_service_that_ends_right_after_it_was_started_goes_back_to_the_unit_it_ran_with(tmp_path, capsys, restart, stays, comes_back):
+    # after a failed restart, 1.84 said that systemctl start had failed too, with the exit status of the look: the start had worked, and
+    # what ends such a service is a setting or its Python, which the journal names
     unit, old, args = over_a_174_unit(tmp_path)
-    systemctl = Systemctl(str(unit), stays=stays)
-    assert fw.install_service(args, systemd_available=True, unit_dir=str(unit.parent), command=['/bin/sh'], systemctl=systemctl) == 1
-    assert systemctl.verbs() == ['daemon-reload', 'is-active', 'enable', 'restart', 'daemon-reload', 'start']
+    systemctl = Systemctl(str(unit), lambda cmd: restart if cmd[0] == 'restart' else 0, stays=stays)
+    assert fw.install_service(args, systemd_available=True, unit_dir=str(unit.parent), command=['/bin/sh'], systemctl=systemctl) == (restart or 1)
+    assert systemctl.verbs() == ['daemon-reload', 'is-active', 'enable', 'restart'] + ['start'] * bool(restart) + ['daemon-reload', 'start']
     assert unit.read_text() == systemctl.texts[-1] == old
     captured = capsys.readouterr()
     assert captured.err == (
-        'firewatcher.service ended right after its restart (journalctl -u firewatcher.service says why): %s is written, %s is put '
-        'back as it was %s%s\n' % (fw.DEFAULT_CONFIG_PATH, unit, PUT_BACK, ', and firewatcher.service is started again with it. When '
-                                   'what stopped it is fixed, run the same command again' if comes_back else
-                                   '; start it with: systemctl reset-failed -- firewatcher.service, then systemctl start -- '
-                                   'firewatcher.service; when what stopped it is fixed, run the same command again'))
+        '%s (journalctl -u firewatcher.service says why)%s: %s is written, %s is put back as it was %s%s\n' % (
+            'systemctl restart failed (exit 6), and firewatcher.service ended right after its start' if restart else
+            'firewatcher.service ended right after its restart', '' if comes_back else ', and it does not run with the old unit either',
+            fw.DEFAULT_CONFIG_PATH, unit, PUT_BACK, ', and firewatcher.service is started again with it. When what stopped it is fixed, run '
+            'the same command again' if comes_back else
+            '; start it with: systemctl reset-failed -- firewatcher.service, then systemctl start -- firewatcher.service; when what stopped it '
+            'is fixed, run the same command again'))
     assert 'Enabled and' not in captured.out
 
 
@@ -1072,9 +1077,9 @@ def test_a_put_back_that_is_refused_says_so_and_what_to_run(tmp_path, capsys, mo
                        if refused == 'rename' else ''))
     else:
         # where the old unit is back, the line also says what to run once what stopped it is fixed
-        expected = ('systemctl restart failed (exit 6), and %s is stopped (systemctl start exited 5%s): %s; start it with: '
+        expected = ('systemctl restart failed (exit 6), and so did systemctl start (exit 5)%s: %s; start it with: '
                     '%ssystemctl reset-failed -- %s, then systemctl start -- %s%s\n'
-                    % (name, ', then 4 with the old unit' if refused == 'start' else '', files,
+                    % (', and it does not run with the old unit either' if refused == 'start' else '', files,
                        'systemctl daemon-reload, then ' if refused == 'reload' else '', name, name,
                        '; when what stopped it is fixed, run the same command again' if refused != 'rename' else ''))
     assert capsys.readouterr().err == expected
