@@ -101,6 +101,20 @@ def test_load_patterns_skips_missing_file(tmp_path, capsys):
     assert 'Pattern file not found' in capsys.readouterr().out
 
 
+def test_a_link_in_a_pattern_folder_that_leads_nowhere_is_named(tmp_path, capsys):
+    # its patterns are not watched for; up to 1.84 without a word
+    folder = tmp_path / 'patterns.d'
+    (folder / 'more').mkdir(parents=True)
+    (folder / 'good.txt').write_text('panic\n')
+    (tmp_path / 'site.txt').write_text('oops\n')
+    (folder / 'site.txt').symlink_to(tmp_path / 'site.txt')
+    (folder / 'gone.txt').symlink_to(tmp_path / 'gone.txt')
+    (folder / 'loop.regex').symlink_to(folder / 'loop.regex')
+    (folder / '.gone.txt').symlink_to(tmp_path / 'gone.txt')
+    assert fw.load_patterns([str(folder)]) == {'fnmatch': {'*panic*', '*oops*'}}
+    assert capsys.readouterr().out == ''.join('Pattern file not found: %s (a link that leads nowhere)\n' % (folder / name) for name in ('gone.txt', 'loop.regex'))
+
+
 def test_load_patterns_says_a_trailing_slash_is_the_fault_for_a_file_that_is_there(tmp_path, capsys):
     # a slash names a folder: os.path.exists does not see a file behind one, and "not found" is wrong for a file that is there
     plain = tmp_path / 'p.txt'

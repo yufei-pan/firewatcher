@@ -296,6 +296,49 @@ def test_an_outage_keeps_a_bounded_list_and_counts_the_rest(tmp_path, monkeypatc
     assert told(server.pushes) == 400 and server.tries > 5
 
 
+FILTER = '[watch]\nfilter_only = true\n'
+
+
+@pytest.mark.parametrize('config, call', [(FILTER + LLM + 'timeout = 1\n' + NOTIFY, 'call_llm'), (FILTER + '[llm]\ntimeout = 1\n' + NOTIFY + EVENTS, 'post_event')],
+                         ids=['the model', 'the events service'])
+def test_the_end_of_an_input_waits_until_every_capture_was_judged(tmp_path, monkeypatch, server, config, call):
+    # up to 1.84 they shared the one timeout that a stop has, and the later ones were neither analyzed nor told
+    judged = []
+
+    def slow(*args):
+        time.sleep(0.9)
+        judged.append(args[1]['pattern'] if call == 'call_llm' else args[2]['pattern'])
+        return {'title': 'Model title', 'summary': 's', 'notify': False}
+
+    monkeypatch.setattr(fw, 'CLOSE_SPARE', 0.1)
+    monkeypatch.setattr(fw, '_append_note', lambda path, text: None)
+    monkeypatch.setattr(fw, call, slow)
+    names = ['P%d' % n for n in range(5 if call == 'post_event' else 4)]
+    tell(settings(tmp_path, config.replace('timeout = 2', 'timeout = 1')), *[finished(pattern=name) for name in names])
+    assert judged == names and not server.pushes and not any('stopping' in line for line in server.records)
+
+
+@pytest.mark.parametrize('config, stop', [(FILTER, True), ('', False)], ids=['a stop', 'a journalctl that died'])
+def test_nothing_else_waits_as_the_end_of_an_input_does(tmp_path, monkeypatch, server, config, stop):
+    # after either the service is started again, and has to read on
+    gate, asked = threading.Event(), []
+    monkeypatch.setattr(fw, 'CLOSE_SPARE', 0.3)
+    monkeypatch.setattr(fw, '_append_note', lambda path, text: None)
+    monkeypatch.setattr(fw, 'call_llm', lambda settings, incident: asked.append(incident['pattern']) or gate.wait(20) and {'title': 't', 'summary': 's', 'notify': False})
+    worker = fw.IncidentDispatcher(settings(tmp_path, config + LLM + 'timeout = 1\n' + NOTIFY.replace('timeout = 2', 'timeout = 1')))
+    for name in ('P0', 'P1'):
+        worker.submit(finished(pattern=name))
+    threading.Timer(0.5, setattr, (fw, '_stop_requested', stop)).start()  # (the fixture of conftest.py puts it back)
+    started = time.monotonic()
+    worker.close()
+    took = time.monotonic() - started
+    gate.set()
+    for thread in worker.threads:
+        thread.join(5)
+    assert 0.5 <= took < 5 and asked == ['P0']
+    assert [title for _at, title, _body in server.pushes] == ['box: P0 and 1 more']  # by their lines, without the model
+
+
 def test_a_stop_ends_in_the_time_the_unit_gives_it(tmp_path, monkeypatch, server):
     # the model, the events service and ntfy each take their whole time and fail
     def slow(seconds):
@@ -317,12 +360,73 @@ def test_a_stop_ends_in_the_time_the_unit_gives_it(tmp_path, monkeypatch, server
         started = time.monotonic()
         worker.close()
         assert time.monotonic() - started < waits + fw.CLOSE_SPARE
-    given = settings(tmp_path, LLM + 'timeout = 100\n' + NOTIFY.replace('timeout = 2', 'timeout = 20') + EVENTS)
-    assert '\nTimeoutStopSec=%d\n' % (100 + 40 + fw.CLOSE_SPARE + 10) in fw.render_unit_file(given, command=['/bin/sh'])
+    for given in (given, settings(tmp_path, LLM + 'timeout = 100\n' + NOTIFY.replace('timeout = 2', 'timeout = 20') + EVENTS)):
+        assert '\nTimeoutStopSec=95\n' in fw.render_unit_file(given, command=['/bin/sh'])
 
 
-@pytest.mark.parametrize('hangs, left', [('call_llm', ['P0', 'P1']), ('send_ntfy', ['P0'])], ids=['the model', 'ntfy'])
-def test_a_stop_goes_on_without_a_call_that_hangs_and_names_what_it_leaves(tmp_path, monkeypatch, server, hangs, left):
+@pytest.mark.parametrize('comes', ['before the end', 'while the end of a journalctl that died is waited for'])
+@pytest.mark.parametrize('events', [False, True], ids=['the model and ntfy', 'the events service'])
+def test_a_stop_waits_no_longer_for_a_timeout_that_was_raised_after_the_install(tmp_path, monkeypatch, server, events, comes):
+    # systemd ends a stop after the time that the unit was written with, last push or not; up to 1.84 a raised timeout outgrew that
+    class Quick(fw.Settings):
+        def __init__(self):
+            super().__init__()
+            self.llm_timeout = self.ntfy_timeout = 1
+
+    gate, waits = threading.Event(), []
+
+    def hang(seconds):
+        waits.append(seconds)
+        gate.wait(seconds)
+        raise RuntimeError('no answer')
+
+    given = settings(tmp_path, (NOTIFY + EVENTS if events else LLM + 'timeout = 20\n' + NOTIFY).replace('timeout = 2\n', 'timeout = 20\n'))
+    monkeypatch.setattr(fw, 'Settings', Quick)
+    monkeypatch.setattr(fw, 'CLOSE_SPARE', 0.5)
+    monkeypatch.setattr(fw, '_append_note', lambda path, text: None)
+    monkeypatch.setattr(fw, 'call_llm', lambda settings, incident: hang(settings.llm_timeout))
+    monkeypatch.setattr(fw, 'send_ntfy', lambda *args: hang(args[-1]))
+    monkeypatch.setattr(fw, 'post_event', lambda *args: hang(args[-1]))
+    worker = fw.IncidentDispatcher(given)
+    worker.full_at = time.monotonic() + 10000  # the limit holds the kill back until the stop
+    worker.submit(finished())
+    worker.owe([kill_alert()])
+    until(lambda: waits == [20])
+    if comes == 'before the end':
+        monkeypatch.setattr(fw, '_stop_requested', True)
+    else:
+        threading.Timer(0.3, setattr, (fw, '_stop_requested', True)).start()
+    started = time.monotonic()
+    worker.close()
+    took = time.monotonic() - started
+    gate.set()
+    for thread in worker.threads:
+        thread.join(5)
+    assert took < 8 and waits == ([20, 1, 1] if events else [20, 1])
+
+
+def test_a_stop_names_the_captures_that_the_events_service_did_not_get(tmp_path, monkeypatch, server):
+    # one whose lines were all told, as a kill's are, is not told again by the last push: up to 1.84 it was counted ("stopping with N alerts
+    # not sent"), not named
+    gate, calls = threading.Event(), []
+    monkeypatch.setattr(fw, 'CLOSE_SPARE', 0.3)
+    monkeypatch.setattr(fw, '_stop_requested', True)
+    monkeypatch.setattr(fw, 'post_event', lambda url, token, event, timeout: (calls.append(event['paths']), len(calls) > 1 or gate.wait(20)))
+    worker = fw.IncidentDispatcher(settings(tmp_path, '[llm]\ntimeout = 1\n' + ALONE + 'timeout = 1\n'))
+    for path, more in (('/c/a.log', {'untold': {}}), ('/c/b.log', {}), (None, {'untold': {}})):
+        worker.submit(finished(path, **more))
+    until(lambda: calls)
+    worker.close()
+    named = [line.split('firewatcher-self ')[1] for line in server.records if 'not sent' in line]
+    gate.set()
+    for thread in worker.threads:
+        thread.join(5)
+    assert named == ['event post failed: firewatcher ends; not sent: ' + of for of in ('/c/a.log', fw.NO_CAPTURE)]
+    assert calls == [['/c/a.log'], ['/c/b.log']]  # the last push has the lines that nothing told yet
+
+
+@pytest.mark.parametrize('hangs, waiting', [('call_llm', ['P0', 'P1']), ('send_ntfy', ['P0'])], ids=['the model', 'ntfy'])
+def test_a_stop_goes_on_without_a_call_that_hangs_and_tells_or_names_what_waits(tmp_path, monkeypatch, server, hangs, waiting):
     # past every timeout, as a read of a capture on a share that does not answer
     gate, calls = threading.Event(), []
     monkeypatch.setattr(fw, 'CLOSE_SPARE', 0.3)
@@ -331,7 +435,7 @@ def test_a_stop_goes_on_without_a_call_that_hangs_and_names_what_it_leaves(tmp_p
     monkeypatch.setattr(fw, hangs, lambda *args: calls.append(1) or gate.wait(20) and {'title': 't', 'summary': 's', 'notify': False})
     text = (LLM if hangs == 'call_llm' else '[llm]\n') + 'timeout = 1\n' + NOTIFY.replace('timeout = 2', 'timeout = 1')
     worker = fw.IncidentDispatcher(settings(tmp_path, text))
-    for pattern in left:
+    for pattern in waiting:
         worker.submit(finished(pattern=pattern))
     until(lambda: calls)
     started = time.monotonic()
@@ -342,7 +446,10 @@ def test_a_stop_goes_on_without_a_call_that_hangs_and_names_what_it_leaves(tmp_p
     for thread in worker.threads:
         thread.join(5)
     assert took < 5 and len(calls) == 1
-    assert named == ['stopping with %d alerts not sent' % len(left)] + ['not told before the end: box: %s, /tmp/cap.log' % pattern for pattern in left]
+    # what the model has or had not got to yet is told by its lines; up to 1.84 it was left for the next start, which knows of it
+    # only from a position file
+    assert named == ([] if hangs == 'call_llm' else ['stopping with 1 alerts not sent', 'not told before the end: box: P0, /tmp/cap.log'])
+    assert [title for _at, title, _body in server.pushes] == (['box: P0 and 1 more'] if hangs == 'call_llm' else [])
 
 
 def test_a_stop_tells_the_kill_that_the_limit_held_back_while_the_model_hangs(tmp_path, monkeypatch, server):
@@ -361,7 +468,7 @@ def test_a_stop_tells_the_kill_that_the_limit_held_back_while_the_model_hangs(tm
     gate.set()
     for thread in worker.threads:
         thread.join(5)
-    assert [title for _at, title, _body in server.pushes] == ['box: *Killed process*']
+    assert [title for _at, title, _body in server.pushes] == ['box: *Killed process* and 1 more']
 
 
 ALONE = '[notify]\n' + EVENTS  # no ntfy beside the events service
@@ -407,6 +514,70 @@ def test_what_a_server_refuses_without_its_text_too_stays_owed(tmp_path, monkeyp
     worker = tell(settings(tmp_path, config), alerts=[kill_alert(kill(1), 'P')])
     assert [alert['lines'] for alert in worker.owed] == [[kill(1)]] and tries and len(tries) % 2 == 0
     assert any('not told before the end: box: P, /tmp/cap.log' in line for line in server.records)
+
+
+def test_an_event_names_the_captures_of_all_that_it_tells(tmp_path, server):
+    # a program that files events by their capture; up to 1.84 it learned of the first one's only
+    given = settings(tmp_path, ALONE)
+    waiting = [kill_alert(kill(n), 'P', incident=finished(path)) for n, path in enumerate(['/c/a.log', '/c/b.log', None, '/c/a.log', '/c/caf\u00e9.log'])]
+    for alerts in (waiting, waiting[1:2], waiting[2:3], []):
+        tell(given, *([] if alerts else [finished('/c/end.log')]), alerts=alerts)
+    assert [(event['path'], event['paths']) for _at, event in server.events] == [
+        ('/c/a.log', ['/c/a.log', '/c/b.log', '/c/caf\u00e9.log']), ('/c/b.log', ['/c/b.log']), (None, []), ('/c/end.log', ['/c/end.log'])]
+    assert [alert for alert in waiting if 'paths' in alert] == []  # nor does the position file get them twice
+    # as many as wait by name, with lines and paths as long as they come, stay far below 64 KiB
+    del server.events[:]
+    path = tmp_path / 'cap.log'
+    path.write_text('\u6f22' * 30000, encoding='utf-8')
+    long_ones = [kill_alert('\u6f22' * 4000, 'P%d' % n, incident=finished('/mnt/%s/%d.log' % ('d' * 200, n) if n else path)) for n in range(fw.ALERTS_LISTED)]
+    tell(given, alerts=long_ones)
+    ((_at, event),) = server.events
+    assert len(event['paths']) == fw.ALERTS_LISTED and event['excerpt'] and len(json.dumps(event)) < 48 * 1024
+
+
+def filtered(tmp_path, monkeypatch, blocks, answer='HTTP 413 from http://127.0.0.1:1'):
+    """(a capture with a line that a filter blocks beside its kill, the events that were tried): the service answers so to each event that
+    holds what blocks says."""
+    path, tries = tmp_path / 'cap.log', []
+    path.write_text('header\n${jndi:x}\n%s\n' % kill(1))
+
+    def post(url, token, event, timeout):
+        tries.append(event)
+        if blocks in str(event):
+            raise RuntimeError(answer)
+
+    monkeypatch.setattr(fw, 'post_event', post)
+    return path, tries
+
+
+@pytest.mark.parametrize('config, always', [(ALONE, True), (NOTIFY + EVENTS, True), (ALONE, False)],
+                         ids=['the events service alone', 'beside ntfy', 'a finished capture'])
+def test_an_event_that_is_refused_goes_once_more_without_its_excerpt(tmp_path, monkeypatch, server, config, always):
+    # up to 1.84 an alert then went without a word of the log, or to ntfy, and a finished capture not at all
+    path, tries = filtered(tmp_path, monkeypatch, 'jndi')
+    capture, given = finished(path, line=kill(1)), settings(tmp_path, config)
+    worker = tell(given, alerts=[kill_alert(kill(1), incident=capture)]) if always else tell(given, capture)
+    first, again = tries
+    assert 'jndi' in first['excerpt'] and again == dict(first, excerpt='')
+    assert again['body'] == '%s\n%s' % (kill(1), path) and again['path'] == str(path) and again['push'] is always
+    assert not worker.owed and not server.pushes
+    assert [line for line in server.records if 'refused' in line] == [
+        'firewatcher-self event refused: HTTP 413 from http://127.0.0.1:1; once more without the excerpt: box: HIT']
+
+
+def test_an_event_that_is_refused_for_its_lines_too_goes_without_any_text_after_that(tmp_path, monkeypatch, server):
+    path, tries = filtered(tmp_path, monkeypatch, 'Killed')
+    worker = tell(settings(tmp_path, ALONE), alerts=[kill_alert(kill(1), incident=finished(path))])
+    assert [(bool(event['excerpt']), kill(1) in event['body'], event['path'], event['paths']) for event in tries] == [
+        (True, True, str(path), [str(path)]), (False, True, str(path), [str(path)]), (False, False, None, [])]
+    assert not worker.owed
+
+
+@pytest.mark.parametrize('answer', ['HTTP 429 from http://127.0.0.1:1', 'HTTP 503 from http://127.0.0.1:1', 'refused (http://127.0.0.1:1)'])
+def test_an_event_that_fails_for_another_reason_is_not_tried_again_at_once(tmp_path, monkeypatch, server, answer):
+    path, tries = filtered(tmp_path, monkeypatch, 'jndi', answer)
+    tell(settings(tmp_path, ALONE), finished(path, line=kill(1)))
+    assert len(tries) == 1 and any('; not sent: %s' % path in line for line in server.records)
 
 
 def test_a_capture_that_cannot_be_read_in_time_costs_its_event_the_excerpt_and_no_more(tmp_path, monkeypatch, server):

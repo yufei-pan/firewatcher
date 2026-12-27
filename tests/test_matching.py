@@ -126,6 +126,14 @@ def test_the_nvme_pattern_takes_time_in_proportion_to_the_line(tmp_path):
     assert time.process_time() - started < 1
 
 
+def test_the_kill_pattern_an_earlier_install_wrote_is_read_as_the_one_of_now(tmp_path):
+    path = tmp_path / 'sys_msg.txt'
+    path.write_text('Out of memory\nout of memory: Killed process\n')
+    assert fw.load_patterns([str(path)]) == {'fnmatch': {'*Out of memory*', '*Killed process*'}}
+    path.write_text('out of memory: Killed process 1\n')  # a text of its own is read as written
+    assert fw.load_patterns([str(path)]) == {'fnmatch': {'*out of memory: Killed process 1*'}}
+
+
 def example_messages():
     """The patterns of sys_msg.txt as they load."""
     return {'fnmatch': {'*%s*' % line for line in fw.EXAMPLE_PATTERNS['sys_msg.txt'].splitlines()}}
@@ -138,6 +146,8 @@ def test_example_sys_msg_fnmatch_hits():
     # the kernel's own wording: the old 'Out of Memory' and 'Hardware error' examples missed these
     assert fw.match_patterns('kernel: Out of memory: Killed process 4242 (java) total-vm:123kB', patterns)
     assert fw.match_patterns('kernel: Memory cgroup out of memory: Killed process 4242 (java)', patterns)
+    # the kernel of CentOS 7 (3.10) names what it killed in a line of its own
+    assert fw.match_patterns('kernel: Killed process 1584 (python3), UID 0, total-vm:534536kB, anon-rss:40788kB, file-rss:932kB', patterns)
     assert fw.match_patterns('kernel: mce: [Hardware Error]: Machine check events logged', patterns)
     assert fw.match_patterns('kernel: {1}[Hardware Error]: Hardware error from APEI Generic Hardware Error Source: 0', patterns)
     assert fw.match_patterns('Call Trace:', patterns)

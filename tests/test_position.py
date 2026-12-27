@@ -755,7 +755,7 @@ class Daemon(object):
         if stop_taken_by is None:
             # as on a journald host, whatever runs on the machine running the tests
             argv = ['-c', 'import sys; sys.path.insert(0, sys.argv[1]); import firewatcher as fw; '
-                    'fw._journald_present, fw._uptime = (lambda: True), (lambda: 864000.0); sys.exit(fw.main(sys.argv[2:]))', str(ROOT)] + argv
+                    'fw._journal_kept, fw._uptime = (lambda: True), (lambda: 864000.0); sys.exit(fw.main(sys.argv[2:]))', str(ROOT)] + argv
         else:
             argv = ['-c', LAUNCH, str(ROOT), stop_taken_by, str(int(signal.SIGTERM))] + argv
         proc = subprocess.Popen(
@@ -830,7 +830,7 @@ def test_a_restarted_daemon_matches_only_what_it_has_not_read(tmp_path):
     # said once the journal has answered, after the settings
     assert second.index('Monitoring') < second.index('Resuming the journal after')
     logs = incident_logs(daemon.out)
-    assert len(logs) == 2
+    assert len(logs) == 2, second
     text = logs[1].read_text()
     assert 'Matched line:    %s' % line(-5, 'HIT second').strip() in text
     # read back as context only, so 'HIT first' did not open a capture of its own, and the saved entry is there once

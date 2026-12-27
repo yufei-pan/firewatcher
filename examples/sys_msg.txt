@@ -2,7 +2,7 @@ hard resetting link
 Initializing cgroup subsys cpuset
 Linux version
 Out of memory
-out of memory: Killed process
+Killed process
 Call Trace
 I/O error
 bad sector

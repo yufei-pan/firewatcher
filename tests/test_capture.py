@@ -835,8 +835,15 @@ class FakeDisk:
         return self.size - self.used(), self.size
 
 
+def guarding(percent, *compressors, **kw):
+    guard = fw.DiskGuard(percent, **kw)
+    for compressor in compressors:
+        guard.watch(compressor)
+    return guard
+
+
 def guard_for(*folders, percent=10):
-    return fw.DiskGuard(percent, [fw.Log_Compressor(str(folder), 0, 0) for folder in folders])
+    return guarding(percent, *[fw.Log_Compressor(str(folder), 0, 0) for folder in folders])
 
 
 def test_purge_deletes_only_the_oldest_months_it_needs(tmp_path, monkeypatch):
@@ -1091,7 +1098,7 @@ def test_purge_skips_the_month_being_compressed_without_waiting(tmp_path, monkey
     disk = FakeDisk(monkeypatch, out, 10_000_000)
     disk.set_headroom(-10_000, 0.10)
     started = time.time()
-    assert fw.DiskGuard(10, [compressor]).headroom(str(out / '2026-10' / 'hit.log')) >= fw.MIN_HEADROOM
+    assert guarding(10, compressor).headroom(str(out / '2026-10' / 'hit.log')) >= fw.MIN_HEADROOM
     assert time.time() - started < 1
     assert sorted(p.name for p in out.iterdir()) == ['2020-01']
 
@@ -1102,7 +1109,7 @@ def test_compression_keeps_to_the_floor(tmp_path, monkeypatch, capsys):
     disk = FakeDisk(monkeypatch, out, 10_000_000)
     disk.set_headroom(200_000, 0.10)  # less than the month: its archive could cross the floor
     compressor = fw.Log_Compressor(str(out), 0, 0)
-    fw.DiskGuard(10, [compressor])
+    guarding(10, compressor)
     compressor.compressAfterMonths = 1
     compressor.lastProcessTime = 0
     compressor.compressLogs()
@@ -1131,7 +1138,7 @@ def test_free_space_walks_up_only_past_missing_folders(tmp_path, monkeypatch):
 
 def test_zero_floor_never_checks(tmp_path, monkeypatch):
     monkeypatch.setattr(fw, '_free_space', lambda path: (_ for _ in ()).throw(AssertionError('checked')))
-    assert fw.DiskGuard(0, []).headroom(str(tmp_path / 'x.log')) is None
+    assert fw.DiskGuard(0).headroom(str(tmp_path / 'x.log')) is None
 
 
 def test_capture_skips_a_full_output_folder_for_the_fallback(tmp_path, monkeypatch):
@@ -1529,7 +1536,7 @@ def test_purge_interval_is_a_setting(tmp_path, monkeypatch):
     out = tmp_path / 'out'
     months(out, **{'2020-01': 200_000, '2020-02': 200_000})
     disk = FakeDisk(monkeypatch, out, 10_000_000)
-    guard = fw.DiskGuard(10, [fw.Log_Compressor(str(out), 0, 0)], purge_interval=120)
+    guard = guarding(10, fw.Log_Compressor(str(out), 0, 0), purge_interval=120)
     path = str(out / '2026-10' / 'hit.log')
     disk.set_headroom(-10_000, 0.10)
     guard.headroom(path)

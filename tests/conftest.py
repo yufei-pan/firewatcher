@@ -26,6 +26,7 @@ REAL_OUTPUT_FOLDER = fw.DEFAULT_OUTPUT_FOLDER
 REAL_JOURNALD_STDOUT = fw.JOURNALD_STDOUT
 REAL_PROC_SELF_CGROUP = fw._PROC_SELF_CGROUP
 REAL_PLACE_OTHERS_CAN_CHANGE = fw._place_others_can_change
+REAL_LACKS_RIGHTS = fw._lacks_rights
 
 # P and Q: two pattern files, each with one line, in a folder of their own (made by pytest_configure, before the test files
 # are imported, and removed when the run ends; not in a test's tmp_path, which a test lists). Absolute paths, as the service
@@ -69,8 +70,7 @@ def isolated_firewatcher_config(tmp_path, monkeypatch):
     monkeypatch.setattr(fw, 'DEFAULT_FALLBACK_FOLDER', str(tmp_path / 'fallback') + os.sep)
     monkeypatch.setattr(fw, 'DEFAULT_PATTERNS_DIR', str(tmp_path / 'patterns.d'))
     monkeypatch.setattr(fw, 'DEFAULT_POSITION_FILE', str(tmp_path / 'journal.position'))
-    # no journald unless a test says so, whatever runs on the machine running the tests
-    monkeypatch.setattr(fw, 'JOURNALD_SOCKET', str(tmp_path / 'journald.socket'))
+    # no journal unless a test says so, whatever runs on the machine running the tests
     monkeypatch.setattr(fw, 'JOURNALD_STDOUT', str(tmp_path / 'journald.stdout'))
     # in no unit, whatever cgroup the tests run in (a stream's header names none unless a test says so)
     monkeypatch.setattr(fw, '_PROC_SELF_CGROUP', str(tmp_path / 'cgroup'))
@@ -83,6 +83,8 @@ def isolated_firewatcher_config(tmp_path, monkeypatch):
     monkeypatch.setattr(fw, '_uptime', lambda: 864000.0)
     # whatever the modes of the folders the tests and their Python are in
     monkeypatch.setattr(fw, '_place_others_can_change', lambda command: None)
+    # whoever runs the tests may install, on a host with systemd too
+    monkeypatch.setattr(fw, '_lacks_rights', lambda flag: False)
     # an install that leaves its unit_dir out writes here, not into /etc/systemd/system
     monkeypatch.setattr(fw, 'SYSTEMD_UNIT_DIR', str(tmp_path / 'system'))
     # the doubles of systemctl know at once whether the service stays up
@@ -223,7 +225,7 @@ def file_size_limit(size):
 def use_journal(monkeypatch):
     """A host with journalctl on PATH and journald running."""
     monkeypatch.setattr(fw.shutil, 'which', lambda name: '/usr/bin/journalctl' if name == 'journalctl' else None)
-    monkeypatch.setattr(fw, '_journald_present', lambda: True)
+    monkeypatch.setattr(fw, '_journal_kept', lambda: True)
 
 
 def write_log(tmp_path, text, name='src.log'):

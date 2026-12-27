@@ -31,7 +31,7 @@ import syslog
 import threading
 import zlib
 
-version = '1.84'
+version = '1.85'
 __version__ = version
 
 DEFAULT_OUTPUT_FOLDER = '/var/log/captured_messages/'
@@ -66,8 +66,7 @@ MESSAGE_INDENT_MAX = 128
 MESSAGE_LINES_MAX = 10000
 # Reads failing this many times in a row (a closed pipe) end the run instead of spinning on the error.
 MAX_READ_ERRORS = 100
-# journald's socket, there while journald runs, and the folders it keeps journal files in.
-JOURNALD_SOCKET = '/run/systemd/journal/socket'
+# The folders journald keeps journal files in, most in a folder of the host's id.
 JOURNAL_DIRS = ('/var/log/journal', '/run/log/journal')
 # journald's stream socket (what a service's output is written to): when this process's stdout or stderr is connected to it,
 # firewatcher puts a stream of its own, opened under its identifier, in that place (_tag_own_output).
@@ -643,7 +642,7 @@ class DiskGuard(object):
 	the capture moves to the next folder or stops being written.
 	"""
 
-	def __init__(self, min_free_percent, compressors=(), purge_interval=DEFAULT_PURGE_INTERVAL):
+	def __init__(self, min_free_percent, purge_interval=DEFAULT_PURGE_INTERVAL):
 		self.min_free = float(min_free_percent) / 100
 		self.min_free_percent = min_free_percent
 		self.purge_interval = purge_interval
@@ -653,8 +652,6 @@ class DiskGuard(object):
 		# folder -> when a purge may next be tried there
 		self.next_purge = {}
 		self.unknown = set()
-		for compressor in compressors:
-			self.watch(compressor)
 
 	def watch(self, compressor):
 		"""Purge in compressor's folder, and keep its compression to the floor."""
@@ -751,10 +748,6 @@ def print(*args, **kwargs):
 	'''Print with flush=True by default. Text the stream cannot encode, such as a non-ASCII log line on Python 3.6
 	under a C locale (stdout is ASCII there), is printed with backslash escapes instead of stopping firewatcher.'''
 	kwargs.setdefault('flush', True)
-	if len(args) > 1:
-		# One text, so one that cannot be encoded does not leave the earlier arguments written twice.
-		sep = kwargs.pop('sep', None)
-		args = ((' ' if sep is None else sep).join(map(str, args)),)
 	stream = kwargs.get('file') or sys.stdout
 	try:
 		try:
@@ -810,7 +803,7 @@ def load_patterns(pattern_files):
 				# a slash names a folder, which os.path.exists does not see a file as
 				print(f"Pattern file {pattern_file} is a file, not a folder: drop the trailing slash")
 			else:
-				print(f"Pattern file not found: {pattern_file}")
+				print(f"Pattern file not found: {pattern_file}" + (' (a link that leads nowhere)' if os.path.islink(pattern_file) else ''))
 			continue
 		try:
 			# UTF-8 whatever the locale, as the log lines are read, a byte-order mark at the start read past. Bytes that are not UTF-8 refuse the file.
@@ -834,7 +827,7 @@ def load_patterns(pattern_files):
 				rtn_patterns.setdefault('regex', set()).add(compiled)
 		# process fnmatch patterns if file ends with .fnmatch
 		else:
-			patterns = [f'*{pattern}*' for _number, pattern in patterns]
+			patterns = [f'*{_SUPERSEDED_PATTERNS.get(pattern, pattern)}*' for _number, pattern in patterns]
 			rtn_patterns.setdefault('fnmatch', set()).update(patterns)
 	return rtn_patterns
 
@@ -1923,6 +1916,12 @@ def _http_error_reason(exc, url, detail=None):
 	return reason
 
 
+def _is_refusal(failure):
+	"""Whether a failure (_http_error_reason) is the server's no to this one request, which may be for what it holds: HTTP 4xx, but for 429,
+	the server's limit."""
+	return re.match('HTTP 4(?!29)', failure) is not None
+
+
 def _within(seconds, call, *args):
 	"""call(*args), a request, or RuntimeError when it is not done within that many seconds: a socket's own timeout is for each
 	wait for data, not for all of them. It runs on a thread of its own, which nothing waits for afterwards."""
@@ -2294,9 +2293,19 @@ class IncidentDispatcher(object):
 			return {'owed': alerts, 'unlisted': self.unlisted} if alerts else {}
 
 	def close(self):
-		"""A stop, or the end of the input: the model ends the capture it has, those behind it go without it at a stop, and one last push,
-		limit or not, tells what is owed. What is not told then is counted and named in the journal, and stays in the position file, where
-		there is one."""
+		"""A run over what is there (filter_only) waits until every capture was judged, each within the timeouts of its own requests. A stop,
+		which may come meanwhile, does not, nor does a journalctl that died, after which the service has to read on: the model ends the
+		capture it has, if it does so in time, and at a stop those behind it go without it. One last push, limit or not, then tells what is
+		owed. What is not told then is counted and named in the journal, and stays in the position file, where there is one."""
+		with self.wake:
+			while self.captures and self.settings.filter_only and not _stop_requested:
+				self.wake.wait(STOP_LOOK)  # the handler of a stop only sets the flag
+		if _stop_requested or not self.settings.filter_only:
+			# No timeout counts for more than its default, so that a stop fits into the time that the unit gives it (render_unit_file), whatever the
+			# config says since the unit was written: one that comes while the end of a journalctl that died is waited for here, too.
+			default = Settings()
+			self.settings.llm_timeout = min(self.settings.llm_timeout, default.llm_timeout)
+			self.settings.ntfy_timeout = min(self.settings.ntfy_timeout, default.ntfy_timeout)
 		tell = self.settings.ntfy_timeout * (2 if self.settings.events_url else 1)  # a failed POST, then the ntfy push
 		until = time.monotonic() + max(self.settings.llm_timeout, tell) + CLOSE_SPARE
 		with self.wake:
@@ -2307,9 +2316,15 @@ class IncidentDispatcher(object):
 			self.wake.notify_all()
 		for thread in self.threads:
 			thread.join(max(0, until - time.monotonic()))
+		with self.wake:
+			late, self.captures = self.captures, []  # those that the model, or the events service, took too long for are told by their lines
+			self.owe([alert for alert in map(_untold_alert, late) if alert])
+		for incident in late if self.settings.events_url else ():
+			if not incident['untold']:  # its lines were told, but the events service gets no event of its end
+				_journal(syslog.LOG_ERR, 'event post failed: firewatcher ends; not sent: %s' % (incident['path'] or NO_CAPTURE), status='event post failed')
 		if self.owed and not self.threads[1].is_alive():  # else its push still hangs, on a share that does not answer say, as this one would
 			self._tell()
-		left = len(self.captures) + len(self.owed) + self.unlisted
+		left = len(self.owed) + self.unlisted if self.tells else len(late)
 		if left:
 			_journal(syslog.LOG_ERR, 'stopping with %d %s' % (left, 'alerts not sent' if self.tells else 'captures not analyzed'))
 		for alert in self.untold().get('owed', []) if self.tells else ():
@@ -2331,9 +2346,10 @@ class IncidentDispatcher(object):
 			except Exception as exc:
 				_journal(syslog.LOG_ERR, 'analysis worker error: %s' % exc, status='analysis worker error')
 			with self.wake:
-				# at once, so the position file always has it once: as a capture, or as owed
-				del self.captures[0]
-				self.owe([alert] if alert else [])
+				if self.captures:  # else a stop did not wait for this any longer (close)
+					# at once, so the position file always has it once: as a capture, or as owed
+					del self.captures[0]
+					self.owe([alert] if alert else [])
 				self.wake.notify_all()
 
 	def _judged(self, incident, behind):
@@ -2419,15 +2435,16 @@ class IncidentDispatcher(object):
 		others = ' and %d more' % more if more else ''
 		title = first['title'][:NTFY_TITLE_MAX - len(others)] + others
 		body = '\n'.join(_shared(lines, most))
+		first = dict(first, paths=list(dict.fromkeys(alert['path'] for alert in alerts)))  # an event names the captures of all of them
 
 		def refused(send):
-			"""Why send did not get it through, None where it did. A refusal (HTTP 4xx, but 429, the server's limit) may be for what one line
-			holds, by a filter in front of the server. Every later push would hold that line too, and none would ever go: so this one goes
-			once more, without a word of the log, which a capture's name is too."""
+			"""Why send did not get it through, None where it did. A refusal may be for what one line holds, by a filter in front of the server.
+			Every later push would hold that line too, and none would ever go: so this one goes once more, without a word of the log, which a
+			capture's name is too."""
 			failure = send(first, title, body)
-			if failure and re.match('HTTP 4(?!29)', failure):
+			if failure and _is_refusal(failure):
 				_journal(syslog.LOG_ERR, 'refused: %s; once more without the text: %s' % (failure, title), status='an alert was refused')
-				failure = send(dict(first, pattern='', path=''), '%s: %d alert(s)' % (first['hostname'], len(alerts) + unlisted),
+				failure = send(dict(first, pattern='', path='', paths=[]), '%s: %d alert(s)' % (first['hostname'], len(alerts) + unlisted),
 							   'The server refused their text (%s); the journal and the captures hold it.' % failure[:len('HTTP 4xx')])
 			return failure
 
@@ -2458,12 +2475,14 @@ class IncidentDispatcher(object):
 		return None
 
 	def _post_event(self, alert, title, body):
-		"""POST an alert, or a finished capture; None when accepted, else the reason it was not."""
+		"""POST an alert, or a finished capture; None when accepted, else the reason it was not. One that is refused goes once more without
+		the excerpt: it is most of an event and any line around the match, so it is what a filter in front of the server, or its limit of
+		size, stops first."""
 		try:
 			excerpt = ''
 			with contextlib.suppress(RuntimeError):  # not read in time, on a share that does not answer: the event goes without it
 				excerpt = _within(self.settings.ntfy_timeout, _event_excerpt, alert)
-			post_event(self.settings.events_url, self.settings.events_token, {
+			event = {
 				'source': 'firewatcher',
 				'version': version,
 				'host': alert['hostname'],
@@ -2474,8 +2493,17 @@ class IncidentDispatcher(object):
 				'always_notify': alert['always'],
 				'excerpt': excerpt,
 				'path': _as_utf8(alert['path']) if alert['path'] else None,
+				'paths': [_as_utf8(path) for path in alert.get('paths', [alert['path']]) if path],
 				'time': datetime.datetime.now().astimezone().isoformat(),
-			}, self.settings.ntfy_timeout)
+			}
+			server = self.settings.events_url, self.settings.events_token
+			try:
+				post_event(*server, event, self.settings.ntfy_timeout)
+			except RuntimeError as exc:
+				if not excerpt or not _is_refusal(str(exc)):
+					raise
+				_journal(syslog.LOG_WARNING, 'event refused: %s; once more without the excerpt: %s' % (exc, title), status='an event was refused')
+				post_event(*server, dict(event, excerpt=''), self.settings.ntfy_timeout)
 		except Exception as exc:
 			return _flatten(exc)
 		_journal(syslog.LOG_INFO, 'event sent title=%s' % title, status='event sent')
@@ -3292,7 +3320,7 @@ EXAMPLE_PATTERNS = {
 		'Initializing cgroup subsys cpuset\n'
 		'Linux version\n'
 		'Out of memory\n'
-		'out of memory: Killed process\n'
+		'Killed process\n'
 		'Call Trace\n'
 		'I/O error\n'
 		'bad sector\n'
@@ -3322,9 +3350,12 @@ EXAMPLE_PATTERNS = {
 		'invalid|froze|fail|down|above|cancel|dead|large|bogus|could not|deprecate)\n'
 	),
 }
-# A pattern that an install up to 1.82 wrote -> the one read in its place, which matches the same lines. An install writes over no
-# pattern file, so a host keeps the file it has; any other text in it is read as it is written.
+# A pattern that an earlier install wrote -> the one read in its place, which matches every line that it matched. An install writes
+# over no pattern file, so a host keeps the file it has; any other text in it is read as it is written.
 _SUPERSEDED_PATTERNS = {
+	# up to 1.84: the kernel of CentOS 7 writes a kill as two lines, and the one that names what was killed begins with these words
+	'out of memory: Killed process': 'Killed process',
+	# up to 1.82
 	('(?i)(?:^|[\\s:])nvme(?:\\d+n\\d+)?\\W.*(timeout|abort|restart|reset|unable|cannot|invalid|'
 	 'froze|fail|down|above|cancel|dead|large|bogus|could not|deprecate)'): EXAMPLE_PATTERNS['nvme_failure.regex'].strip(),
 }
@@ -3333,6 +3364,17 @@ _SUPERSEDED_PATTERNS = {
 def systemd_is_available():
 	"""True when this host is booted with systemd (PID 1)."""
 	return os.path.isdir(SYSTEMD_RUNTIME_DIR)
+
+
+def _lacks_rights(flag):
+	"""Whether an install or uninstall (flag) is run by a user who cannot write a unit; a line then says what to run. It is asked before
+	anything is read or tried: the config is for root alone, and systemctl may ask such a user for a password and stop the service, whose
+	unit then cannot be removed."""
+	if os.geteuid() == 0 or not systemd_is_available() or os.access(SYSTEMD_UNIT_DIR, os.W_OK):
+		return False
+	command = ' '.join(shlex.quote(word) for word in resolve_command())
+	print(f"{flag} needs root: run the same command with sudo (sudo {command} {flag} ...)", file=sys.stderr)
+	return True
 
 
 def _is_pattern_filename(name):
@@ -3347,7 +3389,8 @@ def _is_pattern_filename(name):
 
 
 def expand_pattern_sources(paths):
-	"""Expand directories to pattern files; keep plain files as-is."""
+	"""Expand directories to pattern files; keep plain files as-is. A link in a directory that leads nowhere is one of its files, so that
+	load_patterns names it, as it does a path that is not there."""
 	files = []
 	for path in paths:
 		if os.path.isdir(path):
@@ -3355,7 +3398,7 @@ def expand_pattern_sources(paths):
 				if not _is_pattern_filename(name):
 					continue
 				full = os.path.join(path, name)
-				if os.path.isfile(full):
+				if os.path.isfile(full) or not os.path.exists(full):
 					files.append(full)
 		else:
 			files.append(path)
@@ -3540,7 +3583,8 @@ def _lines_lost(old, new):
 	"""What a unit file's bytes set that its successor's text does not, a line each: a setting of which the successor lacks a word, and
 	the --config path where it is another one. No more of an ExecStart is said, nor the value of a variable or a credential: each can be a
 	secret. What firewatcher's own rules wrote is not named, as nobody should put it back (render_unit_file): RequiresMountsFor= and the
-	remote-fs.target in After=, which installs up to 1.83 wrote, TimeoutStopSec= and the mounts in After=, which follow the settings."""
+	remote-fs.target in After=, which installs up to 1.83 wrote, the TimeoutStopSec= of those up to 1.84, and the mounts in After=, which
+	follow the settings."""
 	kept = {}
 	for line in new.splitlines():
 		key, _equals, value = line.partition('=')
@@ -3594,8 +3638,11 @@ def render_unit_file(args, command=None):
 		'After=' + ' '.join(after),
 		'Wants=' + ' '.join(['network-online.target'] + asked),
 	]
-	tell = int(resolved.ntfy_timeout) * (2 if resolved.events_url else 1)
-	stop_sec = max(30, max(int(resolved.llm_timeout), tell) + tell + 15)  # what IncidentDispatcher.close() waits, and 10 s
+	# What a stop takes while no server answers, whatever the timeouts in the config are now or later (IncidentDispatcher.close), and 10 s: the
+	# model ends the capture it has, then one last push is tried at the events service and at ntfy. A server that is slow to refuse can make it
+	# take longer, as what is refused goes once more.
+	default = Settings()
+	stop_sec = default.llm_timeout + CLOSE_SPARE + 2 * default.ntfy_timeout + 10
 	lines.extend([
 		'',
 		'[Service]',
@@ -3873,7 +3920,7 @@ def install_service(args, systemd_available=None, unit_dir=None, systemctl=None,
 
 	def step(*cmd):
 		"""The exit status of a systemctl step, 0 when it worked."""
-		return getattr(_run_systemctl(systemctl, *cmd), 'returncode', 0) or 0
+		return _run_systemctl(systemctl, *cmd).returncode
 
 	def put_back():
 		"""After enable --now, or a restart and its start, failed over a service that was running: the unit this run replaced,
@@ -3939,26 +3986,24 @@ def install_service(args, systemd_available=None, unit_dir=None, systemctl=None,
 	# started with: the topic of a 1.73 unit stays in its process list until it restarts
 	status = step('restart', '--', unit_name)
 	# a restart is a stop and a start: the service this run found running is stopped now, and a start may still work
-	start = (step('start', '--', unit_name) if status else 0) or ended()
-	if start:
-		what = f"systemctl restart failed (exit {status})" if status else f"{unit_name} ended right after its restart ({why})"
+	start = step('start', '--', unit_name) if status else 0
+	if start or ended():
+		what = f"{unit_name} ended right after its {'start' if status else 'restart'} ({why})"
+		if status:
+			what = f"systemctl restart failed (exit {status}), and " + (f"so did systemctl start (exit {start})" if start else what)
 		files, back, loaded = put_back()
 		if loaded:
 			# the unit it ran with before this run
-			again = step('start', '--', unit_name) or ended()
-			if not again:
-				print(what + (f", and so did systemctl start (exit {start})" if status else '') + f": {files}, and "
-					  f"{unit_name} is started again with it. When what stopped it is fixed, run the same command again",
+			if not (step('start', '--', unit_name) or ended()):
+				print(f"{what}: {files}, and {unit_name} is started again with it. When what stopped it is fixed, run the same command again",
 					  file=sys.stderr)
 				return status or 1
-			start = f"{start}, then {again} with the old unit"
+			what += ', and it does not run with the old unit either'
 		# reset-failed first: systemd refuses a start for a few seconds after too many (its start limit); a daemon-reload
 		# before it where the old unit is back but not loaded, as systemd starts the unit it has loaded
 		reload = 'systemctl daemon-reload, then ' if back and not loaded else ''
 		rerun = '; when what stopped it is fixed, run the same command again' if back or not status else ''
-		print(what + (f", and {unit_name} is stopped (systemctl start exited {start})" if status else '') + f": "
-			  f"{files}; start it with: {reload}systemctl reset-failed -- {name}, then systemctl start -- {name}{rerun}",
-			  file=sys.stderr)
+		print(f"{what}: {files}; start it with: {reload}systemctl reset-failed -- {name}, then systemctl start -- {name}{rerun}", file=sys.stderr)
 		return status or 1
 	if status:
 		print(f"systemctl restart failed (exit {status}); started {unit_name} again with systemctl start, with the new "
@@ -3983,13 +4028,13 @@ def uninstall_service(args, systemd_available=None, unit_dir=None, systemctl=Non
 		return 2
 	unit_path = os.path.join(unit_dir, name)
 	disable = _run_systemctl(systemctl, 'disable', '--now', '--', name)
-	if getattr(disable, 'returncode', 0) not in (0, None) and os.path.exists(unit_path):
+	if disable.returncode and os.path.exists(unit_path):
 		print(f"systemctl disable --now {name} exited {disable.returncode}", file=sys.stderr)
 	if os.path.exists(unit_path):
 		os.remove(unit_path)
 		print(f"Removed {unit_path}")
 	reload = _run_systemctl(systemctl, 'daemon-reload')
-	if getattr(reload, 'returncode', 0):
+	if reload.returncode:
 		print(f"systemctl daemon-reload failed (exit {reload.returncode})", file=sys.stderr)
 		return reload.returncode
 	print(f"Uninstalled {name} (pattern files and capture logs were left in place)")
@@ -4009,7 +4054,7 @@ def build_parser():
 					 'Other files load fnmatch (bash like) patterns with * wildcards added at both ends. '
 					 'A directory (such as /etc/firewatcher/patterns.d) loads every non-hidden pattern file inside it. '
 					 'Optional for --install-service / --print-unit (defaults to /etc/firewatcher/patterns.d) and --uninstall-service.')
-	parser.add_argument('--log-file', type=str, help='Path to the log file to monitor. Default: the journal (journalctl) when journald runs, else /var/log/syslog, else /var/log/messages.')
+	parser.add_argument('--log-file', type=str, help='Path to the log file to monitor. Default: the journal (journalctl) when one is kept, else /var/log/syslog, else /var/log/messages.')
 	# Never implemented; still accepted so existing units that pass it keep starting.
 	parser.add_argument('--workers', type=int, default=1, help=argparse.SUPPRESS)
 	parser.add_argument('-t','--capture-time', type=int, default=None, help='Time in seconds to capture logs after a match (0 counts as 1). Default: 300 seconds.')
@@ -4679,14 +4724,18 @@ def _journal_can_resume(journalctl):
 	return probe.returncode == 0
 
 
-def _journald_present():
-	"""True when journald runs here, or its journal files are here (such as a host journal mounted into a container)."""
-	if os.path.exists(JOURNALD_SOCKET):
-		return True
+def _journal_kept():
+	"""Whether a journal is kept here: a file of one is in its folders (such as a host's, mounted into a container), or this user may not look.
+	That journald runs does not say so: it makes a file as it starts, but none where it is told to keep nothing (Storage=none), and
+	journalctl exits 0 there, as it does for a journal that is quiet (systemd 257)."""
 	for folder in JOURNAL_DIRS:
 		try:
-			if os.listdir(folder):
-				return True
+			for name in os.listdir(folder):
+				inside = os.path.join(folder, name)
+				if name.endswith('.journal') or os.path.isdir(inside) and any(each.endswith('.journal') for each in os.listdir(inside)):
+					return True
+		except PermissionError:
+			return True
 		except OSError:
 			pass
 	return False
@@ -4711,7 +4760,7 @@ def log_source_command(args):
 		journal.append('--follow')
 	has_journalctl = shutil.which('journalctl') is not None
 	# journalctl on PATH alone is not enough: a host can have it installed while another init and syslog run.
-	if has_journalctl and _journald_present():
+	if has_journalctl and _journal_kept():
 		return journal
 	if os.path.exists('/var/log/syslog'):
 		return file_pre + ['/var/log/syslog']
@@ -4829,6 +4878,8 @@ def main(argv=None):
 	_tag_own_output()
 	parser = build_parser()
 	args = parser.parse_args(argv)
+	if (args.install_service or args.uninstall_service) and _lacks_rights('--install-service' if args.install_service else '--uninstall-service'):
+		return 1
 	if args.uninstall_service:
 		return uninstall_service(args)
 	try:

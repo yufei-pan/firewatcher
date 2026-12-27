@@ -71,7 +71,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   dropped), each alert (only lines of `always_notify` fall back to ntfy) is pushed one `ntfy_timeout` late (10 s by
   default), because firewatcher tries the POST first and pushes to ntfy only when it fails. Finished captures are not
   pushed then; they stay in the capture folder and the journal. A finished capture that the receiver does not take, or that
-  ends while 64 wait, is not posted again.
+  ends while 64 wait, is not posted again later.
 - Why: the POST and the push run one after the other. A separate short timeout, or skipping the POST for a while
   after a failure, would shorten the wait at the cost of a second setting or of state; a few seconds' delay while
   the receiver is down was judged acceptable.
@@ -202,11 +202,21 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Approved: chief's decision C1373, 2026-12-25, not the user's words. To undo, the user says: "a kill's push must never
   wait".
 
+### A line of `always_notify` that no watch pattern matches is told nowhere
+- Kind: deferred
+- What the operator sees: a pattern in the `always_notify` file that has no counterpart among the watch patterns does
+  nothing, and nothing says so: no push, no capture. Put it into a watch pattern file too, as README says.
+- Why: `always_notify` picks among the watched lines. If its lines counted as watched by themselves, a broad pattern
+  that is there to pick (`python`, say) would push every line that holds it, so this needs a design first.
+- Revisit when: 1.86.
+- Noted: 2026-12-27.
+
 ### After a restart, what was not judged is told without the model
 - Kind: known limitation
 - What the operator sees: after a kill, a power cut or a stop that could not tell them, the next start tells open and
   waiting captures by their lines in one push, also those that the model would have held back. An events service gets one
-  merged event with the first one's path and excerpt; a capture whose lines were all told is not posted.
+  merged event with the first one's path and excerpt (from 1.85 with the paths of all in `paths`); a capture whose lines were
+  all told is not posted.
 - Why: asking the model again needs more saved state.
 - Revisit when: an operator gets such pushes after restarts.
 - Approved: chief's decision C1373, 2026-12-25, not the user's words. To undo, the user says: "ask the model again after a
@@ -220,17 +230,10 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Approved: chief's decision C1373, 2026-12-25, not the user's words. To undo, the user says: "never delete a capture by a
   clock that jumped".
 
-### At the end of an input, the captures that wait share one model timeout
+### `filter_only` over a file with more than 65 captures can leave events out
 - Kind: deferred
-- What the operator sees: with `filter_only` in the config or a typed `--filter-only`, over a log with several captures and a
-  model slower than about 13 seconds a call, the later ones are not sent to the model (they are saved all the same), and the run
-  ends with `stopping with N alerts not sent`. A higher `--llm-timeout` gives them more time. 1.83 had such a bound too.
-- Why: the end of an input waits as a stop does, whose time the service manager bounds; without a stop it need not.
-- Revisit when: the next version (1.85): the wait counts the captures.
-
-### An events service that refuses an event gets it once more without any of its text
-- Kind: deferred
-- What the operator sees: where a filter in front of the service blocks a line of the excerpt (an HTTP 4xx but 429), the second
-  try drops the lines that matched too, though they alone might have passed. The capture has all of it.
-- Why: which part of an event was refused, the answer does not say.
-- Revisit when: the next version (1.85): the excerpt goes first, the lines only after that.
+- What the operator sees: with an events service, `filter_only = true` in the config and a log file that holds more captures than wait at once (64), some of
+  the captures are not posted: 5 of 80 in a run. They are saved, and the journal names each (`event post failed: ...; not sent: PATH`). 1.84 has the same code.
+- Why: the file is read faster than the events go out, and one that ends while 64 wait is told by its lines at once.
+- Revisit when: the next version (1.86): in such a run the reading waits for room.
+- Noted: 2026-12-27.

@@ -252,3 +252,33 @@ entries go last, in the same commit as the change:
 - Why we had to change: one slip in that file and a reload took away the rule by which a kill is told whatever a model says. One line in the journal said so, and `systemctl reload` ended as if all were well.
 - Original design was wrong because: it treated a reload as a start. A start has nothing better to go on with; a reload has the set that worked.
 - Lesson: when new settings cannot be used, keep the ones in use, part by part, and say so. Fall back to none only where there is nothing to keep.
+
+## 2026-12-27 firewatcher 1.85: an event that is refused loses its excerpt before its lines
+- Changed: an event that the events service refuses (an HTTP 4xx but 429) goes once more at once with an empty `excerpt`, whether it tells lines of `always_notify` or a finished capture. Only an event of what waits to be told (lines of `always_notify`, or captures that a stop or a restart left) that is refused again, and that ntfy does not get, then goes without the lines.
+- Why we had to change: 1.84 dropped the excerpt and the lines together, so a filter that blocks one line around a kill, or a service that takes no more than so many bytes, cost the kill its text too; and a finished capture that was refused was not posted at all.
+- Original design was wrong because: it took the event for one piece of text, though its parts are of unequal worth: the lines are what the event is for, the excerpt is context, most of the bytes, and holds whatever anybody logged around the match.
+- Lesson: when a message that carries its context is refused, drop the context before the message, one part at a time in the order of least need, and say in the log which part went.
+
+## 2026-12-27 firewatcher 1.85: an event names the captures of all that it tells
+- Changed: every event has a new field, `paths`: the capture files of all the alerts that it names, each once, the one in `path` first; `[]` where none was saved. No other field changed.
+- Why we had to change: from 1.84 one event tells all the lines that wait (under the limit, or after a failure), with the `path`, `pattern` and `excerpt` of the first. A program that files events by their capture had no way to tell that the others were in it.
+- Original design was wrong because: when one message came to stand for several things, only its text was made to hold them all; the fields for programs were left as they were made for one.
+- Lesson: when messages are merged, go through every field and ask whose it now is. Where a field can name only one of several, keep it for the first, and add a list of them all beside it, on every message, so that a reader needs only the list.
+
+## 2026-12-27 firewatcher 1.85: the journal is read where one is kept, not where journald runs
+- Changed: which log is read by default is decided by a journal file in `/var/log/journal` or `/run/log/journal` (or a folder there that this user may not look into). journald's socket no longer counts, nor does an empty folder. Without such a file, `/var/log/syslog` or `/var/log/messages` is followed.
+- Why we had to change: a journald that is told to keep nothing (`Storage=none`) runs, takes every line and can still pass it on to the syslog daemon. firewatcher followed its journal, in which nothing ever came, and never looked at the file that had all of it; `journalctl` exits 0 there, as for a quiet journal; only its line `No journal files were found.` differs (not printed with `--quiet`; systemd 257).
+- Original design was wrong because: it asked whether the program that keeps the journal runs, in place of what it wanted to know, whether there is a journal.
+- Lesson: when a source is chosen by whether it is there, look for the thing that will be read, not for the program that usually makes it. A look that is refused says nothing about it, and does not count as "not there".
+
+## 2026-12-27 firewatcher 1.85: a stop has one length, whatever the timeouts in the config are
+- Changed: at a stop, a timeout above its default counts as the default (60 seconds for the model, 10 for a push or an event), and the unit has `TimeoutStopSec=95` for every config. The end of an input (`--filter-only`) no longer shares that bound: it waits until every capture was judged.
+- Why we had to change: the unit held a time worked out from the timeouts at the install. One that was raised in the config afterwards outgrew it, and systemd then ended a stop before its last push. And the end of an input, for which nobody waits, was cut like a stop.
+- Original design was wrong because: a number that follows from the settings was copied into a file that no change of the settings reaches, and one bound was used for two waits, only one of which somebody else ends.
+- Lesson: when a supervisor holds a bound for you, keep inside a fixed one, rather than work out its bound from settings that change without it. Give a wait that nobody ends from outside no share in that bound.
+
+## 2026-12-27 firewatcher 1.85: the example pattern for a kill is what every kernel writes
+- Changed: the example pattern `out of memory: Killed process` is `Killed process`, and a pattern file that holds the old text is read as if it held the new one.
+- Why we had to change: the kernel of CentOS 7 (3.10) writes a kill as two lines, `Memory cgroup out of memory: Kill process N ...` and `Killed process N (name), ...`. No example pattern matched either, so an `always_notify` file with `Killed process` in it, as README says, pushed nothing there: a line has to match a watch pattern first. The call trace opened the capture, and the kill was told when that ended. Found by a real kill on CentOS 7, after two versions whose tests used the words of newer kernels.
+- Original design was wrong because: the pattern was copied from one kernel's line, words around the event included, and nothing said that a pattern of `always_notify` had never met a watched line.
+- Lesson: a pattern for an event holds the least text that every supported system writes for it, and is tried against the real event on the oldest of them. A pattern that was shipped lives on in the users' files: give the old text its new meaning where it is read.

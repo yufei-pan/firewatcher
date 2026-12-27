@@ -373,7 +373,7 @@ def test_a_stop_lets_the_model_end_the_capture_it_has_and_no_other(tmp_path, mon
     monkeypatch.setattr(fw, '_stop_requested', stop)
     threading.Thread(target=lambda: (until(lambda: worker.closing), gate.set()), daemon=True).start()
     worker.close()
-    if not stop:  # --filter-only over a file: nobody waits for the end, and the analysis is what was asked for
+    if not stop:  # a journalctl that died, say
         assert asked == ['P0', 'P1', 'P2'] and not any('skipped' in item[1] for item in records) and not pushes
         return
     assert asked == ['P0'] and sum('analysis skipped, firewatcher stops' in item[1] for item in records) == 2
@@ -640,9 +640,10 @@ def test_llm_without_notify_writes_report_only(tmp_path, monkeypatch):
 
 
 def test_a_run_that_tells_nobody_says_how_many_captures_the_model_did_not_get_to(tmp_path, monkeypatch):
-    # a typed --filter-only over a long journal, say: it says that it pushes nothing, so no alert was not sent
+    # a typed --filter-only over a long journal, stopped, say: it says that it pushes nothing, so no alert was not sent
     records = silence_syslog(monkeypatch)
     monkeypatch.setattr(fw, 'CLOSE_SPARE', 0)
+    monkeypatch.setattr(fw, '_stop_requested', True)
     gate, asked = gated_model(monkeypatch)
     settings = settings_from(tmp_path, LLM + 'timeout = 1\n[notify]\ntimeout = 1\n')
     worker = tell(settings, *[incident(pattern='P%d' % index) for index in range(3)])
