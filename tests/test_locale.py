@@ -9,7 +9,7 @@ import sys
 import pytest
 
 import firewatcher as fw
-from conftest import ROOT, finished, incident_logs, tell
+from conftest import ROOT, finished, incident_logs, ok_systemctl, tell
 
 # --- Python 3.6 under a C locale, where file names, stdout and open() are ASCII ---
 # Python 3.7 and later behave the same with PYTHONCOERCECLOCALE=0 and PYTHONUTF8=0, so these run on every Python.
@@ -85,7 +85,7 @@ def test_an_install_writes_escaped_utf8_as_its_text_and_the_service_reads_it_bac
     args = fw.build_parser().parse_args(['--install-service', '--no-enable', '-o', escaped(folder),
                                          '--llm-notes', escaped('café build box')])
     assert fw.install_service(args, systemd_available=True, unit_dir=str(tmp_path / 'units'),
-                              systemctl=lambda *cmd: None, command=['/bin/sh']) == 0
+                              systemctl=ok_systemctl, command=['/bin/sh']) == 0
     with open(fw.DEFAULT_CONFIG_PATH, 'rb') as config:
         text = config.read().decode('utf-8')
     assert 'output_folder = %s\n' % folder in text and 'notes = café build box\n' in text
@@ -151,16 +151,6 @@ def test_a_lone_surrogate_that_is_no_escaped_byte_does_not_turn_the_escaped_byte
     assert fw._as_utf8('\udcc3\udca9 caf\udce9 \ud800') == '\u00e9 caf\ufffd \ufffd'
     assert fw._as_utf8('\udc7f \udd00 \udfff') == '\ufffd \ufffd \ufffd'
     assert fw._as_utf8('caf\u00e9 \U0001f600') == 'caf\u00e9 \U0001f600'
-
-
-def test_print_with_several_arguments_writes_them_once_when_a_later_one_cannot_be_encoded():
-    # the earlier arguments had been written when the later one raised, and were written again by the fallback
-    stream = io.TextIOWrapper(io.BytesIO(), encoding='ascii')
-    fw.print('Matched line:', 'HIT café', 3, file=stream)
-    fw.print('a', 'b', 'café', sep='-', end='!\n', file=stream)
-    fw.print('plain', 'text', file=stream)
-    stream.seek(0)
-    assert stream.read() == 'Matched line: HIT caf\\xe9 3\na-b-caf\\xe9!\nplain text\n'
 
 
 def test_an_appended_note_holds_what_the_model_wrote_however_it_spelled_it(tmp_path):

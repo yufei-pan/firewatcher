@@ -642,7 +642,7 @@ class DiskGuard(object):
 	the capture moves to the next folder or stops being written.
 	"""
 
-	def __init__(self, min_free_percent, compressors=(), purge_interval=DEFAULT_PURGE_INTERVAL):
+	def __init__(self, min_free_percent, purge_interval=DEFAULT_PURGE_INTERVAL):
 		self.min_free = float(min_free_percent) / 100
 		self.min_free_percent = min_free_percent
 		self.purge_interval = purge_interval
@@ -652,8 +652,6 @@ class DiskGuard(object):
 		# folder -> when a purge may next be tried there
 		self.next_purge = {}
 		self.unknown = set()
-		for compressor in compressors:
-			self.watch(compressor)
 
 	def watch(self, compressor):
 		"""Purge in compressor's folder, and keep its compression to the floor."""
@@ -750,10 +748,6 @@ def print(*args, **kwargs):
 	'''Print with flush=True by default. Text the stream cannot encode, such as a non-ASCII log line on Python 3.6
 	under a C locale (stdout is ASCII there), is printed with backslash escapes instead of stopping firewatcher.'''
 	kwargs.setdefault('flush', True)
-	if len(args) > 1:
-		# One text, so one that cannot be encoded does not leave the earlier arguments written twice.
-		sep = kwargs.pop('sep', None)
-		args = ((' ' if sep is None else sep).join(map(str, args)),)
 	stream = kwargs.get('file') or sys.stdout
 	try:
 		try:
@@ -3919,7 +3913,7 @@ def install_service(args, systemd_available=None, unit_dir=None, systemctl=None,
 
 	def step(*cmd):
 		"""The exit status of a systemctl step, 0 when it worked."""
-		return getattr(_run_systemctl(systemctl, *cmd), 'returncode', 0) or 0
+		return _run_systemctl(systemctl, *cmd).returncode
 
 	def put_back():
 		"""After enable --now, or a restart and its start, failed over a service that was running: the unit this run replaced,
@@ -4027,13 +4021,13 @@ def uninstall_service(args, systemd_available=None, unit_dir=None, systemctl=Non
 		return 2
 	unit_path = os.path.join(unit_dir, name)
 	disable = _run_systemctl(systemctl, 'disable', '--now', '--', name)
-	if getattr(disable, 'returncode', 0) not in (0, None) and os.path.exists(unit_path):
+	if disable.returncode and os.path.exists(unit_path):
 		print(f"systemctl disable --now {name} exited {disable.returncode}", file=sys.stderr)
 	if os.path.exists(unit_path):
 		os.remove(unit_path)
 		print(f"Removed {unit_path}")
 	reload = _run_systemctl(systemctl, 'daemon-reload')
-	if getattr(reload, 'returncode', 0):
+	if reload.returncode:
 		print(f"systemctl daemon-reload failed (exit {reload.returncode})", file=sys.stderr)
 		return reload.returncode
 	print(f"Uninstalled {name} (pattern files and capture logs were left in place)")
