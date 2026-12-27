@@ -4720,7 +4720,7 @@ def _journal_can_resume(journalctl):
 def _journal_kept():
 	"""Whether a journal is kept here: a file of one is in its folders (such as a host's, mounted into a container), or this user may not look.
 	That journald runs does not say so: it makes a file as it starts, but none where it is told to keep nothing (Storage=none), and
-	journalctl answers there as it does for a journal that is quiet (systemd 257)."""
+	journalctl exits 0 there, as it does for a journal that is quiet (systemd 257)."""
 	for folder in JOURNAL_DIRS:
 		try:
 			for name in os.listdir(folder):

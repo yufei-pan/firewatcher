@@ -71,7 +71,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   dropped), each alert (only lines of `always_notify` fall back to ntfy) is pushed one `ntfy_timeout` late (10 s by
   default), because firewatcher tries the POST first and pushes to ntfy only when it fails. Finished captures are not
   pushed then; they stay in the capture folder and the journal. A finished capture that the receiver does not take, or that
-  ends while 64 wait, is not posted again.
+  ends while 64 wait, is not posted again later.
 - Why: the POST and the push run one after the other. A separate short timeout, or skipping the POST for a while
   after a failure, would shorten the wait at the cost of a second setting or of state; a few seconds' delay while
   the receiver is down was judged acceptable.
