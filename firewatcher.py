@@ -810,7 +810,7 @@ def load_patterns(pattern_files):
 				# a slash names a folder, which os.path.exists does not see a file as
 				print(f"Pattern file {pattern_file} is a file, not a folder: drop the trailing slash")
 			else:
-				print(f"Pattern file not found: {pattern_file}")
+				print(f"Pattern file not found: {pattern_file}" + (' (a link that leads nowhere)' if os.path.islink(pattern_file) else ''))
 			continue
 		try:
 			# UTF-8 whatever the locale, as the log lines are read, a byte-order mark at the start read past. Bytes that are not UTF-8 refuse the file.
@@ -3380,7 +3380,8 @@ def _is_pattern_filename(name):
 
 
 def expand_pattern_sources(paths):
-	"""Expand directories to pattern files; keep plain files as-is."""
+	"""Expand directories to pattern files; keep plain files as-is. A link in a directory that leads nowhere is one of its files, so that
+	load_patterns names it, as it does a path that is not there."""
 	files = []
 	for path in paths:
 		if os.path.isdir(path):
@@ -3388,7 +3389,7 @@ def expand_pattern_sources(paths):
 				if not _is_pattern_filename(name):
 					continue
 				full = os.path.join(path, name)
-				if os.path.isfile(full):
+				if os.path.isfile(full) or not os.path.exists(full):
 					files.append(full)
 		else:
 			files.append(path)
