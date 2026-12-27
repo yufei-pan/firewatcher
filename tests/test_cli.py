@@ -1,5 +1,6 @@
 import io
 import os
+import re
 import shutil
 import signal
 import stat
@@ -281,7 +282,7 @@ def test_parser_rejects_conflicting_service_flags():
 def test_module_has_no_nebula_product_name():
     src = open(fw.__file__, encoding='utf-8').read().lower()
     assert 'nebula' not in src
-    assert fw.version == '1.84'
+    assert re.match(r'\d+\.\d\d\Z', fw.version)  # N.NN, as pip sorts them
     assert fw.__version__ == fw.version
 
 
