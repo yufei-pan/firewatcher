@@ -2306,6 +2306,12 @@ class IncidentDispatcher(object):
 		with self.wake:
 			while self.captures and self.settings.filter_only and not _stop_requested:
 				self.wake.wait(STOP_LOOK)  # the handler of a stop only sets the flag
+		if _stop_requested:
+			# No timeout counts for more than its default at a stop, so that one fits into the time that the unit gives it (render_unit_file),
+			# whatever the config says since the unit was written.
+			default = Settings()
+			self.settings.llm_timeout = min(self.settings.llm_timeout, default.llm_timeout)
+			self.settings.ntfy_timeout = min(self.settings.ntfy_timeout, default.ntfy_timeout)
 		tell = self.settings.ntfy_timeout * (2 if self.settings.events_url else 1)  # a failed POST, then the ntfy push
 		until = time.monotonic() + max(self.settings.llm_timeout, tell) + CLOSE_SPARE
 		with self.wake:
@@ -2316,9 +2322,12 @@ class IncidentDispatcher(object):
 			self.wake.notify_all()
 		for thread in self.threads:
 			thread.join(max(0, until - time.monotonic()))
+		with self.wake:
+			late, self.captures = self.captures, []  # those that the model, or the events service, took too long for are told by their lines
+			self.owe([alert for alert in map(_untold_alert, late) if alert])
 		if self.owed and not self.threads[1].is_alive():  # else its push still hangs, on a share that does not answer say, as this one would
 			self._tell()
-		left = len(self.captures) + len(self.owed) + self.unlisted
+		left = len(self.owed) + self.unlisted if self.tells else len(late)
 		if left:
 			_journal(syslog.LOG_ERR, 'stopping with %d %s' % (left, 'alerts not sent' if self.tells else 'captures not analyzed'))
 		for alert in self.untold().get('owed', []) if self.tells else ():
@@ -2340,9 +2349,10 @@ class IncidentDispatcher(object):
 			except Exception as exc:
 				_journal(syslog.LOG_ERR, 'analysis worker error: %s' % exc, status='analysis worker error')
 			with self.wake:
-				# at once, so the position file always has it once: as a capture, or as owed
-				del self.captures[0]
-				self.owe([alert] if alert else [])
+				if self.captures:  # else a stop did not wait for this any longer (close)
+					# at once, so the position file always has it once: as a capture, or as owed
+					del self.captures[0]
+					self.owe([alert] if alert else [])
 				self.wake.notify_all()
 
 	def _judged(self, incident, behind):
@@ -3573,7 +3583,8 @@ def _lines_lost(old, new):
 	"""What a unit file's bytes set that its successor's text does not, a line each: a setting of which the successor lacks a word, and
 	the --config path where it is another one. No more of an ExecStart is said, nor the value of a variable or a credential: each can be a
 	secret. What firewatcher's own rules wrote is not named, as nobody should put it back (render_unit_file): RequiresMountsFor= and the
-	remote-fs.target in After=, which installs up to 1.83 wrote, TimeoutStopSec= and the mounts in After=, which follow the settings."""
+	remote-fs.target in After=, which installs up to 1.83 wrote, the TimeoutStopSec= of those up to 1.84, and the mounts in After=, which
+	follow the settings."""
 	kept = {}
 	for line in new.splitlines():
 		key, _equals, value = line.partition('=')
@@ -3627,8 +3638,10 @@ def render_unit_file(args, command=None):
 		'After=' + ' '.join(after),
 		'Wants=' + ' '.join(['network-online.target'] + asked),
 	]
-	tell = int(resolved.ntfy_timeout) * (2 if resolved.events_url else 1)
-	stop_sec = max(30, max(int(resolved.llm_timeout), tell) + tell + 15)  # what IncidentDispatcher.close() waits, and 10 s
+	# What a stop takes at the most, whatever the timeouts in the config are now or later (IncidentDispatcher.close), and 10 s: the model ends the
+	# capture it has, then one push is tried at the events service and at ntfy.
+	default = Settings()
+	stop_sec = default.llm_timeout + CLOSE_SPARE + 2 * default.ntfy_timeout + 10
 	lines.extend([
 		'',
 		'[Service]',

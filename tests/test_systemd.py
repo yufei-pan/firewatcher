@@ -64,7 +64,7 @@ def test_render_unit_file_has_the_unit_settings_and_names_only_the_config():
     assert 'KillSignal=SIGINT' in unit
     assert 'ExecReload=/bin/kill -HUP $MAINPID' in unit
     assert 'Restart=always' in unit
-    assert 'TimeoutStopSec=85' in unit
+    assert 'TimeoutStopSec=95' in unit
     assert '--config' in unit
     assert exec_start_words(unit) == ['/usr/local/bin/firewatcher', '--config', fw.DEFAULT_CONFIG_PATH]
     assert unit.strip().endswith('WantedBy=multi-user.target')
@@ -973,7 +973,7 @@ def test_an_install_names_what_the_unit_it_replaces_had_and_the_new_one_has_not(
     argv = ['--install-service', '--no-enable', P]
     assert fw.install_service(parse_cli(argv), systemd_available=True, unit_dir=str(unit.parent), command=['/bin/sh'], systemctl=ok_systemctl) == 0
     # (not the RequiresMountsFor= and the remote-fs.target, which 1.83 wrote and 1.84 means to be gone, nor the TimeoutStopSec=, which
-    # follows the settings)
+    # followed the settings up to 1.84)
     had = ['--config /etc/site.conf', 'UMask=0027', 'User=nobody', 'Environment=...', 'ExecStartPre=...', 'Environment=...', 'SetCredential=...']
     assert capsys.readouterr().err == ''.join('The unit it replaces had %s, and this one has not\n' % line for line in had) + (
         'To keep a line of your own across installs, put it into a drop-in: systemctl edit -- firewatcher.service\n')

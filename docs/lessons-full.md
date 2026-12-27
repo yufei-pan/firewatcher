@@ -270,3 +270,9 @@ entries go last, in the same commit as the change:
 - Why we had to change: a journald that is told to keep nothing (`Storage=none`) runs, takes every line and passes it on to the syslog daemon. firewatcher followed its journal, in which nothing ever came, and never looked at the file that had all of it; `journalctl` gives the same empty answer and exit status 0 as for a quiet journal (systemd 257).
 - Original design was wrong because: it asked whether the program that keeps the journal runs, in place of what it wanted to know, whether there is a journal.
 - Lesson: when a source is chosen by whether it is there, look for the thing that will be read, not for the program that usually makes it. A look that is refused says nothing about it, and does not count as "not there".
+
+## 2026-12-27 firewatcher 1.85: a stop has one length, whatever the timeouts in the config are
+- Changed: at a stop, a timeout above its default counts as the default (60 seconds for the model, 10 for a push or an event), and the unit has `TimeoutStopSec=95` for every config. The end of an input (`--filter-only`) no longer shares that bound: it waits until every capture was judged.
+- Why we had to change: the unit held a time worked out from the timeouts at the install. One that was raised in the config afterwards outgrew it, and systemd then ended a stop before its last push. And the end of an input, for which nobody waits, was cut like a stop.
+- Original design was wrong because: a number that follows from the settings was copied into a file that no change of the settings reaches, and one bound was used for two waits, only one of which somebody else ends.
+- Lesson: when a supervisor holds a bound for you, keep inside a fixed one, rather than work out its bound from settings that change without it. Give a wait that nobody ends from outside no share in that bound.

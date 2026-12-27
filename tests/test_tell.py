@@ -336,7 +336,7 @@ def test_nothing_else_waits_as_the_end_of_an_input_does(tmp_path, monkeypatch, s
     for thread in worker.threads:
         thread.join(5)
     assert 0.5 <= took < 5 and asked == ['P0']
-    assert any('stopping with 2 alerts not sent' in line for line in server.records)
+    assert [title for _at, title, _body in server.pushes] == ['box: P0 and 1 more']  # by their lines, without the model
 
 
 def test_a_stop_ends_in_the_time_the_unit_gives_it(tmp_path, monkeypatch, server):
@@ -360,12 +360,49 @@ def test_a_stop_ends_in_the_time_the_unit_gives_it(tmp_path, monkeypatch, server
         started = time.monotonic()
         worker.close()
         assert time.monotonic() - started < waits + fw.CLOSE_SPARE
-    given = settings(tmp_path, LLM + 'timeout = 100\n' + NOTIFY.replace('timeout = 2', 'timeout = 20') + EVENTS)
-    assert '\nTimeoutStopSec=%d\n' % (100 + 40 + fw.CLOSE_SPARE + 10) in fw.render_unit_file(given, command=['/bin/sh'])
+    for given in (given, settings(tmp_path, LLM + 'timeout = 100\n' + NOTIFY.replace('timeout = 2', 'timeout = 20') + EVENTS)):
+        assert '\nTimeoutStopSec=95\n' in fw.render_unit_file(given, command=['/bin/sh'])
 
 
-@pytest.mark.parametrize('hangs, left', [('call_llm', ['P0', 'P1']), ('send_ntfy', ['P0'])], ids=['the model', 'ntfy'])
-def test_a_stop_goes_on_without_a_call_that_hangs_and_names_what_it_leaves(tmp_path, monkeypatch, server, hangs, left):
+@pytest.mark.parametrize('events', [False, True], ids=['the model and ntfy', 'the events service'])
+def test_a_stop_waits_no_longer_for_a_timeout_that_was_raised_after_the_install(tmp_path, monkeypatch, server, events):
+    # systemd ends a stop after the time that the unit was written with, last push or not; up to 1.84 a raised timeout outgrew that
+    class Quick(fw.Settings):
+        def __init__(self):
+            super().__init__()
+            self.llm_timeout = self.ntfy_timeout = 1
+
+    gate, waits = threading.Event(), []
+
+    def hang(seconds):
+        waits.append(seconds)
+        gate.wait(seconds)
+        raise RuntimeError('no answer')
+
+    given = settings(tmp_path, (NOTIFY + EVENTS if events else LLM + 'timeout = 20\n' + NOTIFY).replace('timeout = 2\n', 'timeout = 20\n'))
+    monkeypatch.setattr(fw, 'Settings', Quick)
+    monkeypatch.setattr(fw, 'CLOSE_SPARE', 0.5)
+    monkeypatch.setattr(fw, '_append_note', lambda path, text: None)
+    monkeypatch.setattr(fw, 'call_llm', lambda settings, incident: hang(settings.llm_timeout))
+    monkeypatch.setattr(fw, 'send_ntfy', lambda *args: hang(args[-1]))
+    monkeypatch.setattr(fw, 'post_event', lambda *args: hang(args[-1]))
+    worker = fw.IncidentDispatcher(given)
+    worker.full_at = time.monotonic() + 10000  # the limit holds the kill back until the stop
+    worker.submit(finished())
+    worker.owe([kill_alert()])
+    until(lambda: waits == [20])
+    monkeypatch.setattr(fw, '_stop_requested', True)
+    started = time.monotonic()
+    worker.close()
+    took = time.monotonic() - started
+    gate.set()
+    for thread in worker.threads:
+        thread.join(5)
+    assert took < 8 and waits == ([20, 1, 1] if events else [20, 1])
+
+
+@pytest.mark.parametrize('hangs, waiting', [('call_llm', ['P0', 'P1']), ('send_ntfy', ['P0'])], ids=['the model', 'ntfy'])
+def test_a_stop_goes_on_without_a_call_that_hangs_and_tells_or_names_what_waits(tmp_path, monkeypatch, server, hangs, waiting):
     # past every timeout, as a read of a capture on a share that does not answer
     gate, calls = threading.Event(), []
     monkeypatch.setattr(fw, 'CLOSE_SPARE', 0.3)
@@ -374,7 +411,7 @@ def test_a_stop_goes_on_without_a_call_that_hangs_and_names_what_it_leaves(tmp_p
     monkeypatch.setattr(fw, hangs, lambda *args: calls.append(1) or gate.wait(20) and {'title': 't', 'summary': 's', 'notify': False})
     text = (LLM if hangs == 'call_llm' else '[llm]\n') + 'timeout = 1\n' + NOTIFY.replace('timeout = 2', 'timeout = 1')
     worker = fw.IncidentDispatcher(settings(tmp_path, text))
-    for pattern in left:
+    for pattern in waiting:
         worker.submit(finished(pattern=pattern))
     until(lambda: calls)
     started = time.monotonic()
@@ -385,7 +422,10 @@ def test_a_stop_goes_on_without_a_call_that_hangs_and_names_what_it_leaves(tmp_p
     for thread in worker.threads:
         thread.join(5)
     assert took < 5 and len(calls) == 1
-    assert named == ['stopping with %d alerts not sent' % len(left)] + ['not told before the end: box: %s, /tmp/cap.log' % pattern for pattern in left]
+    # what the model has or had not got to yet is told by its lines; up to 1.84 it was left for the next start, which knows of it
+    # only from a position file
+    assert named == ([] if hangs == 'call_llm' else ['stopping with 1 alerts not sent', 'not told before the end: box: P0, /tmp/cap.log'])
+    assert [title for _at, title, _body in server.pushes] == (['box: P0 and 1 more'] if hangs == 'call_llm' else [])
 
 
 def test_a_stop_tells_the_kill_that_the_limit_held_back_while_the_model_hangs(tmp_path, monkeypatch, server):
@@ -404,7 +444,7 @@ def test_a_stop_tells_the_kill_that_the_limit_held_back_while_the_model_hangs(tm
     gate.set()
     for thread in worker.threads:
         thread.join(5)
-    assert [title for _at, title, _body in server.pushes] == ['box: *Killed process*']
+    assert [title for _at, title, _body in server.pushes] == ['box: *Killed process* and 1 more']
 
 
 ALONE = '[notify]\n' + EVENTS  # no ntfy beside the events service
