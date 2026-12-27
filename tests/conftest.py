@@ -70,8 +70,7 @@ def isolated_firewatcher_config(tmp_path, monkeypatch):
     monkeypatch.setattr(fw, 'DEFAULT_FALLBACK_FOLDER', str(tmp_path / 'fallback') + os.sep)
     monkeypatch.setattr(fw, 'DEFAULT_PATTERNS_DIR', str(tmp_path / 'patterns.d'))
     monkeypatch.setattr(fw, 'DEFAULT_POSITION_FILE', str(tmp_path / 'journal.position'))
-    # no journald unless a test says so, whatever runs on the machine running the tests
-    monkeypatch.setattr(fw, 'JOURNALD_SOCKET', str(tmp_path / 'journald.socket'))
+    # no journal unless a test says so, whatever runs on the machine running the tests
     monkeypatch.setattr(fw, 'JOURNALD_STDOUT', str(tmp_path / 'journald.stdout'))
     # in no unit, whatever cgroup the tests run in (a stream's header names none unless a test says so)
     monkeypatch.setattr(fw, '_PROC_SELF_CGROUP', str(tmp_path / 'cgroup'))
@@ -226,7 +225,7 @@ def file_size_limit(size):
 def use_journal(monkeypatch):
     """A host with journalctl on PATH and journald running."""
     monkeypatch.setattr(fw.shutil, 'which', lambda name: '/usr/bin/journalctl' if name == 'journalctl' else None)
-    monkeypatch.setattr(fw, '_journald_present', lambda: True)
+    monkeypatch.setattr(fw, '_journal_kept', lambda: True)
 
 
 def write_log(tmp_path, text, name='src.log'):

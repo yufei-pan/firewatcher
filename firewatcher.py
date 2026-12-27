@@ -66,8 +66,7 @@ MESSAGE_INDENT_MAX = 128
 MESSAGE_LINES_MAX = 10000
 # Reads failing this many times in a row (a closed pipe) end the run instead of spinning on the error.
 MAX_READ_ERRORS = 100
-# journald's socket, there while journald runs, and the folders it keeps journal files in.
-JOURNALD_SOCKET = '/run/systemd/journal/socket'
+# The folders journald keeps journal files in, most in a folder of the host's id.
 JOURNAL_DIRS = ('/var/log/journal', '/run/log/journal')
 # journald's stream socket (what a service's output is written to): when this process's stdout or stderr is connected to it,
 # firewatcher puts a stream of its own, opened under its identifier, in that place (_tag_own_output).
@@ -4043,7 +4042,7 @@ def build_parser():
 					 'Other files load fnmatch (bash like) patterns with * wildcards added at both ends. '
 					 'A directory (such as /etc/firewatcher/patterns.d) loads every non-hidden pattern file inside it. '
 					 'Optional for --install-service / --print-unit (defaults to /etc/firewatcher/patterns.d) and --uninstall-service.')
-	parser.add_argument('--log-file', type=str, help='Path to the log file to monitor. Default: the journal (journalctl) when journald runs, else /var/log/syslog, else /var/log/messages.')
+	parser.add_argument('--log-file', type=str, help='Path to the log file to monitor. Default: the journal (journalctl) when one is kept, else /var/log/syslog, else /var/log/messages.')
 	# Never implemented; still accepted so existing units that pass it keep starting.
 	parser.add_argument('--workers', type=int, default=1, help=argparse.SUPPRESS)
 	parser.add_argument('-t','--capture-time', type=int, default=None, help='Time in seconds to capture logs after a match (0 counts as 1). Default: 300 seconds.')
@@ -4713,14 +4712,18 @@ def _journal_can_resume(journalctl):
 	return probe.returncode == 0
 
 
-def _journald_present():
-	"""True when journald runs here, or its journal files are here (such as a host journal mounted into a container)."""
-	if os.path.exists(JOURNALD_SOCKET):
-		return True
+def _journal_kept():
+	"""Whether a journal is kept here: a file of one is in its folders (such as a host's, mounted into a container), or this user may not look.
+	That journald runs does not say so: it makes a file as it starts, but none where it is told to keep nothing (Storage=none), and
+	journalctl answers there as it does for a journal that is quiet (systemd 257)."""
 	for folder in JOURNAL_DIRS:
 		try:
-			if os.listdir(folder):
-				return True
+			for name in os.listdir(folder):
+				inside = os.path.join(folder, name)
+				if name.endswith('.journal') or os.path.isdir(inside) and any(each.endswith('.journal') for each in os.listdir(inside)):
+					return True
+		except PermissionError:
+			return True
 		except OSError:
 			pass
 	return False
@@ -4745,7 +4748,7 @@ def log_source_command(args):
 		journal.append('--follow')
 	has_journalctl = shutil.which('journalctl') is not None
 	# journalctl on PATH alone is not enough: a host can have it installed while another init and syslog run.
-	if has_journalctl and _journald_present():
+	if has_journalctl and _journal_kept():
 		return journal
 	if os.path.exists('/var/log/syslog'):
 		return file_pre + ['/var/log/syslog']

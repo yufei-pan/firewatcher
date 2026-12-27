@@ -1,3 +1,8 @@
+import errno
+import os
+
+import pytest
+
 import firewatcher as fw
 from conftest import P, exec_start_words, fake_exists, install_over, parse_cli, use_journal
 
@@ -79,17 +84,34 @@ def test_journalctl_without_journald_falls_back_to_syslog_files(monkeypatch):
     assert fw.log_source_command(parse_cli(['p.txt']))[0] == 'journalctl'
 
 
-def test_journald_is_present_with_its_socket_or_journal_files(tmp_path, monkeypatch):
-    assert not fw._journald_present()
-    journal = tmp_path / 'journal'
-    journal.mkdir()
-    assert not fw._journald_present()
-    (journal / 'machine-id').mkdir()
-    assert fw._journald_present()
-    monkeypatch.setattr(fw, 'JOURNAL_DIRS', ())
-    assert not fw._journald_present()
-    (tmp_path / 'journald.socket').write_text('')
-    assert fw._journald_present()
+@pytest.mark.parametrize('name', ['system.journal', '0123456789abcdef0123456789abcdef/system.journal'])
+def test_a_journal_is_kept_where_a_file_of_it_is(tmp_path, monkeypatch, name):
+    # a journald told to keep nothing (Storage=none) leaves the folders empty; up to 1.84 firewatcher followed that journal, in which
+    # nothing ever comes, beside a syslog file that had it all
+    monkeypatch.setattr(fw.shutil, 'which', lambda name: '/usr/bin/journalctl')
+    monkeypatch.setattr(fw.os.path, 'exists', fake_exists(messages=True))
+    file = tmp_path / 'journal' / name
+    for step in (lambda: None, lambda: file.parent.mkdir(parents=True), lambda: (file.parent / 'notes.txt').write_text('')):
+        step()
+        assert fw.log_source_command(parse_cli(['p.txt'])) == ['tail', '-n', '20', '-F', '/var/log/messages']
+    file.write_bytes(b'')
+    assert fw.log_source_command(parse_cli(['p.txt']))[0] == 'journalctl'
+
+
+def test_a_journal_that_this_user_may_not_look_for_counts_as_kept(tmp_path, monkeypatch):
+    # /run/log/journal/ID is for root and the group systemd-journal: journalctl then says what is missing
+    folder = tmp_path / 'journal' / '0123456789abcdef0123456789abcdef'
+    folder.mkdir(parents=True)
+    real_listdir = os.listdir
+
+    def listdir(path):
+        if str(path) == str(folder):
+            raise PermissionError(errno.EACCES, 'Permission denied', str(path))
+        return real_listdir(path)
+
+    assert not fw._journal_kept()
+    monkeypatch.setattr(fw.os, 'listdir', listdir)
+    assert fw._journal_kept()
 
 
 def test_an_empty_tail_lines_flag_is_not_passed_as_in_the_config(tmp_path, monkeypatch):

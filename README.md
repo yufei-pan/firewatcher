@@ -2,7 +2,7 @@
 
 Watch a log stream (journald, syslog, or any file) for incident patterns, then persist a window of surrounding messages to a durable location — including a network filesystem — so the record survives even if the machine later dies.
 
-The watcher reads the journal with `journalctl --follow` when journald runs on the host (or its journal files are there, such as a host journal mounted into a container: see [Its own lines](#its-own-lines) for how it tells its own lines there; what a container runtime writes into that journal for a container, such as docker's journald log driver, is the runtime's own entry, so set the tag there: `docker run --log-driver=journald --log-opt tag=firewatcher`). Otherwise it follows `/var/log/syslog`, then `/var/log/messages`, even when `journalctl` is installed; `--log-file` picks a file. With no syslog file either, it falls back to `journalctl`. Running the daemon does not require systemd; only `--install-service` / `--uninstall-service` do.
+The watcher reads the journal with `journalctl --follow` when there is one: when a file of it is in `/var/log/journal` or `/run/log/journal`, which journald makes as it starts (or a host's, mounted into a container: see [Its own lines](#its-own-lines) for how it tells its own lines there; what a container runtime writes into that journal for a container, such as docker's journald log driver, is the runtime's own entry, so set the tag there: `docker run --log-driver=journald --log-opt tag=firewatcher`). Otherwise it follows `/var/log/syslog`, then `/var/log/messages`, even when `journalctl` is installed; `--log-file` picks a file. With no syslog file either, it falls back to `journalctl`. So it reads the syslog file where journald is told to keep nothing (`Storage=none`), but not while files of an earlier journal are still there: name the log file with `--log-file` then. Running the daemon does not require systemd; only `--install-service` / `--uninstall-service` do.
 
 Everything but [resuming after a restart](#resuming-after-a-restart) works with every source: the compressed context before a match, leaving out context already captured, the free-space floor, SIGHUP reload, and LLM analysis and pushes. Resuming needs the journal; with a log file, firewatcher reads the last `--tail-lines` lines at every start, as before.
 
@@ -158,7 +158,7 @@ A log file that firewatcher's own output is written into directly (`StandardOutp
 | Flag | Description |
 |------|-------------|
 | `pattern_file …` | Pattern files or directories |
-| `--log-file` | Log file to follow (default: the journal when journald runs, else `/var/log/syslog`, else `/var/log/messages`) |
+| `--log-file` | Log file to follow (default: the journal when one is kept, else `/var/log/syslog`, else `/var/log/messages`) |
 | `-t`, `--capture-time` | Seconds of context after a match (default: 300; 0 counts as 1) |
 | `--capture-time-max` | Longest one capture may run, in seconds (default: 3600; 0 = no limit) |
 | `-o`, `--output-folder` | Where to write captures (default: `/var/log/captured_messages/`) |

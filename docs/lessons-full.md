@@ -264,3 +264,9 @@ entries go last, in the same commit as the change:
 - Why we had to change: from 1.84 one event tells all the lines that wait (under the limit, or after a failure), with the `path`, `pattern` and `excerpt` of the first. A program that files events by their capture had no way to tell that the others were in it.
 - Original design was wrong because: when one message came to stand for several things, only its text was made to hold them all; the fields for programs were left as they were made for one.
 - Lesson: when messages are merged, go through every field and ask whose it now is. Where a field can name only one of several, keep it for the first, and add a list of them all beside it, on every message, so that a reader needs only the list.
+
+## 2026-12-27 firewatcher 1.85: the journal is read where one is kept, not where journald runs
+- Changed: which log is read by default is decided by a journal file in `/var/log/journal` or `/run/log/journal` (or a folder there that this user may not look into). journald's socket no longer counts, nor does an empty folder. Without such a file, `/var/log/syslog` or `/var/log/messages` is followed.
+- Why we had to change: a journald that is told to keep nothing (`Storage=none`) runs, takes every line and passes it on to the syslog daemon. firewatcher followed its journal, in which nothing ever came, and never looked at the file that had all of it; `journalctl` gives the same empty answer and exit status 0 as for a quiet journal (systemd 257).
+- Original design was wrong because: it asked whether the program that keeps the journal runs, in place of what it wanted to know, whether there is a journal.
+- Lesson: when a source is chosen by whether it is there, look for the thing that will be read, not for the program that usually makes it. A look that is refused says nothing about it, and does not count as "not there".

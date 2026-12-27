@@ -755,7 +755,7 @@ class Daemon(object):
         if stop_taken_by is None:
             # as on a journald host, whatever runs on the machine running the tests
             argv = ['-c', 'import sys; sys.path.insert(0, sys.argv[1]); import firewatcher as fw; '
-                    'fw._journald_present, fw._uptime = (lambda: True), (lambda: 864000.0); sys.exit(fw.main(sys.argv[2:]))', str(ROOT)] + argv
+                    'fw._journal_kept, fw._uptime = (lambda: True), (lambda: 864000.0); sys.exit(fw.main(sys.argv[2:]))', str(ROOT)] + argv
         else:
             argv = ['-c', LAUNCH, str(ROOT), stop_taken_by, str(int(signal.SIGTERM))] + argv
         proc = subprocess.Popen(
