@@ -364,8 +364,9 @@ def test_a_stop_ends_in_the_time_the_unit_gives_it(tmp_path, monkeypatch, server
         assert '\nTimeoutStopSec=95\n' in fw.render_unit_file(given, command=['/bin/sh'])
 
 
+@pytest.mark.parametrize('comes', ['before the end', 'while the end of a journalctl that died is waited for'])
 @pytest.mark.parametrize('events', [False, True], ids=['the model and ntfy', 'the events service'])
-def test_a_stop_waits_no_longer_for_a_timeout_that_was_raised_after_the_install(tmp_path, monkeypatch, server, events):
+def test_a_stop_waits_no_longer_for_a_timeout_that_was_raised_after_the_install(tmp_path, monkeypatch, server, events, comes):
     # systemd ends a stop after the time that the unit was written with, last push or not; up to 1.84 a raised timeout outgrew that
     class Quick(fw.Settings):
         def __init__(self):
@@ -391,7 +392,10 @@ def test_a_stop_waits_no_longer_for_a_timeout_that_was_raised_after_the_install(
     worker.submit(finished())
     worker.owe([kill_alert()])
     until(lambda: waits == [20])
-    monkeypatch.setattr(fw, '_stop_requested', True)
+    if comes == 'before the end':
+        monkeypatch.setattr(fw, '_stop_requested', True)
+    else:
+        threading.Timer(0.3, setattr, (fw, '_stop_requested', True)).start()
     started = time.monotonic()
     worker.close()
     took = time.monotonic() - started
@@ -399,6 +403,26 @@ def test_a_stop_waits_no_longer_for_a_timeout_that_was_raised_after_the_install(
     for thread in worker.threads:
         thread.join(5)
     assert took < 8 and waits == ([20, 1, 1] if events else [20, 1])
+
+
+def test_a_stop_names_the_captures_that_the_events_service_did_not_get(tmp_path, monkeypatch, server):
+    # one whose lines were all told, as a kill's are, is not told again by the last push: up to 1.84 it was counted ("stopping with N alerts
+    # not sent"), not named
+    gate, calls = threading.Event(), []
+    monkeypatch.setattr(fw, 'CLOSE_SPARE', 0.3)
+    monkeypatch.setattr(fw, '_stop_requested', True)
+    monkeypatch.setattr(fw, 'post_event', lambda url, token, event, timeout: (calls.append(event['paths']), len(calls) > 1 or gate.wait(20)))
+    worker = fw.IncidentDispatcher(settings(tmp_path, '[llm]\ntimeout = 1\n' + ALONE + 'timeout = 1\n'))
+    for path, more in (('/c/a.log', {'untold': {}}), ('/c/b.log', {}), (None, {'untold': {}})):
+        worker.submit(finished(path, **more))
+    until(lambda: calls)
+    worker.close()
+    named = [line.split('firewatcher-self ')[1] for line in server.records if 'not sent' in line]
+    gate.set()
+    for thread in worker.threads:
+        thread.join(5)
+    assert named == ['event post failed: firewatcher ends; not sent: ' + of for of in ('/c/a.log', fw.NO_CAPTURE)]
+    assert calls == [['/c/a.log'], ['/c/b.log']]  # the last push has the lines that nothing told yet
 
 
 @pytest.mark.parametrize('hangs, waiting', [('call_llm', ['P0', 'P1']), ('send_ntfy', ['P0'])], ids=['the model', 'ntfy'])
@@ -504,7 +528,7 @@ def test_an_event_names_the_captures_of_all_that_it_tells(tmp_path, server):
     # as many as wait by name, with lines and paths as long as they come, stay far below 64 KiB
     del server.events[:]
     path = tmp_path / 'cap.log'
-    path.write_text('\u6f22' * 30000)
+    path.write_text('\u6f22' * 30000, encoding='utf-8')
     long_ones = [kill_alert('\u6f22' * 4000, 'P%d' % n, incident=finished('/mnt/%s/%d.log' % ('d' * 200, n) if n else path)) for n in range(fw.ALERTS_LISTED)]
     tell(given, alerts=long_ones)
     ((_at, event),) = server.events

@@ -31,7 +31,7 @@ import syslog
 import threading
 import zlib
 
-version = '1.84'
+version = '1.85'
 __version__ = version
 
 DEFAULT_OUTPUT_FOLDER = '/var/log/captured_messages/'
@@ -2300,9 +2300,9 @@ class IncidentDispatcher(object):
 		with self.wake:
 			while self.captures and self.settings.filter_only and not _stop_requested:
 				self.wake.wait(STOP_LOOK)  # the handler of a stop only sets the flag
-		if _stop_requested:
-			# No timeout counts for more than its default at a stop, so that one fits into the time that the unit gives it (render_unit_file),
-			# whatever the config says since the unit was written.
+		if _stop_requested or not self.settings.filter_only:
+			# No timeout counts for more than its default, so that a stop fits into the time that the unit gives it (render_unit_file), whatever the
+			# config says since the unit was written: one that comes while the end of a journalctl that died is waited for here, too.
 			default = Settings()
 			self.settings.llm_timeout = min(self.settings.llm_timeout, default.llm_timeout)
 			self.settings.ntfy_timeout = min(self.settings.ntfy_timeout, default.ntfy_timeout)
@@ -2319,6 +2319,9 @@ class IncidentDispatcher(object):
 		with self.wake:
 			late, self.captures = self.captures, []  # those that the model, or the events service, took too long for are told by their lines
 			self.owe([alert for alert in map(_untold_alert, late) if alert])
+		for incident in late if self.settings.events_url else ():
+			if not incident['untold']:  # its lines were told, but the events service gets no event of its end
+				_journal(syslog.LOG_ERR, 'event post failed: firewatcher ends; not sent: %s' % (incident['path'] or NO_CAPTURE), status='event post failed')
 		if self.owed and not self.threads[1].is_alive():  # else its push still hangs, on a share that does not answer say, as this one would
 			self._tell()
 		left = len(self.owed) + self.unlisted if self.tells else len(late)
@@ -3632,8 +3635,9 @@ def render_unit_file(args, command=None):
 		'After=' + ' '.join(after),
 		'Wants=' + ' '.join(['network-online.target'] + asked),
 	]
-	# What a stop takes at the most, whatever the timeouts in the config are now or later (IncidentDispatcher.close), and 10 s: the model ends the
-	# capture it has, then one push is tried at the events service and at ntfy.
+	# What a stop takes while no server answers, whatever the timeouts in the config are now or later (IncidentDispatcher.close), and 10 s: the
+	# model ends the capture it has, then one last push is tried at the events service and at ntfy. A server that is slow to refuse can make it
+	# take longer, as what is refused goes once more.
 	default = Settings()
 	stop_sec = default.llm_timeout + CLOSE_SPARE + 2 * default.ntfy_timeout + 10
 	lines.extend([

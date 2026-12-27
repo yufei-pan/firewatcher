@@ -371,9 +371,9 @@ def test_a_stop_lets_the_model_end_the_capture_it_has_and_no_other(tmp_path, mon
         worker.submit(incident(pattern='P%s' % index, line='line %s' % index))
     until(lambda: asked == ['P0'])
     monkeypatch.setattr(fw, '_stop_requested', stop)
-    threading.Timer(0.3, gate.set).start()
+    threading.Thread(target=lambda: (until(lambda: worker.closing), gate.set()), daemon=True).start()
     worker.close()
-    if not stop:  # --filter-only over a file: nobody waits for the end, and the analysis is what was asked for
+    if not stop:  # a journalctl that died, say
         assert asked == ['P0', 'P1', 'P2'] and not any('skipped' in item[1] for item in records) and not pushes
         return
     assert asked == ['P0'] and sum('analysis skipped, firewatcher stops' in item[1] for item in records) == 2
