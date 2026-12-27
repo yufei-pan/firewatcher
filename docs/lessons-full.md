@@ -252,3 +252,9 @@ entries go last, in the same commit as the change:
 - Why we had to change: one slip in that file and a reload took away the rule by which a kill is told whatever a model says. One line in the journal said so, and `systemctl reload` ended as if all were well.
 - Original design was wrong because: it treated a reload as a start. A start has nothing better to go on with; a reload has the set that worked.
 - Lesson: when new settings cannot be used, keep the ones in use, part by part, and say so. Fall back to none only where there is nothing to keep.
+
+## 2026-12-27 firewatcher 1.85: an event that is refused loses its excerpt before its lines
+- Changed: an event that the events service refuses (an HTTP 4xx but 429) goes once more at once with an empty `excerpt`, whether it tells lines of `always_notify` or a finished capture. Only an event of such lines that is refused again, and that ntfy does not get, then goes without the lines.
+- Why we had to change: 1.84 dropped the excerpt and the lines together, so a filter that blocks one line around a kill, or a service that takes no more than so many bytes, cost the kill its text too; and a finished capture that was refused was not posted at all.
+- Original design was wrong because: it took the event for one piece of text, though its parts are of unequal worth: the lines are what the event is for, the excerpt is context, most of the bytes, and holds whatever anybody logged around the match.
+- Lesson: when a message that carries its context is refused, drop the context before the message, one part at a time in the order of least need, and say in the log which part went.

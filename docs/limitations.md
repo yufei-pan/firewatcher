@@ -219,10 +219,3 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Revisit when: an operator meets it.
 - Approved: chief's decision C1373, 2026-12-25, not the user's words. To undo, the user says: "never delete a capture by a
   clock that jumped".
-
-### An events service that refuses an event gets it once more without any of its text
-- Kind: deferred
-- What the operator sees: where a filter in front of the service blocks a line of the excerpt (an HTTP 4xx but 429), the second
-  try drops the lines that matched too, though they alone might have passed. The capture has all of it.
-- Why: which part of an event was refused, the answer does not say.
-- Revisit when: the next version (1.85): the excerpt goes first, the lines only after that.

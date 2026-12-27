@@ -452,6 +452,51 @@ def test_what_a_server_refuses_without_its_text_too_stays_owed(tmp_path, monkeyp
     assert any('not told before the end: box: P, /tmp/cap.log' in line for line in server.records)
 
 
+def filtered(tmp_path, monkeypatch, blocks, answer='HTTP 413 from http://127.0.0.1:1'):
+    """(a capture with a line that a filter blocks beside its kill, the events that were tried): the service answers so to each event that
+    holds what blocks says."""
+    path, tries = tmp_path / 'cap.log', []
+    path.write_text('header\n${jndi:x}\n%s\n' % kill(1))
+
+    def post(url, token, event, timeout):
+        tries.append(event)
+        if blocks in str(event):
+            raise RuntimeError(answer)
+
+    monkeypatch.setattr(fw, 'post_event', post)
+    return path, tries
+
+
+@pytest.mark.parametrize('config, always', [(ALONE, True), (NOTIFY + EVENTS, True), (ALONE, False)],
+                         ids=['the events service alone', 'beside ntfy', 'a finished capture'])
+def test_an_event_that_is_refused_goes_once_more_without_its_excerpt(tmp_path, monkeypatch, server, config, always):
+    # up to 1.84 an alert then went without a word of the log, or to ntfy, and a finished capture not at all
+    path, tries = filtered(tmp_path, monkeypatch, 'jndi')
+    capture, given = finished(path, line=kill(1)), settings(tmp_path, config)
+    worker = tell(given, alerts=[kill_alert(kill(1), incident=capture)]) if always else tell(given, capture)
+    first, again = tries
+    assert 'jndi' in first['excerpt'] and again == dict(first, excerpt='')
+    assert again['body'] == '%s\n%s' % (kill(1), path) and again['path'] == str(path) and again['push'] is always
+    assert not worker.owed and not server.pushes
+    assert [line for line in server.records if 'refused' in line] == [
+        'firewatcher-self event refused: HTTP 413 from http://127.0.0.1:1; once more without the excerpt: box: HIT']
+
+
+def test_an_event_that_is_refused_for_its_lines_too_goes_without_any_text_after_that(tmp_path, monkeypatch, server):
+    path, tries = filtered(tmp_path, monkeypatch, 'Killed')
+    worker = tell(settings(tmp_path, ALONE), alerts=[kill_alert(kill(1), incident=finished(path))])
+    assert [(bool(event['excerpt']), kill(1) in event['body'], event['path']) for event in tries] == [
+        (True, True, str(path)), (False, True, str(path)), (False, False, None)]
+    assert not worker.owed
+
+
+@pytest.mark.parametrize('answer', ['HTTP 429 from http://127.0.0.1:1', 'HTTP 503 from http://127.0.0.1:1', 'refused (http://127.0.0.1:1)'])
+def test_an_event_that_fails_for_another_reason_is_not_tried_again_at_once(tmp_path, monkeypatch, server, answer):
+    path, tries = filtered(tmp_path, monkeypatch, 'jndi', answer)
+    tell(settings(tmp_path, ALONE), finished(path, line=kill(1)))
+    assert len(tries) == 1 and any('; not sent: %s' % path in line for line in server.records)
+
+
 def test_a_capture_that_cannot_be_read_in_time_costs_its_event_the_excerpt_and_no_more(tmp_path, monkeypatch, server):
     # on a share that does not answer; every later alert waited behind it
     gate = threading.Event()

@@ -1923,6 +1923,12 @@ def _http_error_reason(exc, url, detail=None):
 	return reason
 
 
+def _is_refusal(failure):
+	"""Whether a failure (_http_error_reason) is the server's no to this one request, which may be for what it holds: HTTP 4xx, but for 429,
+	the server's limit."""
+	return re.match('HTTP 4(?!29)', failure) is not None
+
+
 def _within(seconds, call, *args):
 	"""call(*args), a request, or RuntimeError when it is not done within that many seconds: a socket's own timeout is for each
 	wait for data, not for all of them. It runs on a thread of its own, which nothing waits for afterwards."""
@@ -2425,11 +2431,11 @@ class IncidentDispatcher(object):
 		body = '\n'.join(_shared(lines, most))
 
 		def refused(send):
-			"""Why send did not get it through, None where it did. A refusal (HTTP 4xx, but 429, the server's limit) may be for what one line
-			holds, by a filter in front of the server. Every later push would hold that line too, and none would ever go: so this one goes
-			once more, without a word of the log, which a capture's name is too."""
+			"""Why send did not get it through, None where it did. A refusal may be for what one line holds, by a filter in front of the server.
+			Every later push would hold that line too, and none would ever go: so this one goes once more, without a word of the log, which a
+			capture's name is too."""
 			failure = send(first, title, body)
-			if failure and re.match('HTTP 4(?!29)', failure):
+			if failure and _is_refusal(failure):
 				_journal(syslog.LOG_ERR, 'refused: %s; once more without the text: %s' % (failure, title), status='an alert was refused')
 				failure = send(dict(first, pattern='', path=''), '%s: %d alert(s)' % (first['hostname'], len(alerts) + unlisted),
 							   'The server refused their text (%s); the journal and the captures hold it.' % failure[:len('HTTP 4xx')])
@@ -2462,12 +2468,14 @@ class IncidentDispatcher(object):
 		return None
 
 	def _post_event(self, alert, title, body):
-		"""POST an alert, or a finished capture; None when accepted, else the reason it was not."""
+		"""POST an alert, or a finished capture; None when accepted, else the reason it was not. One that is refused goes once more without
+		the excerpt: it is most of an event and any line around the match, so it is what a filter in front of the server, or its limit of
+		size, stops first."""
 		try:
 			excerpt = ''
 			with contextlib.suppress(RuntimeError):  # not read in time, on a share that does not answer: the event goes without it
 				excerpt = _within(self.settings.ntfy_timeout, _event_excerpt, alert)
-			post_event(self.settings.events_url, self.settings.events_token, {
+			event = {
 				'source': 'firewatcher',
 				'version': version,
 				'host': alert['hostname'],
@@ -2479,7 +2487,15 @@ class IncidentDispatcher(object):
 				'excerpt': excerpt,
 				'path': _as_utf8(alert['path']) if alert['path'] else None,
 				'time': datetime.datetime.now().astimezone().isoformat(),
-			}, self.settings.ntfy_timeout)
+			}
+			server = self.settings.events_url, self.settings.events_token
+			try:
+				post_event(*server, event, self.settings.ntfy_timeout)
+			except RuntimeError as exc:
+				if not excerpt or not _is_refusal(str(exc)):
+					raise
+				_journal(syslog.LOG_WARNING, 'event refused: %s; once more without the excerpt: %s' % (exc, title), status='an event was refused')
+				post_event(*server, dict(event, excerpt=''), self.settings.ntfy_timeout)
 		except Exception as exc:
 			return _flatten(exc)
 		_journal(syslog.LOG_INFO, 'event sent title=%s' % title, status='event sent')
