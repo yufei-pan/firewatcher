@@ -3357,6 +3357,17 @@ def systemd_is_available():
 	return os.path.isdir(SYSTEMD_RUNTIME_DIR)
 
 
+def _lacks_rights(flag):
+	"""Whether an install or uninstall (flag) is run by a user who cannot write a unit; a line then says what to run. It is asked before
+	anything is read or tried: the config is for root alone, and systemctl may ask such a user for a password and stop the service, whose
+	unit then cannot be removed."""
+	if os.geteuid() == 0 or not systemd_is_available() or os.access(SYSTEMD_UNIT_DIR, os.W_OK):
+		return False
+	command = ' '.join(shlex.quote(word) for word in resolve_command())
+	print(f"{flag} needs root: run the same command with sudo (sudo {command} {flag} ...)", file=sys.stderr)
+	return True
+
+
 def _is_pattern_filename(name):
 	if not name or name.startswith('.'):
 		return False
@@ -4851,6 +4862,8 @@ def main(argv=None):
 	_tag_own_output()
 	parser = build_parser()
 	args = parser.parse_args(argv)
+	if (args.install_service or args.uninstall_service) and _lacks_rights('--install-service' if args.install_service else '--uninstall-service'):
+		return 1
 	if args.uninstall_service:
 		return uninstall_service(args)
 	try:

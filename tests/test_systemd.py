@@ -6,13 +6,14 @@ import shutil
 import stat
 import subprocess
 import sys
+import types
 from pathlib import Path
 
 import pytest
 
 import firewatcher as fw
-from conftest import (P, Q, REAL_PLACE_OTHERS_CAN_CHANGE, ROOT, exec_start_words, file_size_limit, install_over, parse_cli, ok_systemctl, service_settings,
-                      systemctl_recorder)
+from conftest import (P, Q, REAL_LACKS_RIGHTS, REAL_PLACE_OTHERS_CAN_CHANGE, ROOT, exec_start_words, file_size_limit, install_over, parse_cli, ok_systemctl,
+                      service_settings, systemctl_recorder)
 
 def no_warning(capsys):
     """The install printed no Warning: line. Under --no-enable a refusal is a warning and the install goes on with exit
@@ -417,6 +418,30 @@ def test_uninstall_service_without_systemd_warns(capsys):
     rc = fw.uninstall_service(parsed, systemd_available=False)
     assert rc == 1
     assert 'systemd is not available' in capsys.readouterr().err
+
+
+@pytest.mark.parametrize('flag', ['--install-service', '--uninstall-service'])
+@pytest.mark.parametrize('uid, may_write, systemd, goes_on', [(1000, False, True, False), (0, False, True, True), (1000, True, True, True),
+                                                              (1000, False, False, True)],
+                         ids=['an ordinary user', 'root on a read-only system', 'a user who may', 'no systemd'])
+def test_an_ordinary_user_is_told_to_use_sudo_before_anything_is_read_or_tried(tmp_path, monkeypatch, capsys, flag, uid, may_write, systemd, goes_on):
+    # up to 1.84 a traceback, or a config that cannot be read; and systemctl had been asked to stop the service by then
+    ran = []
+    monkeypatch.setattr(fw, '_lacks_rights', REAL_LACKS_RIGHTS)
+    monkeypatch.setattr(fw.os, 'geteuid', lambda: uid)
+    monkeypatch.setattr(fw.os, 'access', lambda path, mode: may_write)
+    monkeypatch.setattr(fw, 'systemd_is_available', lambda: systemd)
+    monkeypatch.setattr(fw, 'resolve_command', lambda: ['/usr/bin/python3', '/opt/my tools/firewatcher.py'])
+    for name in ('install_service', 'uninstall_service', 'resolve_settings'):
+        monkeypatch.setattr(fw, name, lambda *args, _name=name, **kw: ran.append(_name) or types.SimpleNamespace(
+            pattern_file=[], odd=[], config_open=False))
+    outcome = fw.main([flag, '--ntfy-url', 'https://ntfy.example/private-topic'])
+    err = capsys.readouterr().err
+    if goes_on:
+        assert ran[-1] == flag.strip('-').replace('-', '_') and err == ''
+    else:
+        assert outcome == 1 and ran == [] and err == (
+            "%s needs root: run the same command with sudo (sudo /usr/bin/python3 '/opt/my tools/firewatcher.py' %s ...)\n" % (flag, flag))
 
 
 def test_an_install_names_a_place_that_others_than_root_can_change_and_goes_on(tmp_path, monkeypatch, capsys):

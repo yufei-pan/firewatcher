@@ -26,6 +26,7 @@ REAL_OUTPUT_FOLDER = fw.DEFAULT_OUTPUT_FOLDER
 REAL_JOURNALD_STDOUT = fw.JOURNALD_STDOUT
 REAL_PROC_SELF_CGROUP = fw._PROC_SELF_CGROUP
 REAL_PLACE_OTHERS_CAN_CHANGE = fw._place_others_can_change
+REAL_LACKS_RIGHTS = fw._lacks_rights
 
 # P and Q: two pattern files, each with one line, in a folder of their own (made by pytest_configure, before the test files
 # are imported, and removed when the run ends; not in a test's tmp_path, which a test lists). Absolute paths, as the service
@@ -83,6 +84,8 @@ def isolated_firewatcher_config(tmp_path, monkeypatch):
     monkeypatch.setattr(fw, '_uptime', lambda: 864000.0)
     # whatever the modes of the folders the tests and their Python are in
     monkeypatch.setattr(fw, '_place_others_can_change', lambda command: None)
+    # whoever runs the tests may install, on a host with systemd too
+    monkeypatch.setattr(fw, '_lacks_rights', lambda flag: False)
     # an install that leaves its unit_dir out writes here, not into /etc/systemd/system
     monkeypatch.setattr(fw, 'SYSTEMD_UNIT_DIR', str(tmp_path / 'system'))
     # the doubles of systemctl know at once whether the service stays up
