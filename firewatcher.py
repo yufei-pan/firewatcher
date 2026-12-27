@@ -827,7 +827,7 @@ def load_patterns(pattern_files):
 				rtn_patterns.setdefault('regex', set()).add(compiled)
 		# process fnmatch patterns if file ends with .fnmatch
 		else:
-			patterns = [f'*{pattern}*' for _number, pattern in patterns]
+			patterns = [f'*{_SUPERSEDED_PATTERNS.get(pattern, pattern)}*' for _number, pattern in patterns]
 			rtn_patterns.setdefault('fnmatch', set()).update(patterns)
 	return rtn_patterns
 
@@ -3320,7 +3320,7 @@ EXAMPLE_PATTERNS = {
 		'Initializing cgroup subsys cpuset\n'
 		'Linux version\n'
 		'Out of memory\n'
-		'out of memory: Killed process\n'
+		'Killed process\n'
 		'Call Trace\n'
 		'I/O error\n'
 		'bad sector\n'
@@ -3350,9 +3350,12 @@ EXAMPLE_PATTERNS = {
 		'invalid|froze|fail|down|above|cancel|dead|large|bogus|could not|deprecate)\n'
 	),
 }
-# A pattern that an install up to 1.82 wrote -> the one read in its place, which matches the same lines. An install writes over no
-# pattern file, so a host keeps the file it has; any other text in it is read as it is written.
+# A pattern that an earlier install wrote -> the one read in its place, which matches every line that it matched. An install writes
+# over no pattern file, so a host keeps the file it has; any other text in it is read as it is written.
 _SUPERSEDED_PATTERNS = {
+	# up to 1.84: the kernel of CentOS 7 writes a kill as two lines, and the one that names what was killed begins with these words
+	'out of memory: Killed process': 'Killed process',
+	# up to 1.82
 	('(?i)(?:^|[\\s:])nvme(?:\\d+n\\d+)?\\W.*(timeout|abort|restart|reset|unable|cannot|invalid|'
 	 'froze|fail|down|above|cancel|dead|large|bogus|could not|deprecate)'): EXAMPLE_PATTERNS['nvme_failure.regex'].strip(),
 }
