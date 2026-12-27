@@ -206,7 +206,8 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Kind: known limitation
 - What the operator sees: after a kill, a power cut or a stop that could not tell them, the next start tells open and
   waiting captures by their lines in one push, also those that the model would have held back. An events service gets one
-  merged event with the first one's path and excerpt; a capture whose lines were all told is not posted.
+  merged event with the first one's path and excerpt (from 1.85 with the paths of all in `paths`); a capture whose lines were
+  all told is not posted.
 - Why: asking the model again needs more saved state.
 - Revisit when: an operator gets such pushes after restarts.
 - Approved: chief's decision C1373, 2026-12-25, not the user's words. To undo, the user says: "ask the model again after a
