@@ -2277,7 +2277,9 @@ class IncidentDispatcher(object):
 			self.unlisted += unlisted
 			for alert in alerts:
 				waiting = self.owed[self.sending:]
-				listed = [kind for other in waiting for kind in other['kinds']]
+				# A watched line is a repeat only of another watched one: an alert of a broad pattern of always_notify has the kinds of the watched
+				# lines that it takes along, and a kill of such a kind would then only be counted, and the push that is kept for it not used.
+				listed = [kind for other in waiting if other['watched'] or not alert['watched'] for kind in other['kinds']]
 				new = [writer for pattern, writer in alert['kinds'] if [pattern, writer] not in listed]
 				left = PLACES_LEFT_BY_OTHERS if new else PLACES_LEFT_BY_REPEATS
 				if alert['always'] and any(map(_by_system, new)):

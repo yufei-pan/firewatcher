@@ -261,6 +261,21 @@ def test_what_is_kept_for_a_kill_comes_out_of_the_limit(tmp_path, monkeypatch, s
     worker.close()
 
 
+def test_a_watched_kill_is_not_only_counted_behind_lines_of_always_notify_alone(tmp_path, server):
+    # one line of the flood takes along a kill that no push has named, and so has its kind: the next kill of that kind is no repeat of it
+    worker = fw.IncidentDispatcher(settings(tmp_path))
+    worker.full_at += (fw.PUSH_BURST - 1.5) * fw.PUSH_GAP  # the push that is kept for a watched line is left, and no other
+    flood = {'pattern': 'python', 'hostname': 'box', 'path': '/c'}
+    for n in range(20):
+        kinds = [['python', None]] + ([['Killed', None]] if n == 5 else [])
+        worker.owe([fw._alert(flood, 'python', ['job %d' % n], True, kinds)])
+    assert not server.pushes
+    worker.owe([fw._alert(flood, 'python', [kill(7, 'python3')], True, [['Killed', None], ['python', None]], True)])
+    until(lambda: server.pushes)
+    assert server.pushes[0][2].startswith(kill(7, 'python3'))
+    worker.close()
+
+
 def test_a_real_kill_is_named_beside_a_users_flood(tmp_path, monkeypatch, server):
     monkeypatch.setattr(fw, 'PUSH_BURST', 2)
     server.takes = 0.3
