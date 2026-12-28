@@ -721,6 +721,13 @@ def test_an_always_notify_regex_is_one_pattern_shown_by_the_text_it_matched(tmp_
     assert dispatcher.alerts[0]['kinds'] == dispatcher.alerts[1]['kinds'] == [['*Killed process*', None], [r'Killed process \d+', None]]
 
 
+def test_a_line_brings_every_pattern_of_always_notify_that_it_matches(tmp_path, monkeypatch):
+    # else a broad one that comes first makes it a repeat of the lines that only this one matches, and in a flood of them it is only counted
+    dispatcher = recording_dispatcher(monkeypatch)
+    capture(tmp_path, 'python up\npython3[7]: segfault\n', always_notify_patterns={'fnmatch': {'*python*', '*segfault*'}})
+    assert [alert['kinds'] for alert in dispatcher.alerts] == [[['*python*', None]], [['*python*', None], ['*segfault*', None]]]
+
+
 def test_the_record_of_a_capture_holds_its_kill_for_the_model_and_the_events_service(tmp_path, monkeypatch):
     # under one watch pattern the kill is not the first line; the excerpt of a long capture may not show it
     dispatcher = recording_dispatcher(monkeypatch)
@@ -728,42 +735,57 @@ def test_the_record_of_a_capture_holds_its_kill_for_the_model_and_the_events_ser
     assert list(dispatcher.jobs[0]['first_lines'].values()) == ['Out of memory: a cgroup', 'Out of memory: Killed process 1']
 
 
-def scripted(tmp_path, monkeypatch, events, always, watch='HIT', capture_time=60):
+def scripted(tmp_path, monkeypatch, events, always, watch='HIT', capture_time=60, **kw):
     """The captures of events, (line, seconds the clock moves before it), read with a watch and an always_notify pattern."""
     clock = Clock(1_000_000.0)
     clock.install(monkeypatch)
     patch_popen(monkeypatch, ScriptedPopen(events, clock=clock))
     fw.capture_messages(['unused'], {'fnmatch': {'*%s*' % watch}}, capture_time=capture_time, output_folder=str(tmp_path / 'out'),
-                        compress_after_months=0, delete_after_months=0, always_notify_patterns={'fnmatch': {'*%s*' % always}})
+                        compress_after_months=0, delete_after_months=0, always_notify_patterns={'fnmatch': {'*%s*' % always}}, **kw)
     return [log.read_text() for log in incident_logs(tmp_path / 'out')]
 
 
-def test_a_stream_of_lines_that_only_always_notify_matches_hides_no_watched_kill(tmp_path, monkeypatch):
-    # a python line every 0.2 s and two kills 7 s apart, with a window of 2 s: the notifier is handed each, as where those lines
-    # counted for nothing (its push limit, which such a stream fills, is another matter)
+def test_a_stream_of_lines_that_only_always_notify_matches_holds_one_capture_and_hides_no_watched_kill(tmp_path, monkeypatch):
+    # a python line every 0.2 s and two kills 7 s apart, with a window of 2 s: the stream holds a capture open, and the second kill, past
+    # the window of the first, has a capture of its own, as where those lines counted for nothing: the notifier is handed both (its push
+    # limit, which such a stream fills, is another matter)
     dispatcher = recording_dispatcher(monkeypatch)
     events = []
     for n in range(50):
         events.append(('job %d: python\n' % n, 0.2))
         if n in (5, 40):
             events.append(('Killed process %d\n' % n, 0))
-    logs = scripted(tmp_path, monkeypatch, events, 'python', watch='Killed process', capture_time=2)
+    kill, stream = scripted(tmp_path, monkeypatch, events, 'python', watch='Killed process', capture_time=2)  # (by name, not by time)
+    assert 'job 0: python' in stream and 'job 39: python' in stream
+    assert 'Matched line:    Killed process 40' in kill and 'job 49: python' in kill
     told = [line for alert in dispatcher.alerts for line in alert['lines']]
-    assert 'Killed process 5' in told and 'Killed process 40' in told and len(logs) > 2
+    assert 'Killed process 5' in told and 'Killed process 40' in told
 
 
-def test_the_first_kill_of_its_kind_that_only_always_notify_matches_keeps_the_lines_behind_it(tmp_path, monkeypatch):
-    # it comes near the end of a capture; a second one of its kind moves the end no further
-    events = [('HIT\n', 0), ('Killed process 1\n', 59), ('Killed process 2\n', 1), ('behind it\n', 50), ('past it\n', 10)]
+def test_a_watched_line_joins_no_capture_that_only_a_line_of_always_notify_kept_open(tmp_path, monkeypatch):
+    # the segfault moves the end for the lines behind it; the second I/O error comes after the end that the first one gave, and has a
+    # capture of its own, as where the segfault counted for nothing
+    dispatcher = recording_dispatcher(monkeypatch)
+    events = [('I/O error 1\n', 0), ('segfault\n', 50), ('behind it\n', 15), ('I/O error 2\n', 5), ('tail\n', 50)]
+    first, second = scripted(tmp_path, monkeypatch, events, 'segfault', watch='I/O error')
+    assert 'behind it' in first and 'I/O error 2' not in first and 'tail' in second
+    assert [alert['lines'] for alert in dispatcher.alerts] == [['segfault', 'I/O error 1']]
+    assert [list(job['untold']) for job in dispatcher.jobs] == [[], ['I/O error 2']]
+
+
+def test_every_kill_that_only_always_notify_matches_keeps_the_lines_behind_it(tmp_path, monkeypatch):
+    # each comes near the end of the window of the one before it
+    events = [('HIT\n', 0), ('Killed process 1\n', 59), ('Killed process 2\n', 59), ('behind it\n', 59), ('past it\n', 2)]
     (only,) = scripted(tmp_path, monkeypatch, events, 'Killed process')
     assert 'behind it' in only and 'past it' not in only
 
 
-def test_a_kind_that_finds_no_place_in_a_capture_is_not_the_first_of_it_each_time(tmp_path, monkeypatch):
-    monkeypatch.setattr(fw, 'FIRST_LINES_MAX', 1)  # HIT takes the one place
-    events = [('HIT\n', 0), ('Killed process 1\n', 40), ('Killed process 2\n', 40)]
-    first, second = scripted(tmp_path, monkeypatch, events, 'Killed process')
-    assert 'Killed process 1' in first and 'Matched line:    Killed process 2' in second
+def test_capture_time_max_ends_a_capture_that_a_stream_of_always_notify_holds_open(tmp_path, monkeypatch):
+    # the next one, which a line of the stream opens, has had no watched line: it takes HIT 2 in, though HIT 1 is long past
+    events = [('HIT 1\n', 0)] + [('python %d\n' % n, 1) for n in range(1, 16)] + [('HIT 2\n', 0.5)]
+    first, second = scripted(tmp_path, monkeypatch, events, 'python', capture_time=2, capture_time_max=10)
+    assert 'python 10' in first and 'Capture reached capture_time_max of 10 seconds' in first
+    assert 'Matched line:    python 11' in second and 'HIT 2' in second
 
 
 def test_a_watched_line_moves_the_end_each_time_where_always_notify_matches_it_too(tmp_path, monkeypatch):

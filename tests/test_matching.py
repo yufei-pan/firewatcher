@@ -269,11 +269,11 @@ def test_matched_pattern_label_does_not_depend_on_pattern_order():
         assert fw.get_matched_pattern('ata3 sdb fail', {'regex': order}) == 'ata3'
 
 
-def test_the_first_pattern_of_always_notify_comes_after_all_watch_patterns():
+def test_those_of_always_notify_come_after_all_watch_patterns():
     # so a capture that a watched line opens keeps the name it had
     matcher = fw.PatternMatcher({'fnmatch': {'*z*'}}, {'fnmatch': {'*b*', '*a*'}, 'regex': {re.compile('c+')}})
-    assert [label for _pattern, label in matcher.matches('a b z')] == ['*z*', '*a*']
-    assert [label for _pattern, label in matcher.matches('a b ccc')] == ['ccc'] and matcher.first_match('b') == '*b*'
+    assert [label for _pattern, label in matcher.matches('a b z')] == ['*z*', '*a*', '*b*']
+    assert [label for _pattern, label in matcher.matches('a b ccc')] == ['ccc', '*a*', '*b*'] and matcher.first_match('b') == '*b*'
     assert matcher.first_match('x') is None and fw.PatternMatcher({}, {'fnmatch': {'*b*'}}).find('b') == '*b*'
 
 
