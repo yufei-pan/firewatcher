@@ -207,6 +207,15 @@ def test_a_storm_of_kills_is_told_whole_within_the_limit(tmp_path, monkeypatch, 
     assert fw.PUSH_BURST < len(server.pushes) <= fw.PUSH_BURST + took / fw.PUSH_GAP + 1
 
 
+def test_a_broad_pattern_of_always_notify_keeps_within_the_limit_and_hides_no_kill(tmp_path, server):
+    # nobody watches for these lines but always_notify: each counts, and a kill among them is named
+    server.takes = 0.05
+    script = 'n=0; while [ $n -lt 100 ]; do echo "job $n: python"; sleep 0.01; n=$((n+1)); done; '
+    live(tmp_path, script + "echo 'kernel: Killed process 7 (bash)'; " + script, always_notify_patterns={'fnmatch': {'*python*', '*Killed process*'}})
+    assert told(server.pushes) == 201 and len(server.pushes) <= fw.PUSH_BURST + 1
+    assert 'Killed process 7 (bash)' in ''.join(body for _at, _title, body in server.pushes)
+
+
 def test_a_real_kill_is_named_beside_a_users_flood(tmp_path, monkeypatch, server):
     monkeypatch.setattr(fw, 'PUSH_BURST', 2)
     server.takes = 0.3
@@ -619,6 +628,17 @@ def start_again(tmp_path, monkeypatch, path, quiet=0.0, runs=None, **kw):
     opts = dict(output_folder=str(tmp_path / 'out'), compress_after_months=0, notify_settings=settings(tmp_path), always_notify_patterns=KILLS)
     opts.update(kw)
     fw.capture_messages(FOLLOW, {'fnmatch': {'*HIT*'}}, journal_position=position, **opts)
+
+
+def test_a_kill_that_the_run_before_read_is_marked_and_not_told_again(tmp_path, monkeypatch, server):
+    path = tmp_path / 'journal.position'
+    path.write_text(json.dumps({'cursor': cursor(0, 'HIT saved'), 'time': T, 'exe': None}))
+    start_again(tmp_path, monkeypatch, path, runs=dict(
+        cursor=([SAVED, entry(5, 'HIT now')], 0), reverse=([SAVED, entry(-5, kill(1))], 0), follow=([], 0)))
+    ((_at, title, body),) = server.pushes
+    assert title == 'box: *HIT*' and 'HIT now' in body and 'Killed' not in body
+    (log,) = (tmp_path / 'out').rglob('hit_*.log')
+    assert '-> ' + jline(-5, kill(1)).strip() in log.read_text()
 
 
 def test_a_start_tells_what_the_file_holds_and_takes_it_out_while_the_journal_is_quiet(tmp_path, monkeypatch, server):

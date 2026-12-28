@@ -852,10 +852,11 @@ class PatternMatcher(object):
 	A `*text*` fnmatch pattern without wildcards inside is a plain substring test,
 	which is far cheaper than fnmatch's backtracking regex. Patterns are checked in
 	sorted order (regex, then substrings, then wildcard globs) so the label does not
-	depend on set order.
+	depend on set order; those of always_notify, whose lines count as watched by themselves, come after all of these.
 	"""
 
-	def __init__(self, patterns):
+	def __init__(self, patterns, always_notify=None):
+		self.always = PatternMatcher(always_notify) if always_notify else None
 		self.regexes = sorted(patterns.get('regex', ()), key=lambda regex: (regex.pattern, regex.flags))
 		self.substrings = []
 		self.globs = []
@@ -871,9 +872,9 @@ class PatternMatcher(object):
 					self.substrings.append((inner, pattern))
 
 	def matches(self, line):
-		"""(pattern, label) of each pattern the line matches, in the order above. The label is what is shown: the fnmatch
-		pattern, or the text the regex matched, which can differ on every line (the regex itself where that is empty), as much
-		of it as the longest title shows: an event, a title, a header and journal.log all carry it."""
+		"""(pattern, label) of each pattern the line matches, in the order above, but only the first of always_notify. The label is what
+		is shown: the fnmatch pattern, or the text the regex matched, which can differ on every line (the regex itself where that is
+		empty), as much of it as the longest title shows: an event, a title, a header and journal.log all carry it."""
 		for regex in self.regexes:
 			matched = regex.search(line)
 			if matched:
@@ -884,6 +885,13 @@ class PatternMatcher(object):
 		for match, pattern in self.globs:
 			if match(line):
 				yield pattern, pattern
+		always = self.always_match(line)
+		if always is not None:
+			yield always
+
+	def always_match(self, line):
+		"""(pattern, label) of the first pattern of always_notify that the line matches, or None."""
+		return None if self.always is None else next(self.always.matches(line), None)
 
 	def first_match(self, line):
 		"""Label of the first matching pattern: the regex match text or the fnmatch pattern."""
@@ -1078,8 +1086,8 @@ _CONFIG = (
 	('notify', 'events_token', 'events_token', 'str',
 	 'Optional secret sent as "Authorization: Bearer"; FIREWATCHER_EVENTS_TOKEN overrides this value.'),
 	('notify', 'always_notify', 'always_notify', 'patterns',
-	 'Pattern files or directories. A line that matched and also matches one of these is pushed as it is read\n'
-	 '(four pushes at once, then one each 6 minutes), whatever the LLM says, and posted to events_url with "push": true.\n'
+	 'Pattern files or directories. A line that matches one of these is captured and pushed as it is read (four pushes at\n'
+	 'once, then one each 6 minutes), whatever the watch patterns and the LLM say, and posted to events_url with "push": true.\n'
 	 'Blank: every alert waits for its capture.'),
 )
 _CONFIG_KEYS = tuple(row[:4] for row in _CONFIG)
@@ -2973,8 +2981,8 @@ def capture_messages(command_to_run, patterns, capture_time=300, output_folder=D
 	min_free_percent is the free-space floor a capture may not take a filesystem below (0: none).
 	The capture_time seconds before a match are kept compressed in at most buffer_max_mb of memory;
 	capture_line_count_max bounds the lines written after it, a journal entry counting as one.
-	A matched line that also matches always_notify_patterns (load_patterns() output) is pushed as it is
-	read, while its capture goes on. After a SIGHUP, reload_patterns() supplies new
+	A line that matches always_notify_patterns (load_patterns() output) counts as matched, whether or not patterns
+	match it, and is pushed as it is read, while its capture goes on. After a SIGHUP, reload_patterns() supplies new
 	(patterns, always_notify_patterns) at the next line; if it raises, the old ones stay, and those of always_notify
 	stay where it gives none.
 	With journal_position (a JournalPosition), command_to_run is journalctl's follow command for a first start, the
@@ -2982,8 +2990,7 @@ def capture_messages(command_to_run, patterns, capture_time=300, output_folder=D
 	back from before the saved entry only refill the context.
 	"""
 	global _reload_requested
-	matcher = _as_matcher(patterns)
-	always_matcher = _as_matcher(always_notify_patterns) if always_notify_patterns else None
+	matcher = PatternMatcher(patterns, always_notify_patterns)
 	context = ContextBuffer(max(0, capture_time), buffer_max_mb * 1024 * 1024)
 	# The guard comes first, so the compressors' first runs already keep to its floor.
 	disk_guard = DiskGuard(min_free_percent, purge_interval=purge_interval)
@@ -3119,9 +3126,9 @@ def capture_messages(command_to_run, patterns, capture_time=300, output_folder=D
 							except Exception as exc:
 								_journal(syslog.LOG_ERR, 'reloading patterns failed, keeping the old ones: %s' % exc)
 							else:
-								matcher = _as_matcher(new_patterns)
-								if new_always:  # where none loads any more, those it had stay, as the watch patterns do
-									always_matcher = _as_matcher(new_always)
+								# where none of always_notify loads any more, those it had stay, as the watch patterns do
+								always_notify_patterns = new_always or always_notify_patterns
+								matcher = PatternMatcher(new_patterns, always_notify_patterns)
 								_journal(syslog.LOG_INFO, 'reloaded patterns: %d regex, %d plain%s' % (
 									len(matcher.regexes), len(set(pattern for _test, pattern in matcher.substrings + matcher.globs)),
 									', always_notify too' if new_always else ''))
@@ -3239,8 +3246,8 @@ def capture_messages(command_to_run, patterns, capture_time=300, output_folder=D
 						writer = None if journal_position is None or stream.uid is None else stream.uid.decode('ascii', 'replace')
 						# other users' lines get half of the places, so what they log leaves some for the kernel's and root's
 						places = FIRST_LINES_MAX if _by_system(writer) else FIRST_LINES_MAX // 2
-						always = next(always_matcher.matches(line), None) if always_matcher is not None else None
-						for pattern, label in [*matcher.matches(line), *([always] if always else [])]:
+						always = matcher.always_match(line)
+						for pattern, label in matcher.matches(line):
 							if len(incident['first_lines']) < places and (pattern, writer) not in incident['first_lines']:
 								incident['first_lines'][pattern, writer] = shown
 								incident['untold'].setdefault(shown, (label, [getattr(pattern, 'pattern', pattern), writer]))
@@ -4098,7 +4105,7 @@ def build_parser():
 	parser.add_argument('--ntfy-url', default=None, help='ntfy topic URL, for example https://ntfy.sh/mytopic.')
 	parser.add_argument('--ntfy-priority', type=int, default=None, help='ntfy priority 1-5. Default: 4.')
 	parser.add_argument('--ntfy-timeout', type=int, default=None, help='Seconds a whole push may take. Default: 10.')
-	parser.add_argument('--always-notify', action='append', default=None, metavar='PATH', help='Pattern file or directory (repeatable). A line that matched and also matches one of these is pushed as it is read, while its capture goes on, whatever the LLM says.')
+	parser.add_argument('--always-notify', action='append', default=None, metavar='PATH', help='Pattern file or directory (repeatable). A line that matches one of these is captured and pushed as it is read, whatever the watch patterns and the LLM say.')
 	parser.add_argument('-V','--version', action='version', version=f'%(prog)s {version}')
 	parser.set_defaults(filter_only=None, llm=None, notify=None)
 	return parser

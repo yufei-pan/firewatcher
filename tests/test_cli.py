@@ -344,9 +344,19 @@ def test_main_exits_when_no_pattern_loads(tmp_path, capsys, name, content):
         pat.write_text(content)
     src = tmp_path / 'log'
     src.write_text('x\n')
-    rc = fw.main(['--filter_only', '--log-file', str(src), str(pat)])
-    assert rc == 1
-    assert 'No usable patterns' in capsys.readouterr().err
+    # nor one that watches for the lines of always_notify alone: whoever mistyped the path is told at once
+    for always in ([], ['--always-notify', conftest.P]):
+        assert fw.main(['--filter_only', '--log-file', str(src), str(pat)] + always) == 1
+        assert 'No usable patterns' in capsys.readouterr().err
+
+
+def test_a_typed_filter_only_captures_what_always_notify_matches(tmp_path):
+    # so an operator sees what a pattern there would push, before a service does it
+    src, always, out = tmp_path / 'log', tmp_path / 'always.txt', tmp_path / 'out'
+    src.write_text('Killed process 1\n')
+    always.write_text('Killed process\n')
+    assert fw.main(['--filter-only', '--log-file', str(src), '-o', str(out), '--always-notify', str(always), conftest.P]) == 0
+    assert [path.name[:15] for path in incident_logs(out)] == ['killed-process_']
 
 
 def test_main_keeps_capturing_when_always_notify_loads_nothing(tmp_path, monkeypatch, capsys):

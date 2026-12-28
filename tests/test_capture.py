@@ -687,9 +687,23 @@ def test_every_matched_line_that_always_notify_matches_is_told(tmp_path, monkeyp
         ('*I/O error*', ['HIT then I/O error', 'HIT first']), ('*I/O error*', ['HIT again I/O error'])]
 
 
-def test_always_notify_ignores_context_lines(tmp_path, monkeypatch):
-    # any program can log an I/O error line; only lines that matched a watch pattern count
-    assert alerts(tmp_path, monkeypatch, 'I/O error before\nHIT first\nI/O error after\n', {'fnmatch': {'*I/O error*'}}, 'HIT') == []
+def test_a_line_of_always_notify_counts_as_watched_by_itself(tmp_path, monkeypatch):
+    # up to 1.85 it did nothing, without a word, where no watch pattern matched it too: on CentOS 7 that was every kill
+    dispatcher = recording_dispatcher(monkeypatch)
+    out = capture(tmp_path, 'quiet\nKilled process 1\nthen HIT\nKilled process 2\n', pattern='HIT', always_notify_patterns=BOTH)
+    (path,) = incident_logs(out)
+    assert path.name.startswith('killed-process_')
+    marked = re.findall(r'-> (.*)', re.sub(r'\x1b\[[0-9;]*m', '', path.read_text()))
+    assert marked == ['Killed process 1', 'then HIT', 'Killed process 2']
+    (job,) = dispatcher.jobs
+    assert job['pattern'] == '*Killed process*' and list(job['first_lines'].values()) == ['Killed process 1', 'then HIT']
+    assert [alert['lines'] for alert in dispatcher.alerts] == [['Killed process 1'], ['Killed process 2', 'then HIT']]
+
+
+def test_its_own_line_is_none_of_always_notify_either(tmp_path, monkeypatch):
+    line = 'Oct 23 05:44:51 host %s[9]:   Matched line:    Killed process 1\n'
+    assert alerts(tmp_path, monkeypatch, line % 'firewatcher', pattern='HIT') == [] and incident_logs(tmp_path / 'out') == []
+    assert len(alerts(tmp_path, monkeypatch, line % 'other', pattern='HIT')) == 1
 
 
 def test_an_alert_carries_the_lines_of_its_capture_that_no_alert_has_named(tmp_path, monkeypatch):
@@ -1676,10 +1690,10 @@ def test_a_reload_that_finds_no_always_notify_pattern_keeps_those_it_had(tmp_pat
     new, always = tmp_path / 'new.txt', tmp_path / 'always.regex'
     new.write_text('NEW\n')
     always.write_text('(broken\n')
-    _hangup_capture(tmp_path, monkeypatch, ['quiet\n', 'NEW: Killed process 1\n'], 'quiet', always_notify_patterns=BOTH,
+    _hangup_capture(tmp_path, monkeypatch, ['quiet\n', 'Killed process 1\n'], 'quiet', always_notify_patterns=BOTH,
                     reload_patterns=lambda: fw._load_pattern_sets([str(new)], [str(always)]))
     printed = capsys.readouterr().out
-    assert [alert['lines'] for alert in dispatcher.alerts] == [['NEW: Killed process 1']]
+    assert [alert['lines'] for alert in dispatcher.alerts] == [['Killed process 1']]
     assert 'no usable always_notify patterns in' in printed and 'reloaded patterns: 0 regex, 1 plain\n' in printed
 
 

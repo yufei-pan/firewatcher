@@ -202,15 +202,6 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Approved: chief's decision C1373, 2026-12-25, not the user's words. To undo, the user says: "a kill's push must never
   wait".
 
-### A line of `always_notify` that no watch pattern matches is told nowhere
-- Kind: deferred
-- What the operator sees: a pattern in the `always_notify` file that has no counterpart among the watch patterns does
-  nothing, and nothing says so: no push, no capture. Put it into a watch pattern file too, as README says.
-- Why: `always_notify` picks among the watched lines. If its lines counted as watched by themselves, a broad pattern
-  that is there to pick (`python`, say) would push every line that holds it, so this needs a design first.
-- Revisit when: 1.86.
-- Noted: 2026-12-27.
-
 ### After a restart, what was not judged is told without the model
 - Kind: known limitation
 - What the operator sees: after a kill, a power cut or a stop that could not tell them, the next start tells open and
