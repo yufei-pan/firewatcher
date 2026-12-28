@@ -15,8 +15,9 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   - However it reads, what it prints can be matched where it does not carry the tag `firewatcher`. From 1.83 its startup
     lines hold no pattern's text, so what is left is the echo of a match (`Matched pattern:`, `Matched line:`, the
     capture's file name), and an error line, its own or of a program it starts (`journalctl`, `tar`), that names a capture
-    or a pattern file. Such a line that arrives while a capture is open only goes into it, marked `->`; from 1.84 one that
-    also matches `always_notify` is pushed at once as well. One that arrives while
+    or a pattern file. Such a line that arrives while a capture is open only goes into it, marked `->` (from 1.86 a
+    watch pattern's line, this one too, starts its own where the last one in that capture is more than `--capture-time`
+    old); from 1.84 one that also matches `always_notify` is pushed at once as well. One that arrives while
     none is open opens a capture at once, and so does one that a start reads again (a first start, which reads the last
     `--tail-lines` lines, or from a recent boot on (1.84), or one after a hard kill, after a stop before journald had
     delivered the last lines, or after the journal lost the saved entry). That capture is pushed like any other.
@@ -193,7 +194,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Kind: known limitation
 - What the operator sees: once the four pushes have gone, or after a push of such a line failed, the next goes 6 minutes
   later, however brief the fault. Once 16 alerts wait, whatever they are, a further one of a kind that is among them (the
-  same pattern from the same user) is only counted; the first of another kind finds a place up to 24, or up to 32 where
+  same patterns from the same user) is only counted; the first of another kind finds a place up to 24, or up to 32 where
   it is a line of `always_notify` from the kernel or root. A push names 32 lines. The rest is a number; they are in the
   capture files and the journal.
 - Why: the limit stays under ntfy.sh's 250 a day, and a flood cannot buy a way past it (the user, 2026-12-25: "A limit,
@@ -201,15 +202,6 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Revisit when: an operator needs a late or counted line sooner.
 - Approved: chief's decision C1373, 2026-12-25, not the user's words. To undo, the user says: "a kill's push must never
   wait".
-
-### A line of `always_notify` that no watch pattern matches is told nowhere
-- Kind: deferred
-- What the operator sees: a pattern in the `always_notify` file that has no counterpart among the watch patterns does
-  nothing, and nothing says so: no push, no capture. Put it into a watch pattern file too, as README says.
-- Why: `always_notify` picks among the watched lines. If its lines counted as watched by themselves, a broad pattern
-  that is there to pick (`python`, say) would push every line that holds it, so this needs a design first.
-- Revisit when: 1.86.
-- Noted: 2026-12-27.
 
 ### After a restart, what was not judged is told without the model
 - Kind: known limitation
@@ -241,10 +233,25 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Revisit when: somebody runs `Storage=none` beside a syslog daemon that does not read the journal.
 - Approved: chief's decision C1673, 2026-12-27, not the user's words. To undo, the user says: "read journald's settings".
 
-### `filter_only` over a file with more than 65 captures can leave events out
+### What comes behind the last match of a capture that reaches `--capture-time-max` is not kept
 - Kind: deferred
-- What the operator sees: with an events service, `filter_only = true` in the config and a log file that holds more captures than wait at once (64), some of
-  the captures are not posted: 5 of 80 in a run. They are saved, and the journal names each (`event post failed: ...; not sent: PATH`). 1.84 has the same code.
-- Why: the file is read faster than the events go out, and one that ends while 64 wait is told by its lines at once.
-- Revisit when: the next version (1.86): in such a run the reading waits for room.
-- Noted: 2026-12-27.
+- What the operator sees: a capture that matching lines keep open ends `--capture-time-max` (an hour) after it opened, in the middle of
+  its last match's window. Where nothing matches after that, the rest of that window is in no file: of 13 lines in the
+  five minutes behind a kill 10 s before the end, none was kept. Any pattern does it, in 1.85 too; from 1.86 lines that only `always_notify` matches
+  keep a capture open as well, also one that a watched line comes into.
+- Why: that end goes by the clock. It could come with the next matching line, which opens the next capture, so that every match keeps
+  its window; a capture then runs up to `--capture-time` longer.
+- Revisit when: 1.87.
+- Noted: 2026-12-28.
+
+### A watched line that comes into a capture of a line of `always_notify` has what is left of it
+- Kind: deferred
+- What the operator sees: only with a pattern that stands in the `always_notify` file and in no watch file. A line that a watch pattern
+  matches can come into a capture that such a line opened or held open. The capture then keeps, behind it, what is left of the hour and of
+  `--capture-line-count-max`, and the excerpt for the model or the events service is cut around the line that opened it. Where it starts a
+  capture of its own instead, the lines right before it are in the earlier file, which a note in the new one names. It is pushed and
+  captured all the same. Up to 1.85 such lines of `always_notify` did nothing, and the watched line had a capture of its own.
+- The way out: make the pattern narrower.
+- Why: two watched lines have always shared a capture so.
+- Revisit when: 1.87: the watched line takes the capture over.
+- Noted: 2026-12-28.

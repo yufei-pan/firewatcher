@@ -115,11 +115,6 @@ def test_capture_skips_own_syslog_lines(tmp_path):
     assert 'firewatcher[12]' not in matched_line
 
 
-def test_end_capture_none_is_noop(tmp_path):
-    fw._end_capture(None, 0, 10)
-    fw._end_capture('', 0, 10)
-
-
 def test_capture_keyboardinterrupt_ends_open_window(tmp_path, monkeypatch, capsys):
     pat = tmp_path / 'p.txt'
     pat.write_text('HIT\n')
@@ -687,9 +682,23 @@ def test_every_matched_line_that_always_notify_matches_is_told(tmp_path, monkeyp
         ('*I/O error*', ['HIT then I/O error', 'HIT first']), ('*I/O error*', ['HIT again I/O error'])]
 
 
-def test_always_notify_ignores_context_lines(tmp_path, monkeypatch):
-    # any program can log an I/O error line; only lines that matched a watch pattern count
-    assert alerts(tmp_path, monkeypatch, 'I/O error before\nHIT first\nI/O error after\n', {'fnmatch': {'*I/O error*'}}, 'HIT') == []
+def test_a_line_of_always_notify_counts_as_watched_by_itself(tmp_path, monkeypatch):
+    # up to 1.85 it did nothing, without a word, where no watch pattern matched it too: on CentOS 7 that was every kill
+    dispatcher = recording_dispatcher(monkeypatch)
+    out = capture(tmp_path, 'quiet\nKilled process 1\nthen HIT\nKilled process 2\n', pattern='HIT', always_notify_patterns=BOTH)
+    (path,) = incident_logs(out)
+    assert path.name.startswith('killed-process_')
+    marked = re.findall(r'-> (.*)', re.sub(r'\x1b\[[0-9;]*m', '', path.read_text()))
+    assert marked == ['Killed process 1', 'then HIT', 'Killed process 2']
+    (job,) = dispatcher.jobs
+    assert job['pattern'] == '*Killed process*' and list(job['first_lines'].values()) == ['Killed process 1', 'then HIT']
+    assert [alert['lines'] for alert in dispatcher.alerts] == [['Killed process 1'], ['Killed process 2', 'then HIT']]
+
+
+def test_its_own_line_is_none_of_always_notify_either(tmp_path, monkeypatch):
+    line = 'Oct 23 05:44:51 host %s[9]:   Matched line:    Killed process 1\n'
+    assert alerts(tmp_path, monkeypatch, line % 'firewatcher', pattern='HIT') == [] and incident_logs(tmp_path / 'out') == []
+    assert len(alerts(tmp_path, monkeypatch, line % 'other', pattern='HIT')) == 1
 
 
 def test_an_alert_carries_the_lines_of_its_capture_that_no_alert_has_named(tmp_path, monkeypatch):
@@ -709,7 +718,14 @@ def test_an_always_notify_regex_is_one_pattern_shown_by_the_text_it_matched(tmp_
             always_notify_patterns={'regex': {re.compile(r'Killed process \d+')}})
     assert [alert['title'].split(': ')[1] for alert in dispatcher.alerts] == ['Killed process 1', 'Killed process 2']
     # one is a repeat of the other, whatever the text
-    assert dispatcher.alerts[0]['kinds'] == dispatcher.alerts[1]['kinds'] == [[r'Killed process \d+', None]]
+    assert dispatcher.alerts[0]['kinds'] == dispatcher.alerts[1]['kinds'] == [['*Killed process*', None], [r'Killed process \d+', None]]
+
+
+def test_a_line_brings_every_pattern_of_always_notify_that_it_matches(tmp_path, monkeypatch):
+    # else a broad one that comes first makes it a repeat of the lines that only this one matches, and in a flood of them it is only counted
+    dispatcher = recording_dispatcher(monkeypatch)
+    capture(tmp_path, 'python up\npython3[7]: segfault\n', always_notify_patterns={'fnmatch': {'*python*', '*segfault*'}})
+    assert [alert['kinds'] for alert in dispatcher.alerts] == [[['*python*', None]], [['*python*', None], ['*segfault*', None]]]
 
 
 def test_the_record_of_a_capture_holds_its_kill_for_the_model_and_the_events_service(tmp_path, monkeypatch):
@@ -717,6 +733,74 @@ def test_the_record_of_a_capture_holds_its_kill_for_the_model_and_the_events_ser
     dispatcher = recording_dispatcher(monkeypatch)
     capture(tmp_path, 'Out of memory: a cgroup\nOut of memory: Killed process 1\n', pattern='Out of memory', always_notify_patterns=BOTH)
     assert list(dispatcher.jobs[0]['first_lines'].values()) == ['Out of memory: a cgroup', 'Out of memory: Killed process 1']
+
+
+def scripted(tmp_path, monkeypatch, events, always, watch='HIT', capture_time=60, **kw):
+    """The captures of events, (line, seconds the clock moves before it), read with a watch and an always_notify pattern."""
+    clock = Clock(1_000_000.0)
+    clock.install(monkeypatch)
+    patch_popen(monkeypatch, ScriptedPopen(events, clock=clock))
+    fw.capture_messages(['unused'], {'fnmatch': {'*%s*' % watch}}, capture_time=capture_time, output_folder=str(tmp_path / 'out'),
+                        compress_after_months=0, delete_after_months=0, always_notify_patterns={'fnmatch': {'*%s*' % always}}, **kw)
+    return [log.read_text() for log in incident_logs(tmp_path / 'out')]
+
+
+def test_a_stream_of_lines_that_only_always_notify_matches_holds_one_capture_and_hides_no_watched_kill(tmp_path, monkeypatch):
+    # a python line every 0.2 s and two kills 7 s apart, with a window of 2 s: the stream holds a capture open, and the second kill, past
+    # the window of the first, has a capture of its own, as where those lines counted for nothing: the notifier is handed both (its push
+    # limit, which such a stream fills, is another matter)
+    dispatcher = recording_dispatcher(monkeypatch)
+    events = []
+    for n in range(50):
+        events.append(('job %d: python\n' % n, 0.2))
+        if n in (5, 40):
+            events.append(('Killed process %d\n' % n, 0))
+    kill, stream = scripted(tmp_path, monkeypatch, events, 'python', watch='Killed process', capture_time=2)  # (by name, not by time)
+    assert 'job 0: python' in stream and 'job 39: python' in stream
+    assert 'Matched line:    Killed process 40' in kill and 'job 49: python' in kill
+    told = [line for alert in dispatcher.alerts for line in alert['lines']]
+    assert 'Killed process 5' in told and 'Killed process 40' in told
+
+
+def test_a_watched_line_joins_no_capture_that_only_a_line_of_always_notify_kept_open(tmp_path, monkeypatch):
+    # the segfault moves the end for the lines behind it; the second I/O error comes after the end that the first one gave, and has a
+    # capture of its own, as where the segfault counted for nothing
+    dispatcher = recording_dispatcher(monkeypatch)
+    events = [('I/O error 1\n', 0), ('segfault\n', 50), ('behind it\n', 15), ('I/O error 2\n', 5), ('tail\n', 50)]
+    first, second = scripted(tmp_path, monkeypatch, events, 'segfault', watch='I/O error')
+    assert 'behind it' in first and 'I/O error 2' not in first and 'tail' in second
+    assert [alert['lines'] for alert in dispatcher.alerts] == [['segfault', 'I/O error 1']]
+    assert [list(job['untold']) for job in dispatcher.jobs] == [[], ['I/O error 2']]
+
+
+def test_every_kill_that_only_always_notify_matches_keeps_the_lines_behind_it(tmp_path, monkeypatch):
+    # each comes near the end of the window of the one before it
+    events = [('HIT\n', 0), ('Killed process 1\n', 59), ('Killed process 2\n', 59), ('behind it\n', 59), ('past it\n', 2)]
+    (only,) = scripted(tmp_path, monkeypatch, events, 'Killed process')
+    assert 'behind it' in only and 'past it' not in only
+
+
+def test_capture_time_max_ends_a_capture_that_a_stream_of_always_notify_holds_open(tmp_path, monkeypatch):
+    # the next one, which a line of the stream opens, has had no watched line: it takes HIT 2 in, though HIT 1 is long past
+    events = [('HIT 1\n', 0)] + [('python %d\n' % n, 1) for n in range(1, 16)] + [('HIT 2\n', 0.5)]
+    first, second = scripted(tmp_path, monkeypatch, events, 'python', capture_time=2, capture_time_max=10)
+    assert 'python 10' in first and 'Capture reached capture_time_max of 10 seconds' in first
+    assert 'Matched line:    python 11' in second and 'HIT 2' in second
+
+
+def test_a_kill_that_both_match_is_not_joined_to_a_capture_that_the_stream_held(tmp_path, monkeypatch):
+    # the example config: the kill's pattern stands in the watch files and in always_notify. 'H' takes the HIT lines and 'H a'.
+    events = [('HIT 1\n', 0), ('H a\n', 50), ('HIT 2\n', 20), ('tail\n', 1)]
+    first, second = scripted(tmp_path, monkeypatch, events, 'H')
+    assert 'HIT 2' not in first and 'Matched line:    HIT 2' in second
+
+
+def test_a_line_that_both_match_counts_as_a_watched_one(tmp_path, monkeypatch):
+    # else the second I/O error would be a repeat in the first one's capture, named nowhere
+    dispatcher = recording_dispatcher(monkeypatch)
+    events = [('I/O error 1, segfault\n', 0), ('segfault\n', 50), ('I/O error 2\n', 20)]
+    assert len(scripted(tmp_path, monkeypatch, events, 'segfault', watch='I/O error')) == 2
+    assert [list(job['untold']) for job in dispatcher.jobs] == [[], ['I/O error 2']]
 
 
 # --- shutdown ---
@@ -1676,11 +1760,23 @@ def test_a_reload_that_finds_no_always_notify_pattern_keeps_those_it_had(tmp_pat
     new, always = tmp_path / 'new.txt', tmp_path / 'always.regex'
     new.write_text('NEW\n')
     always.write_text('(broken\n')
-    _hangup_capture(tmp_path, monkeypatch, ['quiet\n', 'NEW: Killed process 1\n'], 'quiet', always_notify_patterns=BOTH,
+    _hangup_capture(tmp_path, monkeypatch, ['quiet\n', 'Killed process 1\n'], 'quiet', always_notify_patterns=BOTH,
                     reload_patterns=lambda: fw._load_pattern_sets([str(new)], [str(always)]))
     printed = capsys.readouterr().out
-    assert [alert['lines'] for alert in dispatcher.alerts] == [['NEW: Killed process 1']]
+    assert [alert['lines'] for alert in dispatcher.alerts] == [['Killed process 1']]
     assert 'no usable always_notify patterns in' in printed and 'reloaded patterns: 0 regex, 1 plain\n' in printed
+
+
+def test_reloads_take_the_new_patterns_and_keep_the_always_notify_ones_that_loaded_last(tmp_path, monkeypatch):
+    dispatcher = recording_dispatcher(monkeypatch)
+    for name, text in (('one.txt', 'NEW1\n'), ('good.txt', 'ONE\n'), ('two.txt', 'NEW2\n'), ('broken.regex', '(broken\n')):
+        (tmp_path / name).write_text(text)
+    loads = iter([('one.txt', 'good.txt'), ('two.txt', 'broken.regex')])
+    lines = ['first reload\n', 'ONE one\n', 'START\n', 'second reload\n', 'NEW2 watched\n', 'ONE two\n', 'START again\n']
+    out = _hangup_capture(tmp_path, monkeypatch, lines, ('first', 'second'), always_notify_patterns={'fnmatch': {'*START*'}},
+                          reload_patterns=lambda: fw._load_pattern_sets(*[[str(tmp_path / name)] for name in next(loads)]))
+    assert [alert['lines'] for alert in dispatcher.alerts] == [['ONE one'], ['ONE two', 'NEW2 watched']]
+    assert '-> NEW2 watched' in incident_logs(out)[0].read_text()
 
 
 def test_sighup_without_a_reloader_changes_nothing(tmp_path, monkeypatch, capsys):

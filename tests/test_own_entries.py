@@ -17,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import types
 
 import pytest
 
@@ -718,10 +719,10 @@ def other(value, k=1):
     return ('0' if value[0] != '0' else '1') + value[1:]
 
 
-def watched(tmp_path, monkeypatch, *entries, module=fw, position=None):
+def watched(tmp_path, monkeypatch, *entries, module=fw, position=None, **options):
     """capture_messages of module (firewatcher, or a copy loaded under another name) on the journal: a first start that
     reads entries from journalctl -o export, or, with position (a JournalPosition), a start from it, for which the caller
-    has set up FakeJournalctl; the output folder."""
+    has set up FakeJournalctl; the output folder. options go to capture_messages."""
     if module is not fw:
         monkeypatch.setattr(module, 'select', fw.select)  # the tests' feeds, as for firewatcher itself
     if position is None:
@@ -731,7 +732,7 @@ def watched(tmp_path, monkeypatch, *entries, module=fw, position=None):
     pattern.write_text('HIT\n')
     out = tmp_path / 'out'
     module.capture_messages(FOLLOW, module.load_patterns([str(pattern)]), capture_time=60, output_folder=str(out),
-                            compress_after_months=0, delete_after_months=0, journal_position=position)
+                            compress_after_months=0, delete_after_months=0, journal_position=position, **options)
     return out
 
 
@@ -944,6 +945,19 @@ def test_text_in_another_programs_entry_never_makes_it_own(tmp_path, monkeypatch
         export(2, 'kernel: firewatcher[12]: HIT quoted by another program', SYSLOG_IDENTIFIER='app', _PID='7'))
     assert openers == ['user firewatcher-self: HIT in the second line']
     assert marked == ['kernel: firewatcher[12]: HIT quoted by another program']
+
+
+def test_its_own_entry_is_no_line_of_always_notify_either(tmp_path, monkeypatch):
+    # it would be pushed, logged as it is told, and pushed again
+    owed = []
+    monkeypatch.setattr(fw, '_start_dispatcher', lambda settings: types.SimpleNamespace(
+        tells=True, submit=lambda job: None, owe=owed.extend, untold=lambda incident=None: {}, captures=[], close=lambda: None))
+    out = watched(tmp_path, monkeypatch,
+                  export(1, 'Matched line:    Killed process 1', SYSLOG_IDENTIFIER='firewatcher', _PID='9'),
+                  export(2, 'Killed process 2', SYSLOG_IDENTIFIER='app', _PID='7'),
+                  always_notify_patterns={'fnmatch': {'*Killed process*'}})
+    assert openers_of(out) == ['Killed process 2']
+    assert [line.split(': ', 1)[1] for alert in owed for line in alert['lines']] == ['Killed process 2']
 
 
 def test_a_copy_named_after_another_program_matches_that_programs_entries(tmp_path, monkeypatch):

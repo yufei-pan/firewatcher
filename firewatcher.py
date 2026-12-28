@@ -31,7 +31,7 @@ import syslog
 import threading
 import zlib
 
-version = '1.85'
+version = '1.86'
 __version__ = version
 
 DEFAULT_OUTPUT_FOLDER = '/var/log/captured_messages/'
@@ -852,10 +852,11 @@ class PatternMatcher(object):
 	A `*text*` fnmatch pattern without wildcards inside is a plain substring test,
 	which is far cheaper than fnmatch's backtracking regex. Patterns are checked in
 	sorted order (regex, then substrings, then wildcard globs) so the label does not
-	depend on set order.
+	depend on set order; those of always_notify, whose lines count as watched by themselves, come after all of these.
 	"""
 
-	def __init__(self, patterns):
+	def __init__(self, patterns, always_notify=None):
+		self.always = PatternMatcher(always_notify) if always_notify else None
 		self.regexes = sorted(patterns.get('regex', ()), key=lambda regex: (regex.pattern, regex.flags))
 		self.substrings = []
 		self.globs = []
@@ -871,9 +872,9 @@ class PatternMatcher(object):
 					self.substrings.append((inner, pattern))
 
 	def matches(self, line):
-		"""(pattern, label) of each pattern the line matches, in the order above. The label is what is shown: the fnmatch
-		pattern, or the text the regex matched, which can differ on every line (the regex itself where that is empty), as much
-		of it as the longest title shows: an event, a title, a header and journal.log all carry it."""
+		"""(pattern, label) of each pattern the line matches, those of always_notify last. The label is what
+		is shown: the fnmatch pattern, or the text the regex matched, which can differ on every line (the regex itself where that is
+		empty), as much of it as the longest title shows: an event, a title, a header and journal.log all carry it."""
 		for regex in self.regexes:
 			matched = regex.search(line)
 			if matched:
@@ -884,6 +885,11 @@ class PatternMatcher(object):
 		for match, pattern in self.globs:
 			if match(line):
 				yield pattern, pattern
+		yield from self.always_matches(line)
+
+	def always_matches(self, line):
+		"""(pattern, label) of each pattern of always_notify that the line matches."""
+		return [] if self.always is None else list(self.always.matches(line))
 
 	def first_match(self, line):
 		"""Label of the first matching pattern: the regex match text or the fnmatch pattern."""
@@ -1078,8 +1084,8 @@ _CONFIG = (
 	('notify', 'events_token', 'events_token', 'str',
 	 'Optional secret sent as "Authorization: Bearer"; FIREWATCHER_EVENTS_TOKEN overrides this value.'),
 	('notify', 'always_notify', 'always_notify', 'patterns',
-	 'Pattern files or directories. A line that matched and also matches one of these is pushed as it is read\n'
-	 '(four pushes at once, then one each 6 minutes), whatever the LLM says, and posted to events_url with "push": true.\n'
+	 'Pattern files or directories. A line that matches one of these is captured and pushed as it is read (four pushes at\n'
+	 'once, then one each 6 minutes), whatever the watch patterns and the LLM say, and posted to events_url with "push": true.\n'
 	 'Blank: every alert waits for its capture.'),
 )
 _CONFIG_KEYS = tuple(row[:4] for row in _CONFIG)
@@ -1845,13 +1851,13 @@ def _alert(incident, label, lines, always=False, kinds=()):
 
 def _untold_alert(incident, matched=None):
 	"""The alert of a capture as firewatcher words it: its lines that no alert has named yet ({line: (label, kind)}), those of ordinary
-	users last, as anybody can write one, under the first one's label; None without one. With matched, (line, label, kind) of a line that
+	users last, as anybody can write one, under the first one's label; None without one. With matched, (line, label, kinds) of a line that
 	matched always_notify, the alert of that line, which names them too."""
 	untold = sorted(incident['untold'].items(), key=lambda item: not _by_system(item[1][1][1]))
 	lines, kinds = [line for line, _of in untold], [kind for _line, (_label, kind) in untold]
 	if matched is not None:
-		line, label, kind = matched
-		return _alert(incident, label, [line] + lines, True, [kind] + kinds)
+		line, label, own = matched
+		return _alert(incident, label, [line] + lines, True, own + kinds)
 	return _alert(incident, untold[0][1][0], lines, kinds=kinds) if untold else None
 
 
@@ -2108,22 +2114,22 @@ def _excerpt_marks(incident):
 	return marks[1:] if marks and marks[0] == incident.get('path') else None
 
 
-def _event_excerpt(incident, limit=EVENT_EXCERPT_JSON_MAX):
-	"""The capture excerpt for the events service: at most limit characters once JSON-encoded, '' without a capture."""
+def _event_excerpt(incident):
+	"""The capture excerpt for the events service: at most EVENT_EXCERPT_JSON_MAX characters once JSON-encoded, '' without a capture."""
 	import json
 	path = incident.get('path')
 	if not path:
 		return ''
 	marks = _excerpt_marks(incident)
-	budget = limit
+	budget = EVENT_EXCERPT_JSON_MAX
 	try:
 		excerpt = _capture_excerpt(path, budget, marks=marks)
 		# Control and non-ASCII characters grow when JSON-encoded; shrink the byte budget in proportion until it fits.
 		while budget > 0:
 			size = len(json.dumps(excerpt))
-			if size <= limit:
+			if size <= EVENT_EXCERPT_JSON_MAX:
 				return excerpt
-			budget = min(budget - 1, budget * limit // size)
+			budget = min(budget - 1, budget * EVENT_EXCERPT_JSON_MAX // size)
 			excerpt = _capture_excerpt(path, budget, marks=marks)
 	except OSError:
 		pass  # the capture is gone; the event still goes out
@@ -2250,8 +2256,11 @@ class IncidentDispatcher(object):
 
 	def submit(self, incident):
 		"""A finished capture, for the judge. Reading never waits for a server, or the next kill would wait with it: one that ends behind
-		CAPTURES_WAITING_MAX others is told by its lines, without the model; an events service does not get it, and the journal names it."""
+		CAPTURES_WAITING_MAX others is told by its lines, without the model; an events service does not get it, and the journal names it. A
+		run over what is there (filter_only) has no next kill to miss, so its reading waits for a place, until a stop."""
 		with self.wake:
+			while len(self.captures) > CAPTURES_WAITING_MAX and self.settings.filter_only and not _stop_requested:
+				self.wake.wait(STOP_LOOK)  # the handler of a stop only sets the flag
 			waiting = len(self.captures)
 			if waiting <= CAPTURES_WAITING_MAX:
 				self.captures.append(incident)
@@ -2941,7 +2950,7 @@ def _open_capture(output_folder, fallback_folder, read_time, matched_pattern, he
 	return CaptureFile(paths, CAPTURE_SYNC_INTERVAL, headroom=headroom, opened=listed)
 
 def _end_capture(capture, captured_line_counter, capture_line_count_max, incident=None, dispatcher=None, capture_time_max=None):
-	if not capture or capture.closed:
+	if capture.closed:
 		return
 	try:
 		if captured_line_counter > capture_line_count_max:
@@ -2973,17 +2982,17 @@ def capture_messages(command_to_run, patterns, capture_time=300, output_folder=D
 	min_free_percent is the free-space floor a capture may not take a filesystem below (0: none).
 	The capture_time seconds before a match are kept compressed in at most buffer_max_mb of memory;
 	capture_line_count_max bounds the lines written after it, a journal entry counting as one.
-	A matched line that also matches always_notify_patterns (load_patterns() output) is pushed as it is
-	read, while its capture goes on. After a SIGHUP, reload_patterns() supplies new
-	(patterns, always_notify_patterns) at the next line; if it raises, the old ones stay, and those of always_notify
-	stay where it gives none.
+	A line that matches always_notify_patterns (load_patterns() output) counts as matched, whether or not patterns
+	match it, and is pushed as it is read, while its capture goes on. A line that patterns match, more than
+	capture_time after the last such line in the capture, ends it and opens its own. After a SIGHUP, reload_patterns()
+	supplies new (patterns, always_notify_patterns) at the next line; if it raises, the old ones stay, and those of
+	always_notify stay where it gives none.
 	With journal_position (a JournalPosition), command_to_run is journalctl's follow command for a first start, the
 	journal is read on from the saved position (_JournalSource), each line read is recorded there, and the lines read
 	back from before the saved entry only refill the context.
 	"""
 	global _reload_requested
-	matcher = _as_matcher(patterns)
-	always_matcher = _as_matcher(always_notify_patterns) if always_notify_patterns else None
+	matcher = PatternMatcher(patterns, always_notify_patterns)
 	context = ContextBuffer(max(0, capture_time), buffer_max_mb * 1024 * 1024)
 	# The guard comes first, so the compressors' first runs already keep to its floor.
 	disk_guard = DiskGuard(min_free_percent, purge_interval=purge_interval)
@@ -2993,6 +3002,7 @@ def capture_messages(command_to_run, patterns, capture_time=300, output_folder=D
 	log_compressors = [Log_Compressor(folder, compress_after_months, delete_after_months, background=True, guard=disk_guard)
 					   for folder in (folders if clean_up else [])]
 	capture_until = None
+	watched_until = None  # when the open capture would end without its lines that only always_notify matches: a watched line after it opens its own
 	capture_ends_by = None  # capture_time_max after the capture opened; capture_until never passes it
 	capture = None
 	captured_line_counter = 0
@@ -3026,7 +3036,7 @@ def capture_messages(command_to_run, patterns, capture_time=300, output_folder=D
 				dispatcher.owe(journal_position.kept['owed'], journal_position.kept['unlisted'])
 
 	def end_capture(now):
-		nonlocal capture, capture_until, capture_ends_by, captured_line_counter, written
+		nonlocal capture, capture_until, watched_until, capture_ends_by, captured_line_counter, written
 		reached_max = capture_ends_by is not None and now >= capture_ends_by
 		_end_capture(capture, captured_line_counter, capture_line_count_max, incident=incident, dispatcher=dispatcher,
 					 capture_time_max=capture_time_max if reached_max else None)
@@ -3037,6 +3047,7 @@ def capture_messages(command_to_run, patterns, capture_time=300, output_folder=D
 		written = None
 		capture = None
 		capture_until = None
+		watched_until = None
 		capture_ends_by = None
 		captured_line_counter = 0
 
@@ -3119,9 +3130,9 @@ def capture_messages(command_to_run, patterns, capture_time=300, output_folder=D
 							except Exception as exc:
 								_journal(syslog.LOG_ERR, 'reloading patterns failed, keeping the old ones: %s' % exc)
 							else:
-								matcher = _as_matcher(new_patterns)
-								if new_always:  # where none loads any more, those it had stay, as the watch patterns do
-									always_matcher = _as_matcher(new_always)
+								# where none of always_notify loads any more, those it had stay, as the watch patterns do
+								always_notify_patterns = new_always or always_notify_patterns
+								matcher = PatternMatcher(new_patterns, always_notify_patterns)
 								_journal(syslog.LOG_INFO, 'reloaded patterns: %d regex, %d plain%s' % (
 									len(matcher.regexes), len(set(pattern for _test, pattern in matcher.substrings + matcher.globs)),
 									', always_notify too' if new_always else ''))
@@ -3157,6 +3168,11 @@ def capture_messages(command_to_run, patterns, capture_time=300, output_folder=D
 					else:
 						matched_pattern = matcher.find(line)
 					if matched_pattern is not None:
+						always = matcher.always_matches(line)
+						matched = list(matcher.matches(line))  # those of the watch patterns, then those of always_notify
+						watched = len(matched) > len(always)
+						if watched and watched_until is not None and now > watched_until:
+							end_capture(now)  # else a kill of a kind that this one has would be told nowhere
 						opened = capture is None
 						# what an alert and the model are given of the line, which the capture holds whole: as much as the body of a push takes
 						shown = line.strip()[:NTFY_BODY_MAX]
@@ -3239,18 +3255,20 @@ def capture_messages(command_to_run, patterns, capture_time=300, output_folder=D
 						writer = None if journal_position is None or stream.uid is None else stream.uid.decode('ascii', 'replace')
 						# other users' lines get half of the places, so what they log leaves some for the kernel's and root's
 						places = FIRST_LINES_MAX if _by_system(writer) else FIRST_LINES_MAX // 2
-						always = next(always_matcher.matches(line), None) if always_matcher is not None else None
-						for pattern, label in [*matcher.matches(line), *([always] if always else [])]:
+						kinds = []  # of every pattern it matches: a kill is no repeat of the other lines that a broad pattern of always_notify matches
+						for pattern, label in matched:
+							kind = [getattr(pattern, 'pattern', pattern), writer]
+							if kind not in kinds:
+								kinds.append(kind)
 							if len(incident['first_lines']) < places and (pattern, writer) not in incident['first_lines']:
 								incident['first_lines'][pattern, writer] = shown
-								incident['untold'].setdefault(shown, (label, [getattr(pattern, 'pattern', pattern), writer]))
+								incident['untold'].setdefault(shown, (label, kind))
 						capture.commit()
-						if always is not None and dispatcher is not None:
+						if always and dispatcher is not None:
 							# Told now, while the capture goes on, with the lines of it that no alert has named.
-							pattern, label = always
 							incident['untold'].pop(shown, None)
 							incident['alerted'] = True
-							dispatcher.owe([_untold_alert(handed(), (shown, label, [getattr(pattern, 'pattern', pattern), writer]))])
+							dispatcher.owe([_untold_alert(handed(), (shown, always[0][1], kinds))])
 							incident['untold'] = {}
 						if journal_position is not None:
 							# More may be untold now than at the last save, which a later line of one entry does not call for by itself.
@@ -3264,6 +3282,8 @@ def capture_messages(command_to_run, patterns, capture_time=300, output_folder=D
 						capture_until = now + (capture_time or 1)
 						if capture_ends_by is not None:
 							capture_until = min(capture_until, capture_ends_by)
+						if watched:
+							watched_until = capture_until
 						if captured_line_counter > capture_line_count_max:
 							end_capture(now)
 					# if the current line doesn't match the pattern, continue to write the logs to the current log file
@@ -3321,6 +3341,8 @@ EXAMPLE_PATTERNS = {
 		'Linux version\n'
 		'Out of memory\n'
 		'Killed process\n'
+		'due to memory pressure for /\n'
+		'due to memory used (\n'
 		'Call Trace\n'
 		'I/O error\n'
 		'bad sector\n'
@@ -4098,7 +4120,7 @@ def build_parser():
 	parser.add_argument('--ntfy-url', default=None, help='ntfy topic URL, for example https://ntfy.sh/mytopic.')
 	parser.add_argument('--ntfy-priority', type=int, default=None, help='ntfy priority 1-5. Default: 4.')
 	parser.add_argument('--ntfy-timeout', type=int, default=None, help='Seconds a whole push may take. Default: 10.')
-	parser.add_argument('--always-notify', action='append', default=None, metavar='PATH', help='Pattern file or directory (repeatable). A line that matched and also matches one of these is pushed as it is read, while its capture goes on, whatever the LLM says.')
+	parser.add_argument('--always-notify', action='append', default=None, metavar='PATH', help='Pattern file or directory (repeatable). A line that matches one of these is captured and pushed as it is read, whatever the watch patterns and the LLM say.')
 	parser.add_argument('-V','--version', action='version', version=f'%(prog)s {version}')
 	parser.set_defaults(filter_only=None, llm=None, notify=None)
 	return parser

@@ -3,6 +3,8 @@ Initializing cgroup subsys cpuset
 Linux version
 Out of memory
 Killed process
+due to memory pressure for /
+due to memory used (
 Call Trace
 I/O error
 bad sector

@@ -8,7 +8,7 @@ import time
 import pytest
 
 import firewatcher as fw
-from conftest import finished, kill_alert, tell
+from conftest import capture, finished, kill_alert, tell
 from test_position import FOLLOW, FakeJournalctl, T, cursor, entry, export_popen, jline, of_lines, run
 
 NOTIFY = '[notify]\nenabled = true\nntfy_url = https://ntfy.example/alerts\ntimeout = 2\n'
@@ -207,6 +207,23 @@ def test_a_storm_of_kills_is_told_whole_within_the_limit(tmp_path, monkeypatch, 
     assert fw.PUSH_BURST < len(server.pushes) <= fw.PUSH_BURST + took / fw.PUSH_GAP + 1
 
 
+def test_a_broad_pattern_of_always_notify_keeps_within_the_limit_and_hides_no_kill(tmp_path, server):
+    # nobody watches for these lines but always_notify: each counts, and a kill among them is named
+    server.takes = 0.05
+    script = 'n=0; while [ $n -lt 100 ]; do echo "job $n: python"; sleep 0.01; n=$((n+1)); done; '
+    live(tmp_path, script + "echo 'kernel: Killed process 7 (bash)'; " + script, always_notify_patterns={'fnmatch': {'*python*', '*Killed process*'}})
+    assert told(server.pushes) == 201 and len(server.pushes) <= fw.PUSH_BURST + 1
+    assert 'Killed process 7 (bash)' in ''.join(body for _at, _title, body in server.pushes)
+
+
+def test_a_kill_is_named_beside_the_lines_of_its_own_report_that_a_broad_pattern_matches(tmp_path, server):
+    # the kernel lists every process before it kills one: the kill, which a watch pattern matches too, is no repeat of those lines
+    server.takes = 0.2
+    report = ''.join("echo 'kernel: [%7d]  1000  123456 python3'; " % pid for pid in range(40)) + "echo '%s'" % kill(7, 'python3')
+    live(tmp_path, report, always_notify_patterns={'fnmatch': {'*python*'}})
+    assert told(server.pushes) == 41 and kill(7, 'python3') in ''.join(body for _at, _title, body in server.pushes)
+
+
 def test_a_real_kill_is_named_beside_a_users_flood(tmp_path, monkeypatch, server):
     monkeypatch.setattr(fw, 'PUSH_BURST', 2)
     server.takes = 0.3
@@ -316,6 +333,31 @@ def test_the_end_of_an_input_waits_until_every_capture_was_judged(tmp_path, monk
     names = ['P%d' % n for n in range(5 if call == 'post_event' else 4)]
     tell(settings(tmp_path, config.replace('timeout = 2', 'timeout = 1')), *[finished(pattern=name) for name in names])
     assert judged == names and not server.pushes and not any('stopping' in line for line in server.records)
+
+
+def test_the_reading_of_what_is_there_waits_for_a_place(tmp_path, monkeypatch, server):
+    # a file is read faster than its events go out: up to 1.85 a capture that ended behind 64 others was not posted (5 of 80 in a run)
+    monkeypatch.setattr(fw, 'CAPTURES_WAITING_MAX', 2)
+    server.takes = 0.02
+    capture(tmp_path, 'HIT\n' * 40, capture_line_count_max=0, notify_settings=settings(tmp_path, FILTER + NOTIFY + EVENTS))
+    assert len(server.events) == 20 and not [line for line in server.records if 'not sent' in line]
+
+
+def test_a_stop_ends_the_wait_for_a_place(tmp_path, monkeypatch, server):
+    monkeypatch.setattr(fw, 'CAPTURES_WAITING_MAX', 1)
+    gate, posts = threading.Event(), []
+    monkeypatch.setattr(fw, 'post_event', lambda url, token, payload, timeout: gate.wait(20) and posts.append(payload['pattern']))
+    worker = fw.IncidentDispatcher(settings(tmp_path, FILTER + NOTIFY + EVENTS))
+    for name in ('P0', 'P1'):
+        worker.submit(finished(pattern=name))
+    started = time.monotonic()
+    threading.Timer(0.5, setattr, (fw, '_stop_requested', True)).start()  # (the fixture of conftest.py puts it back)
+    worker.submit(finished(pattern='P2'))
+    took = time.monotonic() - started
+    gate.set()
+    worker.close()
+    assert 0.5 <= took < 5 and posts == ['P0', 'P1']
+    assert [line for line in server.records if 'not sent' in line] == ['firewatcher-self event post failed: 2 captures are waiting; not sent: /tmp/cap.log']
 
 
 @pytest.mark.parametrize('config, stop', [(FILTER, True), ('', False)], ids=['a stop', 'a journalctl that died'])
@@ -619,6 +661,17 @@ def start_again(tmp_path, monkeypatch, path, quiet=0.0, runs=None, **kw):
     opts = dict(output_folder=str(tmp_path / 'out'), compress_after_months=0, notify_settings=settings(tmp_path), always_notify_patterns=KILLS)
     opts.update(kw)
     fw.capture_messages(FOLLOW, {'fnmatch': {'*HIT*'}}, journal_position=position, **opts)
+
+
+def test_a_kill_that_the_run_before_read_is_marked_and_not_told_again(tmp_path, monkeypatch, server):
+    path = tmp_path / 'journal.position'
+    path.write_text(json.dumps({'cursor': cursor(0, 'HIT saved'), 'time': T, 'exe': None}))
+    start_again(tmp_path, monkeypatch, path, runs=dict(
+        cursor=([SAVED, entry(5, 'HIT now')], 0), reverse=([SAVED, entry(-5, kill(1))], 0), follow=([], 0)))
+    ((_at, title, body),) = server.pushes
+    assert title == 'box: *HIT*' and 'HIT now' in body and 'Killed' not in body
+    (log,) = (tmp_path / 'out').rglob('hit_*.log')
+    assert '-> ' + jline(-5, kill(1)).strip() in log.read_text()
 
 
 def test_a_start_tells_what_the_file_holds_and_takes_it_out_while_the_journal_is_quiet(tmp_path, monkeypatch, server):
