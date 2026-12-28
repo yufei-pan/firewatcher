@@ -230,6 +230,17 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Approved: chief's decision C1373, 2026-12-25, not the user's words. To undo, the user says: "never delete a capture by a
   clock that jumped".
 
+### Where journald keeps nothing but an old journal file is left, firewatcher follows that journal
+- Kind: known limitation
+- What the operator sees: with `Storage=none` in journald's settings and a file left in `/var/log/journal` or `/run/log/journal`, no capture and no push; the
+  first lines of a start name `journalctl` in `Monitoring [...]`. On CentOS 7 and EL8 that is the usual case, as the initramfs leaves such a file at each boot.
+  Up to 1.84 it is so with or without that file; from 1.85 on `/var/log/syslog` or `/var/log/messages` is read where there is none.
+- The way out: `Storage=volatile`, or `log_file` where the syslog daemon does not itself read the journal (README names both).
+- Why: firewatcher would have to read journald's own settings with all their drop-in files. On those two systems it would gain nothing: their rsyslog reads the
+  journal too, and writes nothing either then.
+- Revisit when: somebody runs `Storage=none` beside a syslog daemon that does not read the journal.
+- Approved: chief's decision C1673, 2026-12-27, not the user's words. To undo, the user says: "read journald's settings".
+
 ### `filter_only` over a file with more than 65 captures can leave events out
 - Kind: deferred
 - What the operator sees: with an events service, `filter_only = true` in the config and a log file that holds more captures than wait at once (64), some of
