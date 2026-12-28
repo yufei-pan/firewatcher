@@ -294,3 +294,9 @@ entries go last, in the same commit as the change:
 - Why we had to change: the end came in the middle of the last match's window. Where nothing matched after it, the lines behind that match were in no file: of 13 lines in the five minutes behind a kill 10 s before the end, none was kept.
 - Original design was wrong because: the bound was there so that a pattern that repeats still gives finished captures, and it was written as a limit on the length of a file. Only the next match makes a new capture due; the clock alone made an end with nothing behind it.
 - Lesson: when a long record is cut into parts, cut where the next part begins, not where a clock runs out: then no moment lies between two parts.
+
+## 2026-12-28 firewatcher 1.87: a capture goes by its first watched line, not by the line of always_notify that opened it
+- Changed: where a line that only `always_notify` matches opened a capture, the first line in it that a watch pattern matches starts both limits of the capture, `capture_time_max` and `capture_line_count_max`, anew, and the excerpt for the model and the events service is cut around that line. A watched line that ends such a capture has its whole window in its own file; before, a note there named the earlier one.
+- Why we had to change: from 1.86 a line of `always_notify` opens a capture by itself. A watched line that came into it had what was left of the line limit (of 1,000 lines behind a disk error 9,990 lines after a kill, 10 were kept), and the excerpt could leave it out.
+- Original design was wrong because: the limit and the excerpt were tied to the line that opened a capture, when only watched lines opened one. A second kind of line that opens one brought its own start into rules made for the first.
+- Lesson: when a new kind of event may open a record, look at every limit and pointer that counts from the opening, and ask which event it was meant for.

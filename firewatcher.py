@@ -2027,7 +2027,7 @@ def _capture_excerpt(path, max_bytes, marks=None):
 	"""Up to max_bytes of the capture for the model, read in pieces so a large capture never sits in memory.
 
 	marks is (header_end, match_end): byte offsets where the buffered context starts and where the line
-	that opened the capture ends. With them, a capture too big to send whole becomes the header, the lines
+	the capture goes by ends. With them, a capture too big to send whole becomes the header, the lines
 	just before the match (a quarter of the rest), the lines just after it (half), and the end of the
 	capture (a quarter), with each cut marked. Without them it is the head and the tail of the file.
 	"""
@@ -2984,8 +2984,8 @@ def capture_messages(command_to_run, patterns, capture_time=300, output_folder=D
 	The capture_time seconds before a match are kept compressed in at most buffer_max_mb of memory;
 	capture_line_count_max bounds the lines written after it, a journal entry counting as one.
 	A line that matches always_notify_patterns (load_patterns() output) counts as matched, whether or not patterns
-	match it, and is pushed as it is read, while its capture goes on. A line that patterns match, more than
-	capture_time after the last such line in the capture, ends it and opens its own. After a SIGHUP, reload_patterns()
+	match it, and is pushed as it is read, while its capture goes on. The first line in a capture that patterns match
+	starts both of its limits anew, and one more than capture_time after the last such line ends it and opens its own. After a SIGHUP, reload_patterns()
 	supplies new (patterns, always_notify_patterns) at the next line; if it raises, the old ones stay, and those of
 	always_notify stay where it gives none.
 	With journal_position (a JournalPosition), command_to_run is journalctl's follow command for a first start, the
@@ -3007,7 +3007,7 @@ def capture_messages(command_to_run, patterns, capture_time=300, output_folder=D
 	match_window = min(capture_time or 1, capture_time_max or float('inf'))
 	capture_until = None
 	watched_until = None  # when the open capture would end without its lines that only always_notify matches: a watched line after it opens its own
-	capture_ends_by = None  # capture_time_max after the capture opened: the first match after it opens a new one, so that each keeps its window
+	capture_ends_by = None  # capture_time_max after the line that the capture goes by: the first match after it opens a new one, so that each keeps its window
 	capture = None
 	captured_line_counter = 0
 	processed_line_counter = 0
@@ -3177,6 +3177,7 @@ def capture_messages(command_to_run, patterns, capture_time=300, output_folder=D
 						watched = len(matched) > len(always)
 						if watched and watched_until is not None and now > watched_until:
 							end_capture(now)  # else a kill of a kind that this one has would be told nowhere
+							earlier.clear()  # what led to it stands in that one, up to here: it goes into its own too
 						elif capture_ends_by is not None and now > capture_ends_by:
 							end_capture(now)
 						opened = capture is None
@@ -3197,8 +3198,6 @@ def capture_messages(command_to_run, patterns, capture_time=300, output_folder=D
 							capture = _open_capture(output_folder, fallback_folder, read_time, matched_pattern,
 													headroom=disk_guard.headroom if min_free_percent > 0 else None)
 							print(f"Capturing logs to {capture.path}" if capture.saved else "Capture not saved: no output folder could be written")
-							if capture_time_max > 0:
-								capture_ends_by = now + capture_time_max
 							capture.write(bcolors.warning + '-'*80 +bcolors.ENDC + '\n')
 							# Write the matched pattern and the line that matched
 							capture.write(f"{bcolors.warning}Matched pattern: {bcolors.critical}{matched_pattern}{bcolors.ENDC}\n")
@@ -3246,11 +3245,6 @@ def capture_messages(command_to_run, patterns, capture_time=300, output_folder=D
 									capture.write(buffered_line)
 								if capture.writing:
 									_add_to_ranges(written['ranges'], seq)
-							# Where the context starts and where the line that opened the capture ends, so the
-							# LLM excerpt can be built around the match. Only valid while the file stays the same.
-							match_end = capture.position()
-							if header_end and match_end and header_end[0] == match_end[0]:
-								incident['excerpt_marks'] = (match_end[0], header_end[1], match_end[1])
 						else:
 							# Append the line to the current log file
 							capture.write(_marked(line))
@@ -3258,6 +3252,15 @@ def capture_messages(command_to_run, patterns, capture_time=300, output_folder=D
 							if capture.writing:
 								_add_to_ranges(written['ranges'], processed_line_counter)
 								written['last_time'] = read_time
+						if opened or watched and watched_until is None:
+							# A capture goes by the line that opened it, then by its first watched one: both limits count from there, and the LLM excerpt
+							# is built around that line, by where the context starts and where the line ends. Only valid while the file stays the same.
+							captured_line_counter = 0
+							if capture_time_max > 0:
+								capture_ends_by = now + capture_time_max
+							match_end = capture.position()
+							if header_end and match_end and header_end[0] == match_end[0]:
+								incident['excerpt_marks'] = (match_end[0], header_end[1], match_end[1])
 						writer = None if journal_position is None or stream.uid is None else stream.uid.decode('ascii', 'replace')
 						# other users' lines get half of the places, so what they log leaves some for the kernel's and root's
 						places = FIRST_LINES_MAX if _by_system(writer) else FIRST_LINES_MAX // 2

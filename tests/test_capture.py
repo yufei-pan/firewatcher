@@ -823,6 +823,46 @@ def test_a_line_that_both_match_counts_as_a_watched_one(tmp_path, monkeypatch):
     assert [list(job['untold']) for job in dispatcher.jobs] == [[], ['I/O error 2']]
 
 
+def test_a_watched_line_that_ends_a_capture_has_what_led_to_it_in_its_own(tmp_path, monkeypatch):
+    # the model and the events service see only that one, and the capture it ended held those lines up to then
+    events = [('I/O error 1\n', 0), ('segfault\n', 50), ('ata1: failed command\n', 20), ('I/O error 2\n', 0)]
+    _first, second = scripted(tmp_path, monkeypatch, events, 'segfault', watch='I/O error')
+    assert 'ata1: failed command' in second and 'left out' not in second
+
+
+def test_a_watched_line_near_the_end_of_a_capture_that_always_notify_opened_keeps_the_lines_behind_it(tmp_path, monkeypatch):
+    # the kill ends the stream too, so no later line of it opens a capture that would hold them
+    events = [('python %d\n' % n, 1) for n in range(10)] + [('HIT\n', 0.5), ('behind it\n', 1.5), ('past it\n', 1)]
+    (only,) = scripted(tmp_path, monkeypatch, events, 'python', capture_time=2, capture_time_max=10)
+    assert 'behind it' in only and 'past it' not in only
+
+
+def test_capture_time_max_counts_from_the_first_watched_line_of_a_capture(tmp_path, monkeypatch):
+    # HIT comes 8.5 s after a line of the stream opened the capture
+    events = [('python %d.\n' % n, 1) for n in range(9)] + [('HIT\n', 0.5)] + [('python %d.\n' % n, 1) for n in range(9, 25)]
+    first, second = scripted(tmp_path, monkeypatch, events, 'python', capture_time=2, capture_time_max=10)
+    assert 'python 18.' in first and 'Matched line:    python 19.' in second
+
+
+def test_the_excerpt_is_cut_around_the_first_watched_line_of_a_capture(tmp_path, monkeypatch):
+    # else the model and the events service judge it by what is around the line of always_notify that opened the capture
+    dispatcher = recording_dispatcher(monkeypatch)
+    filler = [('app %d %s\n' % (n, 'x' * 90), 0.01) for n in range(1000)]
+    around = [('what led to it\n', 0), ('HIT\n', 0), ('behind it\n', 0)]
+    scripted(tmp_path, monkeypatch, [('segfault\n', 0)] + filler + around + filler + [('HIT again\n', 0)] + filler, 'segfault')
+    (job,) = dispatcher.jobs
+    excerpt = fw._capture_excerpt(job['path'], 14000, marks=fw._excerpt_marks(job))
+    assert 'what led to it' in excerpt and 'behind it' in excerpt and 'HIT again' not in excerpt
+
+
+def test_the_line_limit_counts_from_the_first_watched_line_of_a_capture_and_from_no_later_one(tmp_path):
+    # a file is read in no time, so that this limit alone ends a capture of it
+    body = 'segfault\n' + 'before\n' * 9 + 'HIT\n' + ''.join('%s %d.\n' % ('HIT' if n == 5 else 'behind', n) for n in range(1, 13))
+    out = capture(tmp_path, body, always_notify_patterns={'fnmatch': {'*segfault*'}}, capture_line_count_max=10)
+    (path,) = incident_logs(out)
+    assert 'behind 10.' in path.read_text() and 'behind 12.' not in path.read_text()
+
+
 # --- shutdown ---
 
 def test_interrupt_while_handling_a_line_still_finishes_the_capture(tmp_path, monkeypatch, capsys):

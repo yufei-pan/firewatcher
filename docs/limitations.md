@@ -232,15 +232,3 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   journal too, and writes nothing either then.
 - Revisit when: somebody runs `Storage=none` beside a syslog daemon that does not read the journal.
 - Approved: chief's decision C1673, 2026-12-27, not the user's words. To undo, the user says: "read journald's settings".
-
-### A watched line that comes into a capture of a line of `always_notify` has what is left of it
-- Kind: deferred
-- What the operator sees: only with a pattern that stands in the `always_notify` file and in no watch file. A line that a watch pattern
-  matches can come into a capture that such a line opened or held open. The capture then keeps, behind it, what is left of the hour and of
-  `--capture-line-count-max`, and the excerpt for the model or the events service is cut around the line that opened it. Where it starts a
-  capture of its own instead, the lines right before it are in the earlier file, which a note in the new one names. It is pushed and
-  captured all the same. Up to 1.85 such lines of `always_notify` did nothing, and the watched line had a capture of its own.
-- The way out: make the pattern narrower.
-- Why: two watched lines have always shared a capture so.
-- Revisit when: 1.87: the watched line takes the capture over.
-- Noted: 2026-12-28.
