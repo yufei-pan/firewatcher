@@ -15,8 +15,9 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   - However it reads, what it prints can be matched where it does not carry the tag `firewatcher`. From 1.83 its startup
     lines hold no pattern's text, so what is left is the echo of a match (`Matched pattern:`, `Matched line:`, the
     capture's file name), and an error line, its own or of a program it starts (`journalctl`, `tar`), that names a capture
-    or a pattern file. Such a line that arrives while a capture is open only goes into it, marked `->`; from 1.84 one that
-    also matches `always_notify` is pushed at once as well. One that arrives while
+    or a pattern file. Such a line that arrives while a capture is open only goes into it, marked `->` (from 1.86 a
+    watch pattern's line, this one too, starts its own where the last one in that capture is more than `--capture-time`
+    old); from 1.84 one that also matches `always_notify` is pushed at once as well. One that arrives while
     none is open opens a capture at once, and so does one that a start reads again (a first start, which reads the last
     `--tail-lines` lines, or from a recent boot on (1.84), or one after a hard kill, after a stop before journald had
     delivered the last lines, or after the journal lost the saved entry). That capture is pushed like any other.
