@@ -236,8 +236,8 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 ### What comes behind the last match of a capture that reaches `--capture-time-max` is not kept
 - Kind: deferred
 - What the operator sees: a capture that matching lines keep open ends `--capture-time-max` (an hour) after it opened, in the middle of
-  its last match's window. Where nothing matches after that, the lines behind that match are in no file: of 13 lines in the five
-  minutes behind a kill 10 s before the end, none. Any pattern does it, in 1.85 too; from 1.86 lines that only `always_notify` matches
+  its last match's window. Where nothing matches after that, the rest of that window is in no file: of 13 lines in the
+  five minutes behind a kill 10 s before the end, none was kept. Any pattern does it, in 1.85 too; from 1.86 lines that only `always_notify` matches
   keep a capture open as well, also one that a watched line comes into.
 - Why: that end goes by the clock. It could come with the next matching line, which opens the next capture, so that every match keeps
   its window; a capture then runs up to `--capture-time` longer.
@@ -251,7 +251,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   `--capture-line-count-max`, and the excerpt for the model or the events service is cut around the line that opened it. Where it starts a
   capture of its own instead, the lines right before it are in the earlier file, which a note in the new one names. It is pushed and
   captured all the same. Up to 1.85 such lines of `always_notify` did nothing, and the watched line had a capture of its own.
-- The way out: put the pattern into a watch file too, or make it narrower.
+- The way out: make the pattern narrower.
 - Why: two watched lines have always shared a capture so.
 - Revisit when: 1.87: the watched line takes the capture over.
 - Noted: 2026-12-28.
