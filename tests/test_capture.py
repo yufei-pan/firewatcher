@@ -855,6 +855,14 @@ def test_a_match_that_ends_a_capture_past_capture_time_max_has_its_whole_window_
     assert len(logs) == 2 and 'what led to it' in own and 'left out' not in own
 
 
+def test_a_storm_is_written_twice_at_most_where_capture_time_max_is_less_than_capture_time(tmp_path, monkeypatch):
+    # each match past the 10 s ends a capture and starts one; with 60 s before it each time a line would stand in seven files
+    events = [event for n in range(100) for event in (('HIT\n', 0.5), ('step %d.\n' % n, 0.5))]
+    logs = scripted(tmp_path, monkeypatch, events, 'segfault', capture_time=60, capture_time_max=10)
+    times = [sum('step %d.' % n in log for log in logs) for n in range(100)]
+    assert len(logs) > 7 and min(times) >= 1 and max(times) <= 2
+
+
 def test_a_watched_line_near_the_end_of_a_capture_that_always_notify_opened_keeps_the_lines_behind_it(tmp_path, monkeypatch):
     # the kill ends the stream too, so no later line of it opens a capture that would hold them
     events = [('python %d\n' % n, 1) for n in range(10)] + [('HIT\n', 0.5), ('behind it\n', 1.5), ('past it\n', 1)]

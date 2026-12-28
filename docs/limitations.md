@@ -194,7 +194,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Kind: known limitation
 - What the operator sees: once four pushes have gone (five, for a line that a watch pattern matches too), or after a push
   of such a line failed, the next goes 6 minutes later, however brief the fault. A line that no watch pattern matches can
-  wait 12 minutes where one that one matches took the fifth. Once 16 alerts wait, whatever they are, a further one of a
+  wait 12 minutes, once a line that one matches took the fifth. Once 16 alerts wait, whatever they are, a further one of a
   kind that is among them (the same patterns from the same user; for a watched line, among watched ones) is only counted;
   the first of another kind finds a place up to 24, or up to 32 where it is a line of `always_notify` from the kernel or
   root. A push names 32 lines. The rest is a number; they are in the capture files and the journal.

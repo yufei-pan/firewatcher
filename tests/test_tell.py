@@ -203,7 +203,7 @@ def test_a_storm_of_kills_is_told_whole_within_the_limit(tmp_path, monkeypatch, 
     started = live(tmp_path, script, capture_line_count_max=1500)
     took = time.monotonic() - started
     assert told(server.pushes) == 10000
-    # four at once, one more each gap, and the last one at the end
+    # five at once, one more each gap, and the last one at the end
     assert fw.PUSH_BURST < len(server.pushes) <= fw.PUSH_BURST + took / fw.PUSH_GAP + 1
 
 

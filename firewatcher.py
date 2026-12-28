@@ -31,7 +31,7 @@ import syslog
 import threading
 import zlib
 
-version = '1.86'
+version = '1.87'
 __version__ = version
 
 DEFAULT_OUTPUT_FOLDER = '/var/log/captured_messages/'
@@ -149,7 +149,7 @@ ANALYSIS_QUEUE_MAX = 4
 CAPTURES_WAITING_MAX = 64
 # One push tells all that is owed. PUSH_BURST of them may go at once (the four that the lines of always_notify have, and one more that
 # is kept for such a line that a watch pattern matches too: _burst), and one more each PUSH_GAP seconds: 245 in 24 hours of one run at
-# the most, as ntfy.sh takes 250 a day from one address. A measured storm of 132 captures in three hours comes to 34 pushes so, and no
+# the most, as ntfy.sh takes 250 a day from one address. A stand-in for a measured storm of 132 captures in three hours gives 34 pushes, and no
 # line that always_notify and a watch pattern match is told more than 6 minutes late, one of always_notify alone 12.
 PUSH_GAP = 360
 PUSH_BURST = 5
@@ -2982,7 +2982,8 @@ def capture_messages(command_to_run, patterns, capture_time=300, output_folder=D
 	"""Tail the log file and process lines with buffer management.
 
 	A capture ends capture_time after its last match; one older than capture_time_max ends at the next match, which opens a new one
-	with its whole window in it (0: however old it is, it goes on). A window is never longer than capture_time_max.
+	with its window in it (0: however old it is, it goes on). What follows a match, and what such a new one takes from before it, is never
+	longer than capture_time_max.
 	fallback_folder is where a capture continues when output_folder cannot be written (None: nowhere).
 	min_free_percent is the free-space floor a capture may not take a filesystem below (0: none).
 	The capture_time seconds before a match are kept compressed in at most buffer_max_mb of memory;
@@ -3180,11 +3181,14 @@ def capture_messages(command_to_run, patterns, capture_time=300, output_folder=D
 						matched = list(matcher.matches(line))  # those of the watch patterns, then those of always_notify
 						watched = len(matched) > len(always)
 						# A match ends the open capture once it is past capture_time_max, and a watched one also once past the window of the last watched
-						# line (else a kill of a kind that this capture has would be told nowhere). Either way it starts its own with its whole window:
-						# what led to it stands in the one it ended, up to here, and goes into its own too.
+						# line (else a kill of a kind that this capture has would be told nowhere). Either way it starts its own with its window:
+						# what led to it stands in the one it ended, up to here, and goes into its own too (of capture_time_max at the most, so that a storm
+						# is written twice, not once more at each end).
+						lead = max(0, capture_time)
 						if watched and watched_until is not None and now > watched_until or capture_ends_by is not None and now > capture_ends_by:
 							end_capture(now)
 							earlier.clear()
+							lead = min(lead, capture_time_max or lead)
 						opened = capture is None
 						# what an alert and the model are given of the line, which the capture holds whole: as much as the body of a push takes
 						shown = line.strip()[:NTFY_BODY_MAX]
@@ -3212,7 +3216,7 @@ def capture_messages(command_to_run, patterns, capture_time=300, output_folder=D
 							capture.write(f"{bcolors.warning}Captured at:     {datetime.datetime.now().isoformat()}{bcolors.ENDC}\n")
 							print(f"  Captured at:     {datetime.datetime.now().isoformat()}")
 							capture.write(bcolors.warning + '-'*80 +bcolors.ENDC + '\n')
-							since = line_time - max(0, capture_time)
+							since = line_time - lead
 							capture.write(f"{bcolors.warning}Logs since {datetime.datetime.fromtimestamp(since).isoformat()}:{bcolors.ENDC}\n")
 							if context.dropped_until is not None and context.dropped_until >= since:
 								capture.write(f"{bcolors.warning}Older cached in-memory lines were dropped to stay within buffer_max_mb {buffer_max_mb} MiB ...{bcolors.ENDC}\n")
