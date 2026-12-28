@@ -190,10 +190,11 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Approved: chief's decision C1373, 2026-12-25, not the user's words. To undo, the user says: "keep untold alerts for log
   files too".
 
-### A line of `always_notify` can reach you six minutes late, and past a number only as a number
+### A line of `always_notify` can reach you twelve minutes late, and past a number only as a number
 - Kind: known limitation
 - What the operator sees: once the four pushes have gone, or after a push of such a line failed, the next goes 6 minutes
-  later, however brief the fault. Once 16 alerts wait, whatever they are, a further one of a kind that is among them (the
+  later, however brief the fault. A line that no watch pattern matches gets only the first three, as the fourth is kept
+  for those that one matches, and can wait 12 minutes. Once 16 alerts wait, whatever they are, a further one of a kind that is among them (the
   same patterns from the same user) is only counted; the first of another kind finds a place up to 24, or up to 32 where
   it is a line of `always_notify` from the kernel or root. A push names 32 lines. The rest is a number; they are in the
   capture files and the journal.

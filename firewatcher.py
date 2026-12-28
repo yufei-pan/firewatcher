@@ -1031,7 +1031,7 @@ def _coerce_int(value, key):
 _CONFIG = (
 	('watch', 'patterns', 'pattern_file', 'patterns', 'Pattern files or directories, comma-separated or one per indented line.'),
 	('watch', 'log_file', 'log_file', 'path', 'Leave blank to use journald, then /var/log/syslog or /var/log/messages.'),
-	('watch', 'capture_time', 'capture_time', 'int', 'Seconds of context to capture after a match.'),
+	('watch', 'capture_time', 'capture_time', 'int', 'Seconds of context to capture after a match, never more than capture_time_max.'),
 	('watch', 'capture_time_max', 'capture_time_max', 'int',
 	 'Seconds after which a capture that is still open ends at the next match, which starts a new one; 0 disables.'),
 	('watch', 'output_folder', 'output_folder', 'path', 'Directory for incident captures and journal.log.'),
@@ -3647,9 +3647,9 @@ def _mount_units(paths):
 
 
 def render_unit_file(resolved, command=None):
-	"""Render a systemd unit from settings that _prepare_unit_settings made. Does not require systemd to be present. Its ExecStart runs command (resolve_command's words)
-	and then names only the config file, which holds every setting (any local user can read a unit, and the config is
-	0600)."""
+	"""Render a systemd unit from settings that _prepare_unit_settings made. Does not require systemd to be present. Its ExecStart
+	runs command (resolve_command's words) and then names only the config file, which holds every setting (any local user can
+	read a unit, and the config is 0600)."""
 	command = list(command or resolve_command())
 	words = command + ['--config', resolved.config_path]
 	exec_start = ' '.join([_quote_unit_arg(words[0], program=True)] + [_quote_unit_arg(word) for word in words[1:]])
@@ -4086,7 +4086,7 @@ def build_parser():
 	parser.add_argument('--log-file', type=str, help='Path to the log file to monitor. Default: the journal (journalctl) when one is kept, else /var/log/syslog, else /var/log/messages.')
 	# Never implemented; still accepted so existing units that pass it keep starting.
 	parser.add_argument('--workers', type=int, default=1, help=argparse.SUPPRESS)
-	parser.add_argument('-t','--capture-time', type=int, default=None, help='Time in seconds to capture logs after a match (0 counts as 1). Default: 300 seconds.')
+	parser.add_argument('-t','--capture-time', type=int, default=None, help='Time in seconds to capture logs after a match (0 counts as 1), never longer than --capture-time-max. Default: 300 seconds.')
 	parser.add_argument('--capture-time-max', type=int, default=None, help='Seconds after which a capture that is still open ends at the next match, which starts a new one, so that a pattern that keeps repeating still gives finished captures. 0 disables. Default: %d.' % DEFAULT_CAPTURE_TIME_MAX)
 	parser.add_argument('-o','--output-folder', type=str, default=None, help='Output folder for matched logs. Default: /var/log/captured_messages/')
 	parser.add_argument('--fallback-folder', type=str, default=None, help='Where a capture continues when the output folder cannot be written, such as a dead NFS mount. An empty string disables it. Default: %s' % DEFAULT_FALLBACK_FOLDER)
@@ -4127,7 +4127,7 @@ def build_parser():
 	parser.add_argument('--ntfy-url', default=None, help='ntfy topic URL, for example https://ntfy.sh/mytopic.')
 	parser.add_argument('--ntfy-priority', type=int, default=None, help='ntfy priority 1-5. Default: 4.')
 	parser.add_argument('--ntfy-timeout', type=int, default=None, help='Seconds a whole push may take. Default: 10.')
-	parser.add_argument('--always-notify', action='append', default=None, metavar='PATH', help='Pattern file or directory (repeatable). A line that matches one of these is captured and pushed as it is read, whatever the watch patterns and the LLM say.')
+	parser.add_argument('--always-notify', action='append', default=None, metavar='PATH', help='Pattern file or directory (repeatable). A line that matches one of these is captured and pushed as it is read, whatever the watch patterns and the LLM say. Put a pattern that must always reach you into a watch file too: the last push of the limit is kept for lines that both match.')
 	parser.add_argument('-V','--version', action='version', version=f'%(prog)s {version}')
 	parser.set_defaults(filter_only=None, llm=None, notify=None)
 	return parser
