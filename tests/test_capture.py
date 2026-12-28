@@ -394,6 +394,26 @@ def test_capture_time_max_ends_a_capture_its_pattern_keeps_extending(tmp_path, m
     assert 'Capture reached capture_time_max' not in second
 
 
+def test_a_match_near_capture_time_max_keeps_its_whole_window(tmp_path, monkeypatch):
+    # the capture is older than that when its window ends, and no later match opens one that would hold the lines behind it
+    events = [('HIT 1\n', 0), ('HIT 2\n', 50), ('HIT 3\n', 60), ('behind it\n', 50), ('past it\n', 20)]
+    (only,) = scripted(tmp_path, monkeypatch, events, 'segfault', capture_time_max=120)
+    assert 'behind it' in only and 'past it' not in only
+
+
+def test_an_endless_stream_of_matches_is_cut_once_each_capture_time_max_and_no_line_of_it_is_lost(tmp_path, monkeypatch):
+    # the line behind each match too, which comes a second before the next one
+    events = [pair for n in range(100) for pair in (('HIT %d.\n' % n, 1), ('behind %d.\n' % n, 1))]
+    logs = scripted(tmp_path, monkeypatch, events, 'segfault', capture_time=5, capture_time_max=50)
+    assert len(logs) == 4 and all(any(line.strip() in log for log in logs) for line, _dt in events)
+
+
+def test_a_window_is_no_longer_than_capture_time_max(tmp_path, monkeypatch):
+    events = [('HIT\n', 0), ('behind it\n', 19), ('past it\n', 2)]
+    (only,) = scripted(tmp_path, monkeypatch, events, 'segfault', capture_time_max=20)
+    assert 'behind it' in only and 'past it' not in only
+
+
 def test_capture_time_max_zero_disables_the_bound(tmp_path, monkeypatch):
     clock = Clock(1_000_000.0)
     clock.install(monkeypatch)

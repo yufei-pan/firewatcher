@@ -37,7 +37,7 @@ __version__ = version
 DEFAULT_OUTPUT_FOLDER = '/var/log/captured_messages/'
 # Where a capture continues when the output folder cannot be written (a dead NFS mount, a full disk).
 DEFAULT_FALLBACK_FOLDER = '/var/lib/firewatcher/captured_messages/'
-# A pattern that keeps matching keeps extending its capture; this bounds one capture's length.
+# A pattern that keeps matching keeps extending its capture; past this age the next match starts a new one.
 DEFAULT_CAPTURE_TIME_MAX = 3600
 DEFAULT_PATTERNS_DIR = '/etc/firewatcher/patterns.d'
 # Below this much free space, firewatcher deletes its own oldest months, then stops writing there.
@@ -1035,7 +1035,7 @@ _CONFIG = (
 	('watch', 'log_file', 'log_file', 'path', 'Leave blank to use journald, then /var/log/syslog or /var/log/messages.'),
 	('watch', 'capture_time', 'capture_time', 'int', 'Seconds of context to capture after a match.'),
 	('watch', 'capture_time_max', 'capture_time_max', 'int',
-	 'Longest one capture may run, in seconds, however often its pattern repeats; 0 disables.'),
+	 'Seconds after which a capture that is still open ends at the next match, which starts a new one; 0 disables.'),
 	('watch', 'output_folder', 'output_folder', 'path', 'Directory for incident captures and journal.log.'),
 	('watch', 'fallback_folder', 'fallback_folder', 'path',
 	 'Where a capture continues when output_folder cannot be written; leave blank to disable.'),
@@ -2977,7 +2977,8 @@ def _end_capture(capture, captured_line_counter, capture_line_count_max, inciden
 def capture_messages(command_to_run, patterns, capture_time=300, output_folder=DEFAULT_OUTPUT_FOLDER, compress_after_months=3, delete_after_months=0,capture_line_count_max=10000, notify_settings=None, capture_time_max=DEFAULT_CAPTURE_TIME_MAX, fallback_folder=None, always_notify_patterns=None, min_free_percent=0, buffer_max_mb=DEFAULT_BUFFER_MAX_MB, purge_interval=DEFAULT_PURGE_INTERVAL, reload_patterns=None, journal_position=None, clean_up=True):
 	"""Tail the log file and process lines with buffer management.
 
-	capture_time_max bounds how long one capture runs however often its pattern repeats (0: no bound).
+	A capture ends capture_time after its last match; one older than capture_time_max ends at the next match, which opens a new one
+	(0: however old it is, it goes on).
 	fallback_folder is where a capture continues when output_folder cannot be written (None: nowhere).
 	min_free_percent is the free-space floor a capture may not take a filesystem below (0: none).
 	The capture_time seconds before a match are kept compressed in at most buffer_max_mb of memory;
@@ -3001,9 +3002,12 @@ def capture_messages(command_to_run, patterns, capture_time=300, output_folder=D
 		folders.append(fallback_folder)
 	log_compressors = [Log_Compressor(folder, compress_after_months, delete_after_months, background=True, guard=disk_guard)
 					   for folder in (folders if clean_up else [])]
+	# How long a capture goes on after a match: 1 where capture_time is 0, so that the echo of the match, where it comes back in what is
+	# read, falls into its capture and opens none.
+	match_window = min(capture_time or 1, capture_time_max or float('inf'))
 	capture_until = None
 	watched_until = None  # when the open capture would end without its lines that only always_notify matches: a watched line after it opens its own
-	capture_ends_by = None  # capture_time_max after the capture opened; capture_until never passes it
+	capture_ends_by = None  # capture_time_max after the capture opened: the first match after it opens a new one, so that each keeps its window
 	capture = None
 	captured_line_counter = 0
 	processed_line_counter = 0
@@ -3157,7 +3161,7 @@ def capture_messages(command_to_run, patterns, capture_time=300, output_folder=D
 					# with that answer
 					context.append(line_time, processed_line_counter, line, own)
 
-					# A capture whose window (or capture_time_max) ran out before this line ends first,
+					# A capture whose window ran out before this line ends first,
 					# so a matching line starts a new capture instead of extending a finished one.
 					if capture and now > capture_until:
 						end_capture(now)
@@ -3173,6 +3177,8 @@ def capture_messages(command_to_run, patterns, capture_time=300, output_folder=D
 						watched = len(matched) > len(always)
 						if watched and watched_until is not None and now > watched_until:
 							end_capture(now)  # else a kill of a kind that this one has would be told nowhere
+						elif capture_ends_by is not None and now > capture_ends_by:
+							end_capture(now)
 						opened = capture is None
 						# what an alert and the model are given of the line, which the capture holds whole: as much as the body of a push takes
 						shown = line.strip()[:NTFY_BODY_MAX]
@@ -3277,11 +3283,7 @@ def capture_messages(command_to_run, patterns, capture_time=300, output_folder=D
 								# The capture holds the match, so the save is due now: it comes with the next entry, or as the read waits for one, when
 								# every line of this entry was handled. A crash before it repeats the capture after the restart, one after it its alert.
 								journal_position.next_save = 0
-						# If a match is found, set to capture the next capture_time seconds; 1 where it is 0, so that the echo of the match,
-						# where it comes back in what is read, falls into this capture and opens none
-						capture_until = now + (capture_time or 1)
-						if capture_ends_by is not None:
-							capture_until = min(capture_until, capture_ends_by)
+						capture_until = now + match_window
 						if watched:
 							watched_until = capture_until
 						if captured_line_counter > capture_line_count_max:
@@ -4080,7 +4082,7 @@ def build_parser():
 	# Never implemented; still accepted so existing units that pass it keep starting.
 	parser.add_argument('--workers', type=int, default=1, help=argparse.SUPPRESS)
 	parser.add_argument('-t','--capture-time', type=int, default=None, help='Time in seconds to capture logs after a match (0 counts as 1). Default: 300 seconds.')
-	parser.add_argument('--capture-time-max', type=int, default=None, help='Longest one capture may run, in seconds, however often its pattern repeats. A later match starts a new capture. 0 disables. Default: %d.' % DEFAULT_CAPTURE_TIME_MAX)
+	parser.add_argument('--capture-time-max', type=int, default=None, help='Seconds after which a capture that is still open ends at the next match, which starts a new one, so that a pattern that keeps repeating still gives finished captures. 0 disables. Default: %d.' % DEFAULT_CAPTURE_TIME_MAX)
 	parser.add_argument('-o','--output-folder', type=str, default=None, help='Output folder for matched logs. Default: /var/log/captured_messages/')
 	parser.add_argument('--fallback-folder', type=str, default=None, help='Where a capture continues when the output folder cannot be written, such as a dead NFS mount. An empty string disables it. Default: %s' % DEFAULT_FALLBACK_FOLDER)
 	parser.add_argument('--tail_lines', '--tail-lines', type=str, default=None, help='Number of lines to tail from the log file. Default: 20 lines. ( Note: Use +N to tail from the Nth line.) ( Note: +N does not work with journalctl.)')
@@ -4993,7 +4995,8 @@ def _watch(resolved):
 			else:
 				print(f"This journalctl cannot resume from a saved position (that needs -o export and --since=@); reading the last {resolved.tail_lines} lines.")
 	print(f"Monitoring {command_to_run} for patterns: {_pattern_counts(patterns)}")
-	print(f"Capturing logs for {resolved.capture_time} seconds, {resolved.capture_time_max or 'no'} seconds at most.")
+	print(f"Capturing logs for {resolved.capture_time} seconds after a match"
+		  + (f", in a new capture after {resolved.capture_time_max} seconds." if resolved.capture_time_max else "."))
 	print(f"Output folder: {resolved.output_folder}")
 	if resolved.fallback_folder:
 		print(f"Fallback folder: {resolved.fallback_folder}")

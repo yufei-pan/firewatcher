@@ -288,3 +288,9 @@ entries go last, in the same commit as the change:
 - Why we had to change: a pattern there without a counterpart in the watch files did nothing, without a word. On CentOS 7 that was every kill, with the example patterns and the `always_notify` file that README asks for, through all versions up to 1.84.
 - Original design was wrong because: `always_notify` was made to overrule the model's verdict on a finished capture, so it looked only at lines that had one. Once it became the way to be told at once, whoever wrote a line there meant "tell me of this", and the old condition stayed.
 - Lesson: a list that names what matters most works by itself. Where an entry counts only if a second list agrees, one that the second list lacks does nothing, and nothing says so. When a setting gets a new job, go through the conditions it had for the old one.
+
+## 2026-12-28 firewatcher 1.87: a capture past capture_time_max ends with the next match, not on the clock
+- Changed: `capture_time_max` is the age from which the next matching line ends a capture and opens a new one. Before, a capture ended that long after it opened, whatever was going on in it. One can now last up to `capture_time` longer. A match's own window is no longer than `capture_time_max`, as before.
+- Why we had to change: the end came in the middle of the last match's window. Where nothing matched after it, the lines behind that match were in no file: of 13 lines in the five minutes behind a kill 10 s before the end, none was kept.
+- Original design was wrong because: the bound was there so that a pattern that repeats still gives finished captures, and it was written as a limit on the length of a file. Only the next match makes a new capture due; the clock alone made an end with nothing behind it.
+- Lesson: when a long record is cut into parts, cut where the next part begins, not where a clock runs out: then no moment lies between two parts.

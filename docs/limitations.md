@@ -233,17 +233,6 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Revisit when: somebody runs `Storage=none` beside a syslog daemon that does not read the journal.
 - Approved: chief's decision C1673, 2026-12-27, not the user's words. To undo, the user says: "read journald's settings".
 
-### What comes behind the last match of a capture that reaches `--capture-time-max` is not kept
-- Kind: deferred
-- What the operator sees: a capture that matching lines keep open ends `--capture-time-max` (an hour) after it opened, in the middle of
-  its last match's window. Where nothing matches after that, the rest of that window is in no file: of 13 lines in the
-  five minutes behind a kill 10 s before the end, none was kept. Any pattern does it, in 1.85 too; from 1.86 lines that only `always_notify` matches
-  keep a capture open as well, also one that a watched line comes into.
-- Why: that end goes by the clock. It could come with the next matching line, which opens the next capture, so that every match keeps
-  its window; a capture then runs up to `--capture-time` longer.
-- Revisit when: 1.87.
-- Noted: 2026-12-28.
-
 ### A watched line that comes into a capture of a line of `always_notify` has what is left of it
 - Kind: deferred
 - What the operator sees: only with a pattern that stands in the `always_notify` file and in no watch file. A line that a watch pattern
