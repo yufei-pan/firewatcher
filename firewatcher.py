@@ -2979,7 +2979,7 @@ def capture_messages(command_to_run, patterns, capture_time=300, output_folder=D
 	"""Tail the log file and process lines with buffer management.
 
 	A capture ends capture_time after its last match; one older than capture_time_max ends at the next match, which opens a new one
-	(0: however old it is, it goes on).
+	with its whole window in it (0: however old it is, it goes on). A window is never longer than capture_time_max.
 	fallback_folder is where a capture continues when output_folder cannot be written (None: nowhere).
 	min_free_percent is the free-space floor a capture may not take a filesystem below (0: none).
 	The capture_time seconds before a match are kept compressed in at most buffer_max_mb of memory;
@@ -3176,11 +3176,12 @@ def capture_messages(command_to_run, patterns, capture_time=300, output_folder=D
 						always = matcher.always_matches(line)
 						matched = list(matcher.matches(line))  # those of the watch patterns, then those of always_notify
 						watched = len(matched) > len(always)
-						if watched and watched_until is not None and now > watched_until:
-							end_capture(now)  # else a kill of a kind that this one has would be told nowhere
-							earlier.clear()  # what led to it stands in that one, up to here: it goes into its own too
-						elif capture_ends_by is not None and now > capture_ends_by:
+						# A match ends the open capture once it is past capture_time_max, and a watched one also once past the window of the last watched
+						# line (else a kill of a kind that this capture has would be told nowhere). Either way it starts its own with its whole window:
+						# what led to it stands in the one it ended, up to here, and goes into its own too.
+						if watched and watched_until is not None and now > watched_until or capture_ends_by is not None and now > capture_ends_by:
 							end_capture(now)
+							earlier.clear()
 						opened = capture is None
 						# what an alert and the model are given of the line, which the capture holds whole: as much as the body of a push takes
 						shown = line.strip()[:NTFY_BODY_MAX]

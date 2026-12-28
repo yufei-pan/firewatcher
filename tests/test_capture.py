@@ -841,6 +841,20 @@ def test_a_watched_line_that_ends_a_capture_has_what_led_to_it_in_its_own(tmp_pa
     assert 'ata1: failed command' in second and 'left out' not in second
 
 
+@pytest.mark.parametrize('before, match', [
+    (['I/O error 1', 'I/O error 2'], 'I/O error 3'),  # watched, and the window of the last watched line has not run out
+    (['segfault 1', 'segfault 2'], 'I/O error 3'),  # the first watched line: always_notify alone held the capture
+    (['segfault 1', 'segfault 2'], 'segfault 3'),  # a line that only always_notify matches
+    (['I/O error 1', 'I/O error 2'], 'segfault 3'),  # one of those, in a capture of watched lines
+])
+def test_a_match_that_ends_a_capture_past_capture_time_max_has_its_whole_window_in_its_own(tmp_path, monkeypatch, before, match):
+    # capture_time_max 100, capture_time 60: the match comes 105 s after the capture opened, 15 s after what led to it
+    events = [(before[0] + '\n', 0), (before[1] + '\n', 50), ('what led to it\n', 40), (match + '\n', 15)]
+    logs = scripted(tmp_path, monkeypatch, events, 'segfault', watch='I/O error', capture_time_max=100)
+    (own,) = [log for log in logs if 'Matched line:    %s' % match in log]
+    assert len(logs) == 2 and 'what led to it' in own and 'left out' not in own
+
+
 def test_a_watched_line_near_the_end_of_a_capture_that_always_notify_opened_keeps_the_lines_behind_it(tmp_path, monkeypatch):
     # the kill ends the stream too, so no later line of it opens a capture that would hold them
     events = [('python %d\n' % n, 1) for n in range(10)] + [('HIT\n', 0.5), ('behind it\n', 1.5), ('past it\n', 1)]
