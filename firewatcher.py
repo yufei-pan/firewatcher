@@ -2116,22 +2116,22 @@ def _excerpt_marks(incident):
 	return marks[1:] if marks and marks[0] == incident.get('path') else None
 
 
-def _event_excerpt(incident, limit=EVENT_EXCERPT_JSON_MAX):
-	"""The capture excerpt for the events service: at most limit characters once JSON-encoded, '' without a capture."""
+def _event_excerpt(incident):
+	"""The capture excerpt for the events service: at most EVENT_EXCERPT_JSON_MAX characters once JSON-encoded, '' without a capture."""
 	import json
 	path = incident.get('path')
 	if not path:
 		return ''
 	marks = _excerpt_marks(incident)
-	budget = limit
+	budget = EVENT_EXCERPT_JSON_MAX
 	try:
 		excerpt = _capture_excerpt(path, budget, marks=marks)
 		# Control and non-ASCII characters grow when JSON-encoded; shrink the byte budget in proportion until it fits.
 		while budget > 0:
 			size = len(json.dumps(excerpt))
-			if size <= limit:
+			if size <= EVENT_EXCERPT_JSON_MAX:
 				return excerpt
-			budget = min(budget - 1, budget * limit // size)
+			budget = min(budget - 1, budget * EVENT_EXCERPT_JSON_MAX // size)
 			excerpt = _capture_excerpt(path, budget, marks=marks)
 	except OSError:
 		pass  # the capture is gone; the event still goes out
@@ -2952,7 +2952,7 @@ def _open_capture(output_folder, fallback_folder, read_time, matched_pattern, he
 	return CaptureFile(paths, CAPTURE_SYNC_INTERVAL, headroom=headroom, opened=listed)
 
 def _end_capture(capture, captured_line_counter, capture_line_count_max, incident=None, dispatcher=None, capture_time_max=None):
-	if not capture or capture.closed:
+	if capture.closed:
 		return
 	try:
 		if captured_line_counter > capture_line_count_max:

@@ -115,11 +115,6 @@ def test_capture_skips_own_syslog_lines(tmp_path):
     assert 'firewatcher[12]' not in matched_line
 
 
-def test_end_capture_none_is_noop(tmp_path):
-    fw._end_capture(None, 0, 10)
-    fw._end_capture('', 0, 10)
-
-
 def test_capture_keyboardinterrupt_ends_open_window(tmp_path, monkeypatch, capsys):
     pat = tmp_path / 'p.txt'
     pat.write_text('HIT\n')
