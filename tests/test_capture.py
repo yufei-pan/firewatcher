@@ -788,10 +788,19 @@ def test_capture_time_max_ends_a_capture_that_a_stream_of_always_notify_holds_op
     assert 'Matched line:    python 11' in second and 'HIT 2' in second
 
 
-def test_a_watched_line_moves_the_end_each_time_where_always_notify_matches_it_too(tmp_path, monkeypatch):
-    events = [('HIT 1\n', 0), ('HIT 2\n', 50), ('HIT 3\n', 50), ('tail\n', 50)]
-    (only,) = scripted(tmp_path, monkeypatch, events, 'HIT')
-    assert 'tail' in only
+def test_a_kill_that_both_match_is_not_joined_to_a_capture_that_the_stream_held(tmp_path, monkeypatch):
+    # the example config: the kill's pattern stands in the watch files and in always_notify. 'H' takes the HIT lines and 'H a'.
+    events = [('HIT 1\n', 0), ('H a\n', 50), ('HIT 2\n', 20), ('tail\n', 1)]
+    first, second = scripted(tmp_path, monkeypatch, events, 'H')
+    assert 'HIT 2' not in first and 'Matched line:    HIT 2' in second
+
+
+def test_a_line_that_both_match_counts_as_a_watched_one(tmp_path, monkeypatch):
+    # else the second I/O error would be a repeat in the first one's capture, named nowhere
+    dispatcher = recording_dispatcher(monkeypatch)
+    events = [('I/O error 1, segfault\n', 0), ('segfault\n', 50), ('I/O error 2\n', 20)]
+    assert len(scripted(tmp_path, monkeypatch, events, 'segfault', watch='I/O error')) == 2
+    assert [list(job['untold']) for job in dispatcher.jobs] == [[], ['I/O error 2']]
 
 
 # --- shutdown ---
