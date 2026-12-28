@@ -1853,13 +1853,13 @@ def _alert(incident, label, lines, always=False, kinds=()):
 
 def _untold_alert(incident, matched=None):
 	"""The alert of a capture as firewatcher words it: its lines that no alert has named yet ({line: (label, kind)}), those of ordinary
-	users last, as anybody can write one, under the first one's label; None without one. With matched, (line, label, kind) of a line that
+	users last, as anybody can write one, under the first one's label; None without one. With matched, (line, label, kinds) of a line that
 	matched always_notify, the alert of that line, which names them too."""
 	untold = sorted(incident['untold'].items(), key=lambda item: not _by_system(item[1][1][1]))
 	lines, kinds = [line for line, _of in untold], [kind for _line, (_label, kind) in untold]
 	if matched is not None:
-		line, label, kind = matched
-		return _alert(incident, label, [line] + lines, True, [kind] + kinds)
+		line, label, own = matched
+		return _alert(incident, label, [line] + lines, True, own + kinds)
 	return _alert(incident, untold[0][1][0], lines, kinds=kinds) if untold else None
 
 
@@ -2985,7 +2985,8 @@ def capture_messages(command_to_run, patterns, capture_time=300, output_folder=D
 	The capture_time seconds before a match are kept compressed in at most buffer_max_mb of memory;
 	capture_line_count_max bounds the lines written after it, a journal entry counting as one.
 	A line that matches always_notify_patterns (load_patterns() output) counts as matched, whether or not patterns
-	match it, and is pushed as it is read, while its capture goes on. After a SIGHUP, reload_patterns() supplies new
+	match it, and is pushed as it is read, while its capture goes on; one that no pattern matches moves the capture's
+	end only as the first of its pattern and writer in it. After a SIGHUP, reload_patterns() supplies new
 	(patterns, always_notify_patterns) at the next line; if it raises, the old ones stay, and those of always_notify
 	stay where it gives none.
 	With journal_position (a JournalPosition), command_to_run is journalctl's follow command for a first start, the
@@ -3250,17 +3251,23 @@ def capture_messages(command_to_run, patterns, capture_time=300, output_folder=D
 						# other users' lines get half of the places, so what they log leaves some for the kernel's and root's
 						places = FIRST_LINES_MAX if _by_system(writer) else FIRST_LINES_MAX // 2
 						always = matcher.always_match(line)
-						for pattern, label in matcher.matches(line):
+						kinds = []  # of every pattern it matches: a kill is no repeat of the other lines that a broad pattern of always_notify matches
+						matched = list(matcher.matches(line))  # those of the watch patterns, then the one of always_notify
+						first_of_kind = False  # whether the capture takes a first line from it
+						for pattern, label in matched:
+							kind = [getattr(pattern, 'pattern', pattern), writer]
+							if kind not in kinds:
+								kinds.append(kind)
 							if len(incident['first_lines']) < places and (pattern, writer) not in incident['first_lines']:
 								incident['first_lines'][pattern, writer] = shown
-								incident['untold'].setdefault(shown, (label, [getattr(pattern, 'pattern', pattern), writer]))
+								incident['untold'].setdefault(shown, (label, kind))
+								first_of_kind = True
 						capture.commit()
 						if always is not None and dispatcher is not None:
 							# Told now, while the capture goes on, with the lines of it that no alert has named.
-							pattern, label = always
 							incident['untold'].pop(shown, None)
 							incident['alerted'] = True
-							dispatcher.owe([_untold_alert(handed(), (shown, label, [getattr(pattern, 'pattern', pattern), writer]))])
+							dispatcher.owe([_untold_alert(handed(), (shown, always[1], kinds))])
 							incident['untold'] = {}
 						if journal_position is not None:
 							# More may be untold now than at the last save, which a later line of one entry does not call for by itself.
@@ -3270,10 +3277,13 @@ def capture_messages(command_to_run, patterns, capture_time=300, output_folder=D
 								# every line of this entry was handled. A crash before it repeats the capture after the restart, one after it its alert.
 								journal_position.next_save = 0
 						# If a match is found, set to capture the next capture_time seconds; 1 where it is 0, so that the echo of the match,
-						# where it comes back in what is read, falls into this capture and opens none
-						capture_until = now + (capture_time or 1)
-						if capture_ends_by is not None:
-							capture_until = min(capture_until, capture_ends_by)
+						# where it comes back in what is read, falls into this capture and opens none. A line that only always_notify
+						# matches does so only as the first of its kind: a stream of them would hold the capture open, and a later watched
+						# line of a kind that it has is told nowhere.
+						if first_of_kind or always is None or len(matched) > 1:
+							capture_until = now + (capture_time or 1)
+							if capture_ends_by is not None:
+								capture_until = min(capture_until, capture_ends_by)
 						if captured_line_counter > capture_line_count_max:
 							end_capture(now)
 					# if the current line doesn't match the pattern, continue to write the logs to the current log file

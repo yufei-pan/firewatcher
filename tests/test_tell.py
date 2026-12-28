@@ -216,6 +216,14 @@ def test_a_broad_pattern_of_always_notify_keeps_within_the_limit_and_hides_no_ki
     assert 'Killed process 7 (bash)' in ''.join(body for _at, _title, body in server.pushes)
 
 
+def test_a_kill_is_named_beside_the_lines_of_its_own_report_that_a_broad_pattern_matches(tmp_path, server):
+    # the kernel lists every process before it kills one: the kill, which a watch pattern matches too, is no repeat of those lines
+    server.takes = 0.2
+    report = ''.join("echo 'kernel: [%7d]  1000  123456 python3'; " % pid for pid in range(40)) + "echo '%s'" % kill(7, 'python3')
+    live(tmp_path, report, always_notify_patterns={'fnmatch': {'*python*'}})
+    assert told(server.pushes) == 41 and kill(7, 'python3') in ''.join(body for _at, _title, body in server.pushes)
+
+
 def test_a_real_kill_is_named_beside_a_users_flood(tmp_path, monkeypatch, server):
     monkeypatch.setattr(fw, 'PUSH_BURST', 2)
     server.takes = 0.3
@@ -342,8 +350,8 @@ def test_a_stop_ends_the_wait_for_a_place(tmp_path, monkeypatch, server):
     worker = fw.IncidentDispatcher(settings(tmp_path, FILTER + NOTIFY + EVENTS))
     for name in ('P0', 'P1'):
         worker.submit(finished(pattern=name))
-    threading.Timer(0.5, setattr, (fw, '_stop_requested', True)).start()  # (the fixture of conftest.py puts it back)
     started = time.monotonic()
+    threading.Timer(0.5, setattr, (fw, '_stop_requested', True)).start()  # (the fixture of conftest.py puts it back)
     worker.submit(finished(pattern='P2'))
     took = time.monotonic() - started
     gate.set()
