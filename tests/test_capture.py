@@ -808,6 +808,17 @@ def test_capture_time_max_ends_a_capture_that_a_stream_of_always_notify_holds_op
     assert 'Matched line:    python 11' in second and 'HIT 2' in second
 
 
+@pytest.mark.parametrize('capture_time_max', [50, 0])
+def test_a_pattern_that_keeps_repeating_does_not_hold_up_the_compressor(tmp_path, monkeypatch, capture_time_max):
+    # the next match ends one capture and opens the next, or with no capture_time_max one stays open: no line comes between two
+    runs = []
+    monkeypatch.setattr(fw.Log_Compressor, '_compressLogs', lambda self: runs.append(1))
+    monkeypatch.setattr(fw, 'COMPRESS_INTERVAL', 20)
+    events = [pair for n in range(100) for pair in (('HIT %d.\n' % n, 1), ('behind %d.\n' % n, 1))]
+    scripted(tmp_path, monkeypatch, events, 'segfault', capture_time=5, capture_time_max=capture_time_max)
+    assert len(runs) > 3  # at the start, and about every 20 of the 200 seconds
+
+
 def test_a_kill_that_both_match_is_not_joined_to_a_capture_that_the_stream_held(tmp_path, monkeypatch):
     # the example config: the kill's pattern stands in the watch files and in always_notify. 'H' takes the HIT lines and 'H a'.
     events = [('HIT 1\n', 0), ('H a\n', 50), ('HIT 2\n', 20), ('tail\n', 1)]

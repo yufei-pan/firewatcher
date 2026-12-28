@@ -3302,10 +3302,10 @@ def capture_messages(command_to_run, patterns, capture_time=300, output_folder=D
 							written['last_time'] = read_time
 						if captured_line_counter > capture_line_count_max:
 							end_capture(now)
-					# if no capture is open, check for log compression
-					else:
-						for log_compressor in log_compressors:
-							log_compressor.startCompressLogs()
+					# The compression check, for each line, also while a capture is open: where a pattern keeps repeating, no line may come between
+					# two captures. It returns at once within COMPRESS_INTERVAL of the last run.
+					for log_compressor in log_compressors:
+						log_compressor.startCompressLogs()
 					if processed_line_counter % 10000 == 0:
 						print(f"Processed {processed_line_counter} lines.")
 			except KeyboardInterrupt:
