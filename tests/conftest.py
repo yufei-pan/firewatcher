@@ -261,9 +261,9 @@ def finished(path='/tmp/cap.log', pattern='HIT', line='HIT now', **extra):
                  'first_lines': {(pattern, None): line}, 'untold': {line: (pattern, [pattern, None])}}, **extra)
 
 
-def kill_alert(line='HIT now', label='HIT', others=(), incident=None):
-    """The alert of a line that matched always_notify in a capture."""
-    return fw._alert(incident or finished(), label, [line] + list(others), True, [[label, None]])
+def kill_alert(line='HIT now', label='HIT', others=(), incident=None, watched=True):
+    """The alert of a line that matched always_notify in a capture, and a watch pattern too where watched."""
+    return fw._alert(incident or finished(), label, [line] + list(others), True, [[label, None]], watched)
 
 
 def tell(settings, *incidents, **kw):

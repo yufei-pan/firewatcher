@@ -224,6 +224,43 @@ def test_a_kill_is_named_beside_the_lines_of_its_own_report_that_a_broad_pattern
     assert told(server.pushes) == 41 and kill(7, 'python3') in ''.join(body for _at, _title, body in server.pushes)
 
 
+def test_a_flood_of_a_broad_pattern_leaves_a_push_to_a_kill_that_a_watch_pattern_matches_too(tmp_path, server):
+    # up to 1.86 the flood had all four, and the kill was named 6 minutes later, here by the last push
+    server.takes = 0.05
+    flood = 'n=0; while [ $n -lt 100 ]; do echo "job $n: python3"; sleep 0.01; n=$((n+1)); done; '
+    live(tmp_path, flood + "echo '%s'; sleep 0.5; %s" % (kill(7, 'python3'), flood), always_notify_patterns={'fnmatch': {'*python*'}})
+    bodies = [body for _at, _title, body in server.pushes]
+    assert [kill(7, 'python3') in body for body in bodies] == [False, False, False, True, False] and told(server.pushes) == 201
+    assert bodies[3].startswith(kill(7, 'python3'))  # not behind the lines that waited
+
+
+def test_what_is_kept_for_a_kill_comes_out_of_the_limit(tmp_path, monkeypatch, server):
+    monkeypatch.setattr(fw, 'PUSH_GAP', 2)
+    worker = fw.IncidentDispatcher(settings(tmp_path))
+
+    def owe(count, watched, pushes):
+        before = len(server.pushes)
+        for n in range(count):
+            worker.owe([kill_alert('%s %d' % (watched, n), str(watched), watched=watched)])
+            until(lambda: len(server.pushes) >= min(pushes, before + n + 1))
+        time.sleep(0.2)
+        assert len(server.pushes) == pushes
+
+    started = time.monotonic()
+    owe(6, False, 3)
+    owe(6, True, 4)
+    until(lambda: len(server.pushes) == 5)  # the next kill waits for its turn, and takes along what waits
+    until(lambda: not worker.owed and not worker.unlisted)
+    assert server.pushes[4][0] - started >= 2 - 0.1
+    # what only always_notify matches then waits one turn longer, so that the last push is there again for a kill
+    owe(1, False, 5)
+    until(lambda: len(server.pushes) == 6)
+    assert server.pushes[5][0] - server.pushes[4][0] >= 4 - 0.1
+    owe(1, False, 6)
+    owe(1, True, 7)
+    worker.close()
+
+
 def test_a_real_kill_is_named_beside_a_users_flood(tmp_path, monkeypatch, server):
     monkeypatch.setattr(fw, 'PUSH_BURST', 2)
     server.takes = 0.3
@@ -852,3 +889,6 @@ def test_what_is_no_alert_in_the_position_file_is_passed_over(tmp_path, held):
 def test_what_is_owed_reads_back_as_it_was_saved(tmp_path):
     held = {'owed': [kill_alert('caf\u00e9 \udcff', 'P', ['b'], finished(excerpt_marks=['/tmp/cap.log', 1, 2])), fw._untold_alert(finished(None))], 'unlisted': 5}
     assert fw._alerts_in(json.loads(json.dumps(held))) == held
+    # as 1.86 saved it
+    old = [dict((name, alert[name]) for name in alert if name != 'watched') for alert in held['owed']]
+    assert fw._alerts_in({'owed': old, 'unlisted': 5}) == dict(held, owed=[dict(alert, watched=False) for alert in held['owed']])

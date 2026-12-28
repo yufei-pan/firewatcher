@@ -300,3 +300,9 @@ entries go last, in the same commit as the change:
 - Why we had to change: from 1.86 a line of `always_notify` opens a capture by itself. A watched line that came into it had what was left of the line limit (of 1,000 lines behind a disk error 9,990 lines after a kill, 10 were kept), and the excerpt could leave it out.
 - Original design was wrong because: the limit and the excerpt were tied to the line that opened a capture, when only watched lines opened one. A second kind of line that opens one brought its own start into rules made for the first.
 - Lesson: when a new kind of event may open a record, look at every limit and pointer that counts from the opening, and ask which event it was meant for.
+
+## 2026-12-28 firewatcher 1.87: the last push of the limit is kept for a line that a watch pattern matches too
+- Changed: of the four pushes that may go at once, a line that only `always_notify` matches takes the first three. The last one is kept for a line of `always_notify` that a watch pattern matches too, which also leads the push. An alert in the position file says so in a new field, `watched`; 1.86 reads past it, and a file without it reads as no.
+- Why we had to change: 1.86 made every line of `always_notify` count by itself, so a broad pattern there (`python`) used up the four pushes with the lines of a kill's own report, and the kill behind them, which a watch pattern matches too, waited 6 minutes for its name (in 4 of 9 runs on CentOS 7; 1.85 named it at once).
+- Original design was wrong because: the limit knew two kinds, captures and lines of `always_notify`, and kept a share for the second. That kind then came to hold both what an operator names twice and what one broad word matches.
+- Lesson: a limit that several kinds of messages share keeps a part of itself for the kind that matters most, taken out of the limit, not added to it. When a kind grows wider, look again at what was kept for it.

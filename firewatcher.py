@@ -149,7 +149,7 @@ ANALYSIS_QUEUE_MAX = 4
 CAPTURES_WAITING_MAX = 64
 # One push tells all that is owed. PUSH_BURST of them may go at once, and one more each PUSH_GAP seconds: 244 in 24 hours of one run
 # at the most, as ntfy.sh takes 250 a day from one address. Replayed over a measured storm of 132 captures in three hours, that is 33
-# pushes, and no line of always_notify is told more than 6 minutes late.
+# pushes, and no line that always_notify and a watch pattern match is told more than 6 minutes late, one of always_notify alone 12 (_burst).
 PUSH_GAP = 360
 PUSH_BURST = 4
 # The most alerts that wait by name, and the most lines of a push that tells several: each then has 112 bytes of its body, which hold
@@ -1084,8 +1084,9 @@ _CONFIG = (
 	('notify', 'events_token', 'events_token', 'str',
 	 'Optional secret sent as "Authorization: Bearer"; FIREWATCHER_EVENTS_TOKEN overrides this value.'),
 	('notify', 'always_notify', 'always_notify', 'patterns',
-	 'Pattern files or directories. A line that matches one of these is captured and pushed as it is read (four pushes at\n'
-	 'once, then one each 6 minutes), whatever the watch patterns and the LLM say, and posted to events_url with "push": true.\n'
+	 'Pattern files or directories. A line that matches one of these is captured and pushed as it is read, whatever the watch\n'
+	 'patterns and the LLM say, and posted to events_url with "push": true. Four pushes go at once, then one each 6 minutes; the\n'
+	 'last of the four is kept for a line that a watch pattern matches too.\n'
 	 'Blank: every alert waits for its capture.'),
 )
 _CONFIG_KEYS = tuple(row[:4] for row in _CONFIG)
@@ -1841,30 +1842,32 @@ def _by_system(writer):
 	return writer in (None, '0')
 
 
-def _alert(incident, label, lines, always=False, kinds=()):
+def _alert(incident, label, lines, always=False, kinds=(), watched=False):
 	"""What a push tells of an incident, in the form it is owed and saved in: lines, under the title '{hostname}: {label}'. always:
-	whether it is a line of always_notify, else a capture. kinds: [pattern, writer] of each of its lines."""
+	whether it is a line of always_notify, else a capture; watched: whether a watch pattern matches that line too. kinds: [pattern, writer] of
+	each of its lines."""
 	alert = dict((name, incident.get(name)) for name in ('pattern', 'hostname', 'path', 'excerpt_marks'))
 	title = _flatten('%s: %s' % (incident['hostname'], label))[:PROGRAMMATIC_TITLE_MAX].rstrip()
-	return dict(alert, always=always, title=title, lines=_shared(lines), kinds=list(kinds))
+	return dict(alert, always=always, watched=watched, title=title, lines=_shared(lines), kinds=list(kinds))
 
 
 def _untold_alert(incident, matched=None):
 	"""The alert of a capture as firewatcher words it: its lines that no alert has named yet ({line: (label, kind)}), those of ordinary
-	users last, as anybody can write one, under the first one's label; None without one. With matched, (line, label, kinds) of a line that
+	users last, as anybody can write one, under the first one's label; None without one. With matched, (line, label, kinds, watched) of a line that
 	matched always_notify, the alert of that line, which names them too."""
 	untold = sorted(incident['untold'].items(), key=lambda item: not _by_system(item[1][1][1]))
 	lines, kinds = [line for line, _of in untold], [kind for _line, (_label, kind) in untold]
 	if matched is not None:
-		line, label, own = matched
-		return _alert(incident, label, [line] + lines, True, own + kinds)
+		line, label, own, watched = matched
+		return _alert(incident, label, [line] + lines, True, own + kinds, watched)
 	return _alert(incident, untold[0][1][0], lines, kinds=kinds) if untold else None
 
 
 def _alerts_in(record):
 	"""What a position file holds as not told, in the form it is saved in; {} for nothing, and for what has another form."""
 	try:
-		alerts = [dict(_alert(alert, '', alert['lines'], bool(alert['always']), [[str(pattern), writer] for pattern, writer in alert['kinds']]),
+		alerts = [dict(_alert(alert, '', alert['lines'], bool(alert['always']), [[str(pattern), writer] for pattern, writer in alert['kinds']],
+							  bool(alert.get('watched'))),  # (1.86 and earlier did not save it)
 					   title=str(alert['title'])) for alert in record.get('owed', []) if alert['lines']]
 		capture = record.get('alert')
 		if capture:  # 1.83 saved the capture that was open: its lines, those of always_notify in a list of their own
@@ -2407,8 +2410,11 @@ class IncidentDispatcher(object):
 			self._tell()
 
 	def _burst(self):
-		"""How many pushes may go at once for what is owed: captures alone leave half of them to the lines of always_notify."""
-		return PUSH_BURST if any(alert['always'] for alert in self.owed) else PUSH_BURST // 2
+		"""How many pushes may go at once for what is owed: the last one is for a line of always_notify that a watch pattern matches too, which a
+		flood of a broad pattern there then does not hold back; captures alone leave half of them to the lines of always_notify."""
+		if any(alert['watched'] for alert in self.owed):
+			return PUSH_BURST
+		return PUSH_BURST - 1 if any(alert['always'] for alert in self.owed) else PUSH_BURST // 2
 
 	def _wait(self):
 		"""Seconds until the next push may go; None with nothing owed."""
@@ -2421,7 +2427,7 @@ class IncidentDispatcher(object):
 			self.sending = len(alerts)
 		sent = False
 		try:
-			sent = self._send(sorted(alerts, key=lambda alert: not alert['always']), unlisted)
+			sent = self._send(sorted(alerts, key=lambda alert: (not alert['always'], not alert['watched'])), unlisted)
 		except Exception as exc:
 			_journal(syslog.LOG_ERR, 'telling failed: %s' % exc)
 		with self.wake:
@@ -3277,7 +3283,7 @@ def capture_messages(command_to_run, patterns, capture_time=300, output_folder=D
 							# Told now, while the capture goes on, with the lines of it that no alert has named.
 							incident['untold'].pop(shown, None)
 							incident['alerted'] = True
-							dispatcher.owe([_untold_alert(handed(), (shown, always[0][1], kinds))])
+							dispatcher.owe([_untold_alert(handed(), (shown, always[0][1], kinds, watched))])
 							incident['untold'] = {}
 						if journal_position is not None:
 							# More may be untold now than at the last save, which a later line of one entry does not call for by itself.
