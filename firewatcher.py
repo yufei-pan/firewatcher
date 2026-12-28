@@ -3331,6 +3331,8 @@ EXAMPLE_PATTERNS = {
 		'Linux version\n'
 		'Out of memory\n'
 		'Killed process\n'
+		'due to memory pressure for /\n'
+		'due to memory used (\n'
 		'Call Trace\n'
 		'I/O error\n'
 		'bad sector\n'

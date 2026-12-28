@@ -172,6 +172,15 @@ def test_example_sys_msg_fnmatch_hits():
     'kernel: thermal thermal_zone0: critical temperature reached (105 C), shutting down',
     # arch/arm64/kernel/stacktrace.c
     'kernel: Call trace:',
+    # src/oom/oomd-manager.c, systemd 249 to 259 and from 260 on: the kernel logs no line of its own for these kills
+    'systemd-oomd[812]: Killed /user.slice/user-1000.slice/user@1000.service/app.slice/a.scope due to memory pressure for '
+    '/user.slice/user-1000.slice/user@1000.service being 62.31% > 50.00% for > 20s with reclaim activity',
+    'systemd-oomd[812]: Killed /system.slice/batch.service due to memory used (15600000000) / total (16000000000) and '
+    'swap used (7700000000) / total (8000000000) being more than 90.00%',
+    'systemd-oomd[812]: Marked /system.slice/batch.service for killing due to memory pressure for /system.slice being 62.31% > 50.00% '
+    'for > 20s with reclaim activity',
+    'systemd-oomd[812]: Marked /system.slice/batch.service for killing due to memory used (15600000000) / total (16000000000) and '
+    'swap used (7700000000) / total (8000000000) being more than 90.00%',
     # smartd.cpp of smartmontools; the second with -C 197+, the third once when it is over
     'smartd[812]: Device: /dev/sda [SAT], 8 Currently unreadable (pending) sectors',
     'smartd[812]: Device: /dev/sda [SAT], 9 Total unreadable (pending) sectors (changed +1)',
@@ -190,6 +199,9 @@ def test_the_example_patterns_match_what_a_failing_disk_or_machine_logs(line):
     'kernel: EXT4-fs (sda1): re-mounted 6e5b3c1e ro. Quota mode: none.',
     'kernel: mce: CPU0: Core temperature above threshold, cpu clock throttled (total events = 1)',
     'app[7]: Call traced to line 12',
+    'systemd[1]: Starting systemd-oomd.service - Userspace Out-Of-Memory (OOM) Killer...',
+    'systemd-journald[411]: Under memory pressure, flushing caches.',
+    'kubelet[900]: The node was low on resource: memory. Evicted pod due to memory pressure',
     'smartd[812]: Device: /dev/sda [SAT], SMART Usage Attribute: 197 Current_Pending_Sector changed from 200 to 100',
     'smartd[812]: Device: /dev/sda [SAT], previous self-test completed without error',
 ])
