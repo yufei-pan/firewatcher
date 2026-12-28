@@ -9,7 +9,7 @@ import sys
 import pytest
 
 import firewatcher as fw
-from conftest import ROOT, finished, incident_logs, ok_systemctl, tell
+from conftest import ROOT, finished, incident_logs, install_service, ok_systemctl, tell
 
 # --- Python 3.6 under a C locale, where file names, stdout and open() are ASCII ---
 # Python 3.7 and later behave the same with PYTHONCOERCECLOCALE=0 and PYTHONUTF8=0, so these run on every Python.
@@ -84,8 +84,8 @@ def test_an_install_writes_escaped_utf8_as_its_text_and_the_service_reads_it_bac
     folder = tmp_path / 'café'
     args = fw.build_parser().parse_args(['--install-service', '--no-enable', '-o', escaped(folder),
                                          '--llm-notes', escaped('café build box')])
-    assert fw.install_service(args, systemd_available=True, unit_dir=str(tmp_path / 'units'),
-                              systemctl=ok_systemctl, command=['/bin/sh']) == 0
+    assert install_service(args, systemd_available=True, unit_dir=str(tmp_path / 'units'),
+                           systemctl=ok_systemctl, command=['/bin/sh']) == 0
     with open(fw.DEFAULT_CONFIG_PATH, 'rb') as config:
         text = config.read().decode('utf-8')
     assert 'output_folder = %s\n' % folder in text and 'notes = café build box\n' in text

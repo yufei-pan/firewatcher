@@ -4,7 +4,8 @@ import re
 import pytest
 
 import firewatcher as fw
-from conftest import P, REAL_OUTPUT_FOLDER, exec_start_words, filter_only_in_config, install_over, ok_systemctl, parse_cli, service_settings
+from conftest import (P, REAL_OUTPUT_FOLDER, exec_start_words, filter_only_in_config, install_over, install_service, ok_systemctl, parse_cli,
+                      render_unit_file, service_settings)
 
 
 def test_missing_default_config_uses_builtins():
@@ -280,7 +281,7 @@ def test_install_writes_the_flags_into_the_existing_config_and_keeps_its_other_l
 
 def test_install_rejects_enabled_llm_without_model(tmp_path):
     parsed = parse_cli(['--install-service', '--llm', str(tmp_path / 'p.d')])
-    rc = fw.install_service(parsed, systemd_available=True, unit_dir=str(tmp_path / 'system'), systemctl=ok_systemctl, command=['/bin/sh'])
+    rc = install_service(parsed, systemd_available=True, unit_dir=str(tmp_path / 'system'), systemctl=ok_systemctl, command=['/bin/sh'])
     assert rc == 2
     assert not (tmp_path / 'system' / 'firewatcher.service').exists()
 
@@ -323,7 +324,7 @@ def test_explicit_feature_flags_resolve_and_go_into_an_existing_config_as_false(
 
 def test_print_unit_without_patterns_names_only_the_config():
     # the default pattern folder is written into a config that names none (test_systemd.py), never onto the unit
-    unit = fw.render_unit_file(parse_cli(['--print-unit']), command=['/bin/sh'])
+    unit = render_unit_file(parse_cli(['--print-unit']), command=['/bin/sh'])
     assert exec_start_words(unit) == ['/bin/sh', '--config', fw.DEFAULT_CONFIG_PATH]
 
 
@@ -403,7 +404,7 @@ def test_install_fills_empty_patterns_and_reports_config_write_errors(tmp_path, 
     resolved.pattern_file = []
     resolved.output_folder = str(tmp_path / 'out')
     unit_dir = tmp_path / 'units'
-    rc = fw.install_service(
+    rc = install_service(
         resolved,
         systemd_available=True,
         unit_dir=str(unit_dir),
@@ -416,7 +417,7 @@ def test_install_fills_empty_patterns_and_reports_config_write_errors(tmp_path, 
     blocker.write_text('x')
     monkeypatch.setattr(fw, 'DEFAULT_CONFIG_PATH', str(blocker / 'firewatcher.conf'))
     parsed = parse_cli(['--install-service', '--no-enable', str(tmp_path / 'p.d')])
-    rc = fw.install_service(
+    rc = install_service(
         parsed,
         systemd_available=True,
         unit_dir=str(tmp_path / 'units2'),

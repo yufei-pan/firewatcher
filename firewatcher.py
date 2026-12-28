@@ -920,9 +920,7 @@ class ConfigError(Exception):
 
 
 class Settings(object):
-	"""Resolved runtime settings. `_resolved` marks CLI defaults as already applied."""
-
-	_resolved = True
+	"""Resolved runtime settings (resolve_settings); raw is the parsed command line they came from."""
 
 	def __init__(self):
 		self.raw = None
@@ -1634,10 +1632,11 @@ def replace_file(path, data, mode=None, new_mode=None):
 _KIND = dict((attr, kind) for _section, _key, attr, kind in _CONFIG_KEYS)
 
 
-def _settings_given(resolved, raw):
+def _settings_given(resolved):
 	"""{Settings attribute: value} for each setting an install's command line gives, as resolved: the setting flags,
 	--always-notify and the pattern arguments, and the default pattern folder when neither those nor the config name
 	one."""
+	raw = resolved.raw
 	given = dict((attr, getattr(resolved, attr)) for attr, _flag, _value in _setting_flags(raw))
 	if getattr(raw, 'always_notify', None) is not None:
 		given['always_notify'] = resolved.always_notify
@@ -1789,17 +1788,14 @@ def _service_path(path, flagged):
 	return full + os.sep if path.endswith(os.sep) and not full.endswith(os.sep) else full
 
 
-def _prepare_unit_settings(args, raw=None):
-	"""(settings, parsed command line) for a unit, which watches DEFAULT_PATTERNS_DIR when no pattern is given.
+def _prepare_unit_settings(resolved):
+	"""Make these settings those of a unit, which watches DEFAULT_PATTERNS_DIR when no pattern is given.
 
 	The paths (the pattern and --always-notify ones, the output and fallback folders, the position and log files) are
 	made as the service reads them: systemd starts it in /, so one the config holds is read under /, and one given as a
 	flag is made absolute from the working directory, as --config is, so the config an install writes names what the install
 	looked at and made."""
-	if getattr(args, '_resolved', False):
-		resolved, raw = args, args.raw if raw is None else raw
-	else:
-		resolved, raw = resolve_settings(args), args
+	raw = resolved.raw
 	if not resolved.pattern_file:
 		resolved.pattern_file = [DEFAULT_PATTERNS_DIR]
 	flagged = bool(getattr(raw, 'pattern_file', None))
@@ -1809,7 +1805,6 @@ def _prepare_unit_settings(args, raw=None):
 	for attr in ('output_folder', 'fallback_folder', 'position_file', 'log_file'):
 		# an empty flag (-o '') is not given: it means the default, and the path then is the config's
 		setattr(resolved, attr, _service_path(getattr(resolved, attr), bool(getattr(raw, attr, None))))
-	return resolved, raw
 
 
 def _journal(priority, message, status=None):
@@ -3648,11 +3643,10 @@ def _mount_units(paths):
 	return [unit for unit in dict.fromkeys(units) if len(unit) < 256]
 
 
-def render_unit_file(args, command=None):
-	"""Render a systemd unit. Does not require systemd to be present. Its ExecStart runs command (resolve_command's words)
+def render_unit_file(resolved, command=None):
+	"""Render a systemd unit from settings that _prepare_unit_settings made. Does not require systemd to be present. Its ExecStart runs command (resolve_command's words)
 	and then names only the config file, which holds every setting (any local user can read a unit, and the config is
 	0600)."""
-	resolved, raw = _prepare_unit_settings(args)
 	command = list(command or resolve_command())
 	words = command + ['--config', resolved.config_path]
 	exec_start = ' '.join([_quote_unit_arg(words[0], program=True)] + [_quote_unit_arg(word) for word in words[1:]])
@@ -3660,7 +3654,7 @@ def render_unit_file(args, command=None):
 	# come or not; one that is asked for by --requires-mounts-for is started too (a noauto one). RequiresMountsFor= would keep the service
 	# down where one fails, for good: Restart= does not cover a start that never happened. No other mount is waited for: a file server that
 	# is down can take minutes to say so.
-	asked = _mount_units(_service_path(path.strip(), True) for path in getattr(raw, 'requires_mounts_for', None) or ())
+	asked = _mount_units(_service_path(path.strip(), True) for path in getattr(resolved.raw, 'requires_mounts_for', None) or ())
 	used = _mount_units(getattr(resolved, attr) for attr in ('output_folder', 'fallback_folder', 'position_file', 'log_file'))
 	after = ['network-online.target'] + list(dict.fromkeys(asked + used))
 	if not resolved.log_file:
@@ -3755,19 +3749,19 @@ def _seed_example_patterns(pattern_paths):
 
 
 
-def _render_install(args, raw=None, command=None):
-	"""(settings, parsed command line, unit file name, unit text, config text, the config's bytes before, whether the
-	config holds a secret after the install), after every check the install runs; ConfigError or ValueError when one
+def _render_install(resolved, command=None):
+	"""(unit file name, unit text, config text, the config's bytes before, whether the config
+	holds a secret after the install), after every check the install runs; ConfigError or ValueError when one
 	refuses. The config text is what the install writes to the config, None when it leaves the file
 	as it is; the bytes before are None when there is no config yet.
 	--print-unit and --install-service both call it, so a print shows what the install would write, or its refusal on the
 	config's rules; the pattern and file checks are the install's own, and a print runs neither."""
-	resolved, raw = _prepare_unit_settings(args, raw=raw)
+	_prepare_unit_settings(resolved)
 	unit_name = unit_filename(resolved.unit_name)
 	_check_new_unit_name(unit_name)
 	unit_text = _strict_utf8(render_unit_file(resolved, command=command))
 	path = resolved.config_path
-	given = _settings_given(resolved, raw)
+	given = _settings_given(resolved)
 	if os.path.isfile(path):
 		# The settings given go into the config, as a new config holds them, not on the unit's ExecStart, which any
 		# user can read: each one whose value is not the config's already. The command line is the latest word.
@@ -3775,7 +3769,7 @@ def _render_install(args, raw=None, command=None):
 		old = _config_values(text, path)
 		changes = dict((attr, value) for attr, value in given.items() if old.get(attr) != _as_read(_KIND[attr], value))
 		if not changes:
-			return resolved, raw, unit_name, unit_text, None, old_config, _holds_secret(old)
+			return unit_name, unit_text, None, old_config, _holds_secret(old)
 		config_text = _set_in_config(text, changes)
 		expected = dict(old)
 	else:
@@ -3789,7 +3783,7 @@ def _render_install(args, raw=None, command=None):
 	if old_config and old_config.count(b'\r\n') == old_config.count(b'\n') > 0:
 		# every line of the file ends with CRLF, so the lines written do too (the reader takes both)
 		config_text = config_text.replace('\n', '\r\n')
-	return resolved, raw, unit_name, unit_text, config_text, old_config, _holds_secret(read)
+	return unit_name, unit_text, config_text, old_config, _holds_secret(read)
 
 
 def _command_problem(command):
@@ -3820,7 +3814,7 @@ def _place_others_can_change(command):
 	return None
 
 
-def install_service(args, systemd_available=None, unit_dir=None, systemctl=None, command=None, raw=None):
+def install_service(resolved, systemd_available=None, unit_dir=None, systemctl=None, command=None):
 	if systemd_available is None:
 		systemd_available = systemd_is_available()
 	if not systemd_available:
@@ -3833,8 +3827,7 @@ def install_service(args, systemd_available=None, unit_dir=None, systemctl=None,
 	# load, so a refusal does not follow them.
 	command = command or resolve_command()
 	try:
-		resolved, raw, unit_name, unit_text, config_text, old_config, has_secret = _render_install(
-			args, raw=raw, command=command)
+		unit_name, unit_text, config_text, old_config, has_secret = _render_install(resolved, command=command)
 	except (ConfigError, ValueError) as exc:
 		print(str(exc), file=sys.stderr)
 		return 2
@@ -4774,22 +4767,20 @@ def _journal_kept():
 	return False
 
 
-def log_source_command(args):
+def log_source_command(settings):
 	"""Return the argv used to read logs, or None if nothing is available."""
-	if not getattr(args, '_resolved', False):
-		args = resolve_settings(args)
-	if args.filter_only:
+	if settings.filter_only:
 		file_pre = ['cat']
 	else:
-		file_pre = ['tail', '-n', str(args.tail_lines), '-F']
-	if args.log_file:
-		return file_pre + [args.log_file]
+		file_pre = ['tail', '-n', str(settings.tail_lines), '-F']
+	if settings.log_file:
+		return file_pre + [settings.log_file]
 	journal = ['journalctl', '--all', '--no-pager']
 	# A --filter-only that is typed reads the whole journal, as it reads the whole of a file; one in the config may be a service's, which
 	# is started again and again and would read it all each time.
-	if not getattr(args.raw, 'filter_only', None) or getattr(args.raw, 'tail_lines', None):
-		journal.append('--lines=%s' % args.tail_lines)
-	if not args.filter_only:
+	if not getattr(settings.raw, 'filter_only', None) or getattr(settings.raw, 'tail_lines', None):
+		journal.append('--lines=%s' % settings.tail_lines)
+	if not settings.filter_only:
 		journal.append('--follow')
 	has_journalctl = shutil.which('journalctl') is not None
 	# journalctl on PATH alone is not enough: a host can have it installed while another init and syslog run.
@@ -4930,7 +4921,7 @@ def main(argv=None):
 		# The text --install-service would write, as the UTF-8 bytes it would write whatever the locale: a unit piped
 		# into a file is read as UTF-8, and stdout may not be.
 		try:
-			unit, config_text = _render_install(resolved, raw=args)[3:5]
+			unit, config_text = _render_install(resolved)[1:3]
 		except (ConfigError, ValueError) as exc:
 			print(str(exc), file=sys.stderr)
 			return 2
@@ -4946,7 +4937,7 @@ def main(argv=None):
 		stream.flush()
 		return 0
 	if args.install_service:
-		return install_service(resolved, raw=args)
+		return install_service(resolved)
 	# SIGHUP reloads the pattern files, but not in a terminal, where it means the terminal went away. It is
 	# handled from here on, so a reload right after a start does not end the process while it starts up.
 	previous_sighup = None
