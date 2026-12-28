@@ -231,11 +231,3 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   journal too, and writes nothing either then.
 - Revisit when: somebody runs `Storage=none` beside a syslog daemon that does not read the journal.
 - Approved: chief's decision C1673, 2026-12-27, not the user's words. To undo, the user says: "read journald's settings".
-
-### `filter_only` over a file with more than 65 captures can leave events out
-- Kind: deferred
-- What the operator sees: with an events service, `filter_only = true` in the config and a log file that holds more captures than wait at once (64), some of
-  the captures are not posted: 5 of 80 in a run. They are saved, and the journal names each (`event post failed: ...; not sent: PATH`). 1.84 has the same code.
-- Why: the file is read faster than the events go out, and one that ends while 64 wait is told by its lines at once.
-- Revisit when: the next version (1.86): in such a run the reading waits for room.
-- Noted: 2026-12-27.

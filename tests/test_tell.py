@@ -8,7 +8,7 @@ import time
 import pytest
 
 import firewatcher as fw
-from conftest import finished, kill_alert, tell
+from conftest import capture, finished, kill_alert, tell
 from test_position import FOLLOW, FakeJournalctl, T, cursor, entry, export_popen, jline, of_lines, run
 
 NOTIFY = '[notify]\nenabled = true\nntfy_url = https://ntfy.example/alerts\ntimeout = 2\n'
@@ -325,6 +325,31 @@ def test_the_end_of_an_input_waits_until_every_capture_was_judged(tmp_path, monk
     names = ['P%d' % n for n in range(5 if call == 'post_event' else 4)]
     tell(settings(tmp_path, config.replace('timeout = 2', 'timeout = 1')), *[finished(pattern=name) for name in names])
     assert judged == names and not server.pushes and not any('stopping' in line for line in server.records)
+
+
+def test_the_reading_of_what_is_there_waits_for_a_place(tmp_path, monkeypatch, server):
+    # a file is read faster than its events go out: up to 1.85 a capture that ended behind 64 others was not posted (5 of 80 in a run)
+    monkeypatch.setattr(fw, 'CAPTURES_WAITING_MAX', 2)
+    server.takes = 0.02
+    capture(tmp_path, 'HIT\n' * 40, capture_line_count_max=0, notify_settings=settings(tmp_path, FILTER + NOTIFY + EVENTS))
+    assert len(server.events) == 20 and not [line for line in server.records if 'not sent' in line]
+
+
+def test_a_stop_ends_the_wait_for_a_place(tmp_path, monkeypatch, server):
+    monkeypatch.setattr(fw, 'CAPTURES_WAITING_MAX', 1)
+    gate, posts = threading.Event(), []
+    monkeypatch.setattr(fw, 'post_event', lambda url, token, payload, timeout: gate.wait(20) and posts.append(payload['pattern']))
+    worker = fw.IncidentDispatcher(settings(tmp_path, FILTER + NOTIFY + EVENTS))
+    for name in ('P0', 'P1'):
+        worker.submit(finished(pattern=name))
+    threading.Timer(0.5, setattr, (fw, '_stop_requested', True)).start()  # (the fixture of conftest.py puts it back)
+    started = time.monotonic()
+    worker.submit(finished(pattern='P2'))
+    took = time.monotonic() - started
+    gate.set()
+    worker.close()
+    assert 0.5 <= took < 5 and posts == ['P0', 'P1']
+    assert [line for line in server.records if 'not sent' in line] == ['firewatcher-self event post failed: 2 captures are waiting; not sent: /tmp/cap.log']
 
 
 @pytest.mark.parametrize('config, stop', [(FILTER, True), ('', False)], ids=['a stop', 'a journalctl that died'])

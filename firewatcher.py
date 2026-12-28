@@ -2258,8 +2258,11 @@ class IncidentDispatcher(object):
 
 	def submit(self, incident):
 		"""A finished capture, for the judge. Reading never waits for a server, or the next kill would wait with it: one that ends behind
-		CAPTURES_WAITING_MAX others is told by its lines, without the model; an events service does not get it, and the journal names it."""
+		CAPTURES_WAITING_MAX others is told by its lines, without the model; an events service does not get it, and the journal names it. A
+		run over what is there (filter_only) has no next kill to miss, so its reading waits for a place, until a stop."""
 		with self.wake:
+			while len(self.captures) > CAPTURES_WAITING_MAX and self.settings.filter_only and not _stop_requested:
+				self.wake.wait(STOP_LOOK)  # the handler of a stop only sets the flag
 			waiting = len(self.captures)
 			if waiting <= CAPTURES_WAITING_MAX:
 				self.captures.append(incident)
