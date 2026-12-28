@@ -193,7 +193,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Kind: known limitation
 - What the operator sees: once the four pushes have gone, or after a push of such a line failed, the next goes 6 minutes
   later, however brief the fault. Once 16 alerts wait, whatever they are, a further one of a kind that is among them (the
-  same pattern from the same user) is only counted; the first of another kind finds a place up to 24, or up to 32 where
+  same patterns from the same user) is only counted; the first of another kind finds a place up to 24, or up to 32 where
   it is a line of `always_notify` from the kernel or root. A push names 32 lines. The rest is a number; they are in the
   capture files and the journal.
 - Why: the limit stays under ntfy.sh's 250 a day, and a flood cannot buy a way past it (the user, 2026-12-25: "A limit,
