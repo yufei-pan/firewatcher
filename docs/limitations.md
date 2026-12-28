@@ -192,14 +192,14 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 
 ### A line of `always_notify` can reach you twelve minutes late, and past a number only as a number
 - Kind: known limitation
-- What the operator sees: once the four pushes have gone, or after a push of such a line failed, the next goes 6 minutes
-  later, however brief the fault. A line that no watch pattern matches gets only the first three, as the fourth is kept
-  for those that one matches, and can wait 12 minutes. Once 16 alerts wait, whatever they are, a further one of a kind that is among them (the
-  same patterns from the same user) is only counted; the first of another kind finds a place up to 24, or up to 32 where
-  it is a line of `always_notify` from the kernel or root. A push names 32 lines. The rest is a number; they are in the
-  capture files and the journal.
-- Why: the limit stays under ntfy.sh's 250 a day, and a flood cannot buy a way past it (the user, 2026-12-25: "A limit,
-  the rest merged").
+- What the operator sees: once four pushes have gone (five, for a line that a watch pattern matches too), or after a push
+  of such a line failed, the next goes 6 minutes later, however brief the fault. A line that no watch pattern matches can
+  wait 12 minutes where one that one matches took the fifth. Once 16 alerts wait, whatever they are, a further one of a
+  kind that is among them (the same patterns from the same user; for a watched line, among watched ones) is only counted;
+  the first of another kind finds a place up to 24, or up to 32 where it is a line of `always_notify` from the kernel or
+  root. A push names 32 lines. The rest is a number; they are in the capture files and the journal.
+- Why: the limit of one run stays under ntfy.sh's 250 a day, and a flood cannot buy a way past it (the user, 2026-12-25:
+  "A limit, the rest merged").
 - Revisit when: an operator needs a late or counted line sooner.
 - Approved: chief's decision C1373, 2026-12-25, not the user's words. To undo, the user says: "a kill's push must never
   wait".

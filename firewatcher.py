@@ -147,11 +147,12 @@ ANALYSIS_QUEUE_MAX = 4
 # The most captures that wait for the judge: each names some tens of lines of up to 4,096 characters, so they take some
 # megabytes. One that ends behind them does not go to a server (IncidentDispatcher.submit).
 CAPTURES_WAITING_MAX = 64
-# One push tells all that is owed. PUSH_BURST of them may go at once, and one more each PUSH_GAP seconds: 244 in 24 hours of one run
-# at the most, as ntfy.sh takes 250 a day from one address. Replayed over a measured storm of 132 captures in three hours, that is 33
-# pushes, and no line that always_notify and a watch pattern match is told more than 6 minutes late, one of always_notify alone 12 (_burst).
+# One push tells all that is owed. PUSH_BURST of them may go at once (the four that the lines of always_notify have, and one more that
+# is kept for such a line that a watch pattern matches too: _burst), and one more each PUSH_GAP seconds: 245 in 24 hours of one run at
+# the most, as ntfy.sh takes 250 a day from one address. A measured storm of 132 captures in three hours comes to 34 pushes so, and no
+# line that always_notify and a watch pattern match is told more than 6 minutes late, one of always_notify alone 12.
 PUSH_GAP = 360
-PUSH_BURST = 4
+PUSH_BURST = 5
 # The most alerts that wait by name, and the most lines of a push that tells several: each then has 112 bytes of its body, which hold
 # the line of a kill up to the name of what was killed.
 ALERTS_LISTED = 32
@@ -1083,8 +1084,8 @@ _CONFIG = (
 	 'Optional secret sent as "Authorization: Bearer"; FIREWATCHER_EVENTS_TOKEN overrides this value.'),
 	('notify', 'always_notify', 'always_notify', 'patterns',
 	 'Pattern files or directories. A line that matches one of these is captured and pushed as it is read, whatever the watch\n'
-	 'patterns and the LLM say, and posted to events_url with "push": true. Four pushes go at once, then one each 6 minutes; the\n'
-	 'last of the four is kept for a line that a watch pattern matches too.\n'
+	 'patterns and the LLM say, and posted to events_url with "push": true. Five pushes go at once, then one each 6 minutes; the\n'
+	 'last of the five is kept for a line that a watch pattern matches too.\n'
 	 'Blank: every alert waits for its capture.'),
 )
 _CONFIG_KEYS = tuple(row[:4] for row in _CONFIG)
@@ -2407,11 +2408,11 @@ class IncidentDispatcher(object):
 			self._tell()
 
 	def _burst(self):
-		"""How many pushes may go at once for what is owed: the last one is for a line of always_notify that a watch pattern matches too, which a
-		flood of a broad pattern there then does not hold back; captures alone leave half of them to the lines of always_notify."""
+		"""How many pushes may go at once for what is owed: all for a line of always_notify that a watch pattern matches too; one fewer for
+		such a line that none matches, so that a flood of a broad pattern there holds no kill back; two fewer for captures alone."""
 		if any(alert['watched'] for alert in self.owed):
 			return PUSH_BURST
-		return PUSH_BURST - 1 if any(alert['always'] for alert in self.owed) else PUSH_BURST // 2
+		return PUSH_BURST - 1 if any(alert['always'] for alert in self.owed) else PUSH_BURST - 2
 
 	def _wait(self):
 		"""Seconds until the next push may go; None with nothing owed."""

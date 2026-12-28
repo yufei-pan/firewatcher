@@ -225,13 +225,13 @@ def test_a_kill_is_named_beside_the_lines_of_its_own_report_that_a_broad_pattern
 
 
 def test_a_flood_of_a_broad_pattern_leaves_a_push_to_a_kill_that_a_watch_pattern_matches_too(tmp_path, server):
-    # up to 1.86 the flood had all four, and the kill was named 6 minutes later, here by the last push
+    # the flood has four pushes, as in 1.86, and the fifth is there for the kill; 1.86 named it 6 minutes later, here by the last push
     server.takes = 0.05
     flood = 'n=0; while [ $n -lt 100 ]; do echo "job $n: python3"; sleep 0.01; n=$((n+1)); done; '
     live(tmp_path, flood + "echo '%s'; sleep 0.5; %s" % (kill(7, 'python3'), flood), always_notify_patterns={'fnmatch': {'*python*'}})
     bodies = [body for _at, _title, body in server.pushes]
-    assert [kill(7, 'python3') in body for body in bodies] == [False, False, False, True, False] and told(server.pushes) == 201
-    assert bodies[3].startswith(kill(7, 'python3'))  # not behind the lines that waited
+    assert [kill(7, 'python3') in body for body in bodies] == [False, False, False, False, True, False] and told(server.pushes) == 201
+    assert bodies[4].startswith(kill(7, 'python3'))  # not behind the lines that waited
 
 
 def test_what_is_kept_for_a_kill_comes_out_of_the_limit(tmp_path, monkeypatch, server):
@@ -247,17 +247,17 @@ def test_what_is_kept_for_a_kill_comes_out_of_the_limit(tmp_path, monkeypatch, s
         assert len(server.pushes) == pushes
 
     started = time.monotonic()
-    owe(6, False, 3)
-    owe(6, True, 4)
-    until(lambda: len(server.pushes) == 5)  # the next kill waits for its turn, and takes along what waits
+    owe(6, False, 4)
+    owe(6, True, 5)
+    until(lambda: len(server.pushes) == 6)  # the next kill waits for its turn, and takes along what waits
     until(lambda: not worker.owed and not worker.unlisted)
-    assert server.pushes[4][0] - started >= 2 - 0.1
+    assert server.pushes[5][0] - started >= 2 - 0.1
     # what only always_notify matches then waits one turn longer, so that the last push is there again for a kill
-    owe(1, False, 5)
-    until(lambda: len(server.pushes) == 6)
-    assert server.pushes[5][0] - server.pushes[4][0] >= 4 - 0.1
     owe(1, False, 6)
-    owe(1, True, 7)
+    until(lambda: len(server.pushes) == 7)
+    assert server.pushes[6][0] - server.pushes[5][0] >= 4 - 0.1
+    owe(1, False, 7)
+    owe(1, True, 8)
     worker.close()
 
 
@@ -286,22 +286,34 @@ def test_a_real_kill_is_named_beside_a_users_flood(tmp_path, monkeypatch, server
     assert told(server.pushes) == 201 and '(real)' in ''.join(body for _at, _title, body in server.pushes)
 
 
-def test_captures_leave_half_of_the_pushes_and_some_places_to_kills(tmp_path, server):
+def test_two_kills_of_always_notify_alone_go_at_once_behind_two_captures(tmp_path, server):
+    # no flood anywhere, and 1.86 told both at once
     worker = fw.IncidentDispatcher(settings(tmp_path))
     for n in range(2):
+        worker.owe([fw._untold_alert(finished(pattern='A%d' % n))])
+        until(lambda: len(server.pushes) == n + 1)
+    for n in range(2):
+        worker.owe([kill_alert(kill(n), '*Killed process*', watched=False)])
+        until(lambda: len(server.pushes) == n + 3)
+    worker.close()
+
+
+def test_captures_leave_two_of_the_pushes_and_some_places_to_kills(tmp_path, server):
+    worker = fw.IncidentDispatcher(settings(tmp_path))
+    for n in range(3):
         worker.owe([fw._untold_alert(finished(pattern='A%d' % n))])
         until(lambda: len(server.pushes) == n + 1)
     for n in range(30):
         worker.owe([fw._untold_alert(finished(pattern='P%d' % n, line='line %d' % n))])
     time.sleep(0.2)
-    assert len(server.pushes) == 2 and len(worker.owed) == fw.ALERTS_LISTED * 3 // 4 and worker.unlisted == 6
+    assert len(server.pushes) == 3 and len(worker.owed) == fw.ALERTS_LISTED * 3 // 4 and worker.unlisted == 6
     worker.owe([kill_alert(kill(9), '*Killed process*')])
-    until(lambda: len(server.pushes) == 3)
+    until(lambda: len(server.pushes) == 4)
     # the kill goes at once, and leads the push that tells the thirty captures held back
     assert server.pushes[-1][1] == 'box: *Killed process* and 30 more'
     assert server.pushes[-1][2].startswith(kill(9) + ' / box: P0: line 0 / box: P1: line 1 / ')
     worker.close()
-    assert len(server.pushes) == 3
+    assert len(server.pushes) == 4
 
 
 def test_other_kinds_find_a_place_beside_a_flood_of_one(tmp_path, server):
