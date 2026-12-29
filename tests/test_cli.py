@@ -13,7 +13,7 @@ import pytest
 
 import conftest
 import firewatcher as fw
-from conftest import ROOT, parse_cli, fake_exists, filter_only_in_config, incident_logs, ok_systemctl, old_month
+from conftest import ROOT, parse_cli, fake_exists, filter_only_in_config, incident_logs, install_service, ok_systemctl, old_month
 
 # --- CLI / main ---
 
@@ -49,7 +49,7 @@ def test_main_requires_pattern_file():
 def test_main_dispatches_install_and_uninstall(monkeypatch):
     seen = {}
 
-    def fake_install(args, raw=None):
+    def fake_install(args):
         seen['install'] = args
         return 0
     def fake_uninstall(args):
@@ -209,7 +209,7 @@ def test_a_folder_whose_captures_other_users_can_read_is_named_with_what_closes_
         assert fw.main(filter_only_in_config(tmp_path) + ['--log-file', str(src), '-o', str(out), conftest.P]) == 0
         found.append([row for row in capsys.readouterr().out.splitlines() if 'every local user' in row])
         args = parse_cli(['--install-service', '-o', str(out), conftest.P])
-        assert fw.install_service(args, systemd_available=True, unit_dir=str(tmp_path / 'units'), systemctl=ok_systemctl, command=['/bin/sh']) == 0
+        assert install_service(args, systemd_available=True, unit_dir=str(tmp_path / 'units'), systemctl=ok_systemctl, command=['/bin/sh']) == 0
         found.append([row for row in capsys.readouterr().err.splitlines() if 'every local user' in row])
         assert found[0] == found[1]
         return found[0]
@@ -230,7 +230,7 @@ def test_a_folder_whose_captures_other_users_can_read_is_named_with_what_closes_
 
 def test_a_config_with_a_secret_that_other_users_can_read_is_named(tmp_path, monkeypatch, capsys):
     conf = tmp_path / 'fire watcher.conf'
-    monkeypatch.setattr(fw, 'install_service', lambda args, raw=None: 0)
+    monkeypatch.setattr(fw, 'install_service', lambda args: 0)
 
     def said(text, mode, *argv):
         conf.write_text(text)

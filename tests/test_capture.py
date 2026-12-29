@@ -394,6 +394,26 @@ def test_capture_time_max_ends_a_capture_its_pattern_keeps_extending(tmp_path, m
     assert 'Capture reached capture_time_max' not in second
 
 
+def test_a_match_near_capture_time_max_keeps_its_whole_window(tmp_path, monkeypatch):
+    # the capture is older than that when its window ends, and no later match opens one that would hold the lines behind it
+    events = [('HIT 1\n', 0), ('HIT 2\n', 50), ('HIT 3\n', 60), ('behind it\n', 50), ('past it\n', 20)]
+    (only,) = scripted(tmp_path, monkeypatch, events, 'segfault', capture_time_max=120)
+    assert 'behind it' in only and 'past it' not in only
+
+
+def test_an_endless_stream_of_matches_is_cut_once_each_capture_time_max_and_no_line_of_it_is_lost(tmp_path, monkeypatch):
+    # the line behind each match too, which comes a second before the next one
+    events = [pair for n in range(100) for pair in (('HIT %d.\n' % n, 1), ('behind %d.\n' % n, 1))]
+    logs = scripted(tmp_path, monkeypatch, events, 'segfault', capture_time=5, capture_time_max=50)
+    assert len(logs) == 4 and all(any(line.strip() in log for log in logs) for line, _dt in events)
+
+
+def test_a_window_is_no_longer_than_capture_time_max(tmp_path, monkeypatch):
+    events = [('HIT\n', 0), ('behind it\n', 19), ('past it\n', 2)]
+    (only,) = scripted(tmp_path, monkeypatch, events, 'segfault', capture_time_max=20)
+    assert 'behind it' in only and 'past it' not in only
+
+
 def test_capture_time_max_zero_disables_the_bound(tmp_path, monkeypatch):
     clock = Clock(1_000_000.0)
     clock.install(monkeypatch)
@@ -788,6 +808,17 @@ def test_capture_time_max_ends_a_capture_that_a_stream_of_always_notify_holds_op
     assert 'Matched line:    python 11' in second and 'HIT 2' in second
 
 
+@pytest.mark.parametrize('capture_time_max', [50, 0])
+def test_a_pattern_that_keeps_repeating_does_not_hold_up_the_compressor(tmp_path, monkeypatch, capture_time_max):
+    # the next match ends one capture and opens the next, or with no capture_time_max one stays open: no line comes between two
+    runs = []
+    monkeypatch.setattr(fw.Log_Compressor, '_compressLogs', lambda self: runs.append(1))
+    monkeypatch.setattr(fw, 'COMPRESS_INTERVAL', 20)
+    events = [pair for n in range(100) for pair in (('HIT %d.\n' % n, 1), ('behind %d.\n' % n, 1))]
+    scripted(tmp_path, monkeypatch, events, 'segfault', capture_time=5, capture_time_max=capture_time_max)
+    assert len(runs) > 3  # at the start, and about every 20 of the 200 seconds
+
+
 def test_a_kill_that_both_match_is_not_joined_to_a_capture_that_the_stream_held(tmp_path, monkeypatch):
     # the example config: the kill's pattern stands in the watch files and in always_notify. 'H' takes the HIT lines and 'H a'.
     events = [('HIT 1\n', 0), ('H a\n', 50), ('HIT 2\n', 20), ('tail\n', 1)]
@@ -801,6 +832,68 @@ def test_a_line_that_both_match_counts_as_a_watched_one(tmp_path, monkeypatch):
     events = [('I/O error 1, segfault\n', 0), ('segfault\n', 50), ('I/O error 2\n', 20)]
     assert len(scripted(tmp_path, monkeypatch, events, 'segfault', watch='I/O error')) == 2
     assert [list(job['untold']) for job in dispatcher.jobs] == [[], ['I/O error 2']]
+
+
+def test_a_watched_line_that_ends_a_capture_has_what_led_to_it_in_its_own(tmp_path, monkeypatch):
+    # the model and the events service see only that one, and the capture it ended held those lines up to then
+    events = [('I/O error 1\n', 0), ('segfault\n', 50), ('ata1: failed command\n', 20), ('I/O error 2\n', 0)]
+    _first, second = scripted(tmp_path, monkeypatch, events, 'segfault', watch='I/O error')
+    assert 'ata1: failed command' in second and 'left out' not in second
+
+
+@pytest.mark.parametrize('before, match', [
+    (['I/O error 1', 'I/O error 2'], 'I/O error 3'),  # watched, and the window of the last watched line has not run out
+    (['segfault 1', 'segfault 2'], 'I/O error 3'),  # the first watched line: always_notify alone held the capture
+    (['segfault 1', 'segfault 2'], 'segfault 3'),  # a line that only always_notify matches
+    (['I/O error 1', 'I/O error 2'], 'segfault 3'),  # one of those, in a capture of watched lines
+])
+def test_a_match_that_ends_a_capture_past_capture_time_max_has_its_whole_window_in_its_own(tmp_path, monkeypatch, before, match):
+    # capture_time_max 100, capture_time 60: the match comes 105 s after the capture opened, 15 s after what led to it
+    events = [(before[0] + '\n', 0), (before[1] + '\n', 50), ('what led to it\n', 40), (match + '\n', 15)]
+    logs = scripted(tmp_path, monkeypatch, events, 'segfault', watch='I/O error', capture_time_max=100)
+    (own,) = [log for log in logs if 'Matched line:    %s' % match in log]
+    assert len(logs) == 2 and 'what led to it' in own and 'left out' not in own
+
+
+def test_a_storm_is_written_twice_at_most_where_capture_time_max_is_less_than_capture_time(tmp_path, monkeypatch):
+    # each match past the 10 s ends a capture and starts one; with 60 s before it each time a line would stand in seven files
+    events = [event for n in range(100) for event in (('HIT\n', 0.5), ('step %d.\n' % n, 0.5))]
+    logs = scripted(tmp_path, monkeypatch, events, 'segfault', capture_time=60, capture_time_max=10)
+    times = [sum('step %d.' % n in log for log in logs) for n in range(100)]
+    assert len(logs) > 7 and min(times) >= 1 and max(times) <= 2
+
+
+def test_a_watched_line_near_the_end_of_a_capture_that_always_notify_opened_keeps_the_lines_behind_it(tmp_path, monkeypatch):
+    # the kill ends the stream too, so no later line of it opens a capture that would hold them
+    events = [('python %d\n' % n, 1) for n in range(10)] + [('HIT\n', 0.5), ('behind it\n', 1.5), ('past it\n', 1)]
+    (only,) = scripted(tmp_path, monkeypatch, events, 'python', capture_time=2, capture_time_max=10)
+    assert 'behind it' in only and 'past it' not in only
+
+
+def test_capture_time_max_counts_from_the_first_watched_line_of_a_capture(tmp_path, monkeypatch):
+    # HIT comes 8.5 s after a line of the stream opened the capture
+    events = [('python %d.\n' % n, 1) for n in range(9)] + [('HIT\n', 0.5)] + [('python %d.\n' % n, 1) for n in range(9, 25)]
+    first, second = scripted(tmp_path, monkeypatch, events, 'python', capture_time=2, capture_time_max=10)
+    assert 'python 18.' in first and 'Matched line:    python 19.' in second
+
+
+def test_the_excerpt_is_cut_around_the_first_watched_line_of_a_capture(tmp_path, monkeypatch):
+    # else the model and the events service judge it by what is around the line of always_notify that opened the capture
+    dispatcher = recording_dispatcher(monkeypatch)
+    filler = [('app %d %s\n' % (n, 'x' * 90), 0.01) for n in range(1000)]
+    around = [('what led to it\n', 0), ('HIT\n', 0), ('behind it\n', 0)]
+    scripted(tmp_path, monkeypatch, [('segfault\n', 0)] + filler + around + filler + [('HIT again\n', 0)] + filler, 'segfault')
+    (job,) = dispatcher.jobs
+    excerpt = fw._capture_excerpt(job['path'], 14000, marks=fw._excerpt_marks(job))
+    assert 'what led to it' in excerpt and 'behind it' in excerpt and 'HIT again' not in excerpt
+
+
+def test_the_line_limit_counts_from_the_first_watched_line_of_a_capture_and_from_no_later_one(tmp_path):
+    # a file is read in no time, so that this limit alone ends a capture of it
+    body = 'segfault\n' + 'before\n' * 9 + 'HIT\n' + ''.join('%s %d.\n' % ('HIT' if n == 5 else 'behind', n) for n in range(1, 13))
+    out = capture(tmp_path, body, always_notify_patterns={'fnmatch': {'*segfault*'}}, capture_line_count_max=10)
+    (path,) = incident_logs(out)
+    assert 'behind 10.' in path.read_text() and 'behind 12.' not in path.read_text()
 
 
 # --- shutdown ---

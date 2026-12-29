@@ -161,6 +161,27 @@ def parse_cli(argv):
     return fw.build_parser().parse_args(argv)
 
 
+def install_service(args, **kw):
+    """The install on a parsed command line, as main() runs it."""
+    try:
+        settings = fw.resolve_settings(args)
+    except fw.ConfigError as exc:
+        print(exc, file=sys.stderr)
+        return 2
+    return fw.install_service(settings, **kw)
+
+
+def render_unit_file(args, command=None):
+    """The text of the unit for a parsed command line."""
+    settings = fw.resolve_settings(args)
+    fw._prepare_unit_settings(settings)
+    return fw.render_unit_file(settings, command=command)
+
+
+def log_source_command(args):
+    return fw.log_source_command(fw.resolve_settings(args))
+
+
 def ok_systemctl(*cmd):
     class R:
         returncode = 0
@@ -193,8 +214,8 @@ def install_over(conf, argv, unit_dir, systemctl=None):
     None when there is no unit file). A test of a refused install over a unit that is there compares it with the text before
     the call."""
     args = parse_cli(['--install-service', '--config', str(conf)] + list(argv))
-    rc = fw.install_service(args, systemd_available=True, unit_dir=str(unit_dir), systemctl=systemctl or ok_systemctl,
-                            command=['/bin/sh'])
+    rc = install_service(args, systemd_available=True, unit_dir=str(unit_dir), systemctl=systemctl or ok_systemctl,
+                         command=['/bin/sh'])
     unit = os.path.join(str(unit_dir), 'firewatcher.service')
     return rc, (open(unit, encoding='utf-8').read() if os.path.exists(unit) else None)
 
@@ -261,9 +282,9 @@ def finished(path='/tmp/cap.log', pattern='HIT', line='HIT now', **extra):
                  'first_lines': {(pattern, None): line}, 'untold': {line: (pattern, [pattern, None])}}, **extra)
 
 
-def kill_alert(line='HIT now', label='HIT', others=(), incident=None):
-    """The alert of a line that matched always_notify in a capture."""
-    return fw._alert(incident or finished(), label, [line] + list(others), True, [[label, None]])
+def kill_alert(line='HIT now', label='HIT', others=(), incident=None, watched=True):
+    """The alert of a line that matched always_notify in a capture, and a watch pattern too where watched."""
+    return fw._alert(incident or finished(), label, [line] + list(others), True, [[label, None]], watched)
 
 
 def tell(settings, *incidents, **kw):

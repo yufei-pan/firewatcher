@@ -190,18 +190,20 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Approved: chief's decision C1373, 2026-12-25, not the user's words. To undo, the user says: "keep untold alerts for log
   files too".
 
-### A line of `always_notify` can reach you six minutes late, and past a number only as a number
+### A line of `always_notify` can reach you twelve minutes late, and past a number only as a number
 - Kind: known limitation
-- What the operator sees: once the four pushes have gone, or after a push of such a line failed, the next goes 6 minutes
-  later, however brief the fault. Once 16 alerts wait, whatever they are, a further one of a kind that is among them (the
-  same patterns from the same user) is only counted; the first of another kind finds a place up to 24, or up to 32 where
-  it is a line of `always_notify` from the kernel or root. A push names 32 lines. The rest is a number; they are in the
-  capture files and the journal.
-- Why: the limit stays under ntfy.sh's 250 a day, and a flood cannot buy a way past it (the user, 2026-12-25: "A limit,
-  the rest merged").
+- What the operator sees: once four pushes have gone (five, for a line that a watch pattern matches too), or after a push
+  of such a line failed, the next goes 6 minutes later, however brief the fault. A line that no watch pattern matches can
+  wait 12 minutes, once a line that one matches took the fifth. Once 16 alerts wait, whatever they are, a further one of a
+  kind that is among them (the same patterns from the same user; for a watched line, among watched ones) is only counted;
+  the first of another kind finds a place up to 24, or up to 32 where it is a line of `always_notify` from the kernel or
+  root. A push names 32 lines. The rest is a number; they are in the capture files and the journal.
+- Why: the limit of one run stays under ntfy.sh's 250 a day, and a flood cannot buy a way past it (the user, 2026-12-25:
+  "A limit, the rest merged").
 - Revisit when: an operator needs a late or counted line sooner.
 - Approved: chief's decision C1373, 2026-12-25, not the user's words. To undo, the user says: "a kill's push must never
-  wait".
+  wait". That five may go at once and the fifth is kept, with these words: chief's decision C1755, 2026-12-28, not the user's
+  words either. To undo: "four pushes for all, first come, first served".
 
 ### After a restart, what was not judged is told without the model
 - Kind: known limitation
@@ -232,26 +234,3 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   journal too, and writes nothing either then.
 - Revisit when: somebody runs `Storage=none` beside a syslog daemon that does not read the journal.
 - Approved: chief's decision C1673, 2026-12-27, not the user's words. To undo, the user says: "read journald's settings".
-
-### What comes behind the last match of a capture that reaches `--capture-time-max` is not kept
-- Kind: deferred
-- What the operator sees: a capture that matching lines keep open ends `--capture-time-max` (an hour) after it opened, in the middle of
-  its last match's window. Where nothing matches after that, the rest of that window is in no file: of 13 lines in the
-  five minutes behind a kill 10 s before the end, none was kept. Any pattern does it, in 1.85 too; from 1.86 lines that only `always_notify` matches
-  keep a capture open as well, also one that a watched line comes into.
-- Why: that end goes by the clock. It could come with the next matching line, which opens the next capture, so that every match keeps
-  its window; a capture then runs up to `--capture-time` longer.
-- Revisit when: 1.87.
-- Noted: 2026-12-28.
-
-### A watched line that comes into a capture of a line of `always_notify` has what is left of it
-- Kind: deferred
-- What the operator sees: only with a pattern that stands in the `always_notify` file and in no watch file. A line that a watch pattern
-  matches can come into a capture that such a line opened or held open. The capture then keeps, behind it, what is left of the hour and of
-  `--capture-line-count-max`, and the excerpt for the model or the events service is cut around the line that opened it. Where it starts a
-  capture of its own instead, the lines right before it are in the earlier file, which a note in the new one names. It is pushed and
-  captured all the same. Up to 1.85 such lines of `always_notify` did nothing, and the watched line had a capture of its own.
-- The way out: make the pattern narrower.
-- Why: two watched lines have always shared a capture so.
-- Revisit when: 1.87: the watched line takes the capture over.
-- Noted: 2026-12-28.
