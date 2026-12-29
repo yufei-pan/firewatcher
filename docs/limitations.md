@@ -202,7 +202,8 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   "A limit, the rest merged").
 - Revisit when: an operator needs a late or counted line sooner.
 - Approved: chief's decision C1373, 2026-12-25, not the user's words. To undo, the user says: "a kill's push must never
-  wait".
+  wait". That five may go at once and the fifth is kept, with these words: chief's decision C1755, 2026-12-28, not the user's
+  words either. To undo: "four pushes for all, first come, first served".
 
 ### After a restart, what was not judged is told without the model
 - Kind: known limitation
